@@ -292,3 +292,20 @@ def test_register_fallback_scale_in_immutable_normalizer(tmp_path):
     dataset = TemporalDataset(prepare_events(source, tmp_path / "published"))
     assert dataset.normalizer["1"]["fallback_scale"] == 0.5
     assert "fallback_scale" not in dataset.normalizer["2"]
+
+
+@pytest.mark.parametrize(
+    "field,value", [("count", -1), ("unit", "kW"), ("scale", 0), ("mean", None)]
+)
+def test_reject_semantically_invalid_normalizer_even_when_hash_matches(tmp_path, field, value):
+    path = prepare_events(source_dir(tmp_path / "src"), tmp_path / "out")
+    manifest = json.loads(path.read_text())
+    desc = manifest["normalizer"]
+    obj = path.parent / desc["path"]
+    normalizer = json.loads(obj.read_text())
+    normalizer["1"][field] = value
+    obj.write_text(json.dumps(normalizer))
+    desc.update(sha256=digest(obj), bytes=obj.stat().st_size)
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(SchemaError, match="normalizer"):
+        TemporalDataset(path, lazy_records=True)

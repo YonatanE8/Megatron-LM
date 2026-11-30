@@ -76,16 +76,19 @@ class WaveformRecording:
                 raise SchemaError(f"overlapping waveform blocks on channel {cid}")
             self.series[cid] = ([b.start_us for b in runs], [b.last_us for b in runs], runs)
 
-    def read(self, window, *, max_events):
+    def read(self, window, *, max_events, evidence_end_us=None):
         """Reconstruct typed event rows in source identity order within the bounded window."""
         if window.record_key != self.record_key or int64(max_events, "max_events") < 0:
             raise SchemaError("waveform record or window capacity mismatch")
+        stop = window.b_us if evidence_end_us is None else int64(evidence_end_us, "evidence_end_us")
+        if stop < window.b_us or stop - window.a_us >= 1 << 63:
+            raise SchemaError("invalid waveform evidence boundary")
         selections, count = [], 0
         for cid, (starts, ends, runs) in self.series.items():
-            for j in range(bisect_left(ends, window.a_us), bisect_left(starts, window.b_us)):
+            for j in range(bisect_left(ends, window.a_us), bisect_left(starts, stop)):
                 b = runs[j]
                 lo = max(0, -((b.start_us - window.a_us) // b.period_us))
-                hi = min(len(b.value), -((b.start_us - window.b_us) // b.period_us))
+                hi = min(len(b.value), -((b.start_us - stop) // b.period_us))
                 count += hi - lo
                 if count > max_events:
                     raise SchemaError(f"{window.window_id}: waveform event budget exceeded")

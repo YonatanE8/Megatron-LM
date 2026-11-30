@@ -20,7 +20,7 @@ class PatchFeatures:
 
 def coordinates(keys, channels, periods_us):
     """Materialize view-independent physical coordinates for context or scheduled queries."""
-    periods = np.asarray(periods_us, dtype=np.float64)
+    periods = np.asarray(periods_us)
     if (
         periods.ndim != 1
         or not len(periods)
@@ -28,8 +28,11 @@ def coordinates(keys, channels, periods_us):
         or np.any(periods <= 0)
     ):
         raise SchemaError("Fourier periods must be finite positive durations")
-    start = keys[:, 0].astype(np.float64)
-    phase = (start[:, None] % periods) * (2 * np.pi / periods)
+    # Reduce integer microseconds before promotion so adjacent ticks remain distinct
+    # even for relative times above the exact integer range of binary64.
+    ticks = keys[:, 0]
+    phase = (ticks[:, None] % periods) * (2 * np.pi / periods)
+    start = ticks.astype(np.float64)
     geometry = np.column_stack(
         (np.sin(phase), np.cos(phase), np.log1p(np.abs(start) / 1e6))
     ).astype("<f4")

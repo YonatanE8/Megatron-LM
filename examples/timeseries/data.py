@@ -275,6 +275,24 @@ class TemporalDataset:
         self.registry = load("registry")
         self.channels = validate_registry(self.registry)
         self.normalizer = load("normalizer")
+        if self.normalizer.keys() != {str(cid) for cid in self.channels}:
+            raise SchemaError("normalizer channel identities disagree with the registry")
+        for cid, channel in self.channels.items():
+            stats = self.normalizer[str(cid)]
+            count, mean, scale = (stats.get(k) for k in ("count", "mean", "scale"))
+            if (
+                type(count) is not int
+                or count < 0
+                or stats.get("unit") != channel.unit
+                or type(mean) not in (int, float)
+                or not np.isfinite(mean)
+                or (count == 0 and (scale is not None or mean != 0))
+                or (
+                    count > 0
+                    and (type(scale) not in (int, float) or not np.isfinite(scale) or scale <= 0)
+                )
+            ):
+                raise SchemaError(f"invalid training normalizer for channel {cid}")
         supplied = {
             cid: v["fallback_scale"] for cid, v in self.normalizer.items() if "fallback_scale" in v
         }
@@ -329,14 +347,21 @@ class TemporalDataset:
     def read_window(self, index, *, evidence_end_us=None):
         """Read a bounded teacher horizon while preserving the original student origin and history."""
         w = self.windows[index]
-        stop = w.b_us if evidence_end_us is None else int64(evidence_end_us, "evidence_end_us")
-        if stop < w.b_us:
-            raise SchemaError("evidence boundary precedes the end of the history")
-        if self.splits["mode"] == "chronological" and stop > self.splits["intervals"][w.split][1]:
-            raise SchemaError(f"{w.window_id}: evidence horizon crosses split")
+        stop = self.checked_evidence_end(w, evidence_end_us)
         batch = self._record(w.record_key)
         lo, hi = np.searchsorted(batch.event_time_us, [w.a_us, stop])
         return TemporalBatch(w, batch.select(slice(lo, hi)))
+
+    def checked_evidence_end(self, w, evidence_end_us):
+        """Check evidence bounds for either a native or event recording before reading it."""
+        stop = w.b_us if evidence_end_us is None else int64(evidence_end_us, "evidence_end_us")
+        if stop < w.b_us:
+            raise SchemaError("evidence boundary precedes the end of the history")
+        if stop - w.a_us >= 1 << 63:
+            raise SchemaError("overflowing evidence horizon")
+        if self.splits["mode"] == "chronological" and stop > self.splits["intervals"][w.split][1]:
+            raise SchemaError(f"{w.window_id}: evidence horizon crosses split")
+        return stop
 
     def channel_status(self, window, channel_id, tick):
         """Return the last issued channel-status revision known at the window origin."""

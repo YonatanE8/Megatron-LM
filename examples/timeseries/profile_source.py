@@ -16,23 +16,29 @@ from examples.timeseries.pretrain_jepa import Pretraining, launch
 from examples.timeseries.runner import RecipeData, SmokeConfig, hash_arrays
 from examples.timeseries.transport import share_fields
 from examples.timeseries.waveform_fixture import ARRAYS, open_native
-from megatron.temporal_data.schema import EventBatch
+from megatron.temporal_data.schema import EventBatch, TemporalBatch
 from megatron.training.callbacks import Callback
 
 
 class SourceProfile(RecipeData):
     def views(self, index):
-        if not self.measuring:
-            return super().views(index)
-        if index is None:
-            raise AssertionError("source profile expects real training windows")
         t = time.perf_counter()
-        epoch, index = divmod(index, len(self.ds))
-        w = self.ds.windows[index]
-        batch = self.native.read(w, max_events=self.max_events) if self.native else self.ds[index]
-        self.read_seconds += time.perf_counter() - t
+        epoch, position = divmod(0 if index is None else index, len(self.ds))
+        w = self.ds.windows[position]
+        end = self.evidence_end(w) if index is not None and self.policy.mode == "future" else w.b_us
+        if self.native:
+            end = self.ds.checked_evidence_end(w, end)
+            batch = self.native.read(w, max_events=self.max_events, evidence_end_us=end)
+        else:
+            batch = self.ds.read_window(position, evidence_end_us=end)
+        if index is None:
+            batch = TemporalBatch(w, batch.events.select(slice(0, 0)))
+        read_time = time.perf_counter() - t
         t = time.perf_counter()
         x, q, teacher, plan = self.views_for_batch(batch, epoch=epoch)
+        if not self.measuring or index is None:
+            return x, q, teacher, plan
+        self.read_seconds += read_time
         self.collate_seconds += time.perf_counter() - t
         arrays = [getattr(batch.events, f.name) for f in fields(EventBatch)]
         payload_bytes = sum(

@@ -6,7 +6,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from megatron.temporal_data.features import materialize
+from megatron.temporal_data.features import coordinates, materialize
 from megatron.temporal_data.patches import PatchPolicy, index_patches
 from megatron.temporal_data.schema import (
     ChannelSpec,
@@ -215,3 +215,14 @@ def test_future_reports_capped_rows_per_scheduled_cell():
     assert plan.omitted_teacher_rows == 2 and plan.omitted_per_query == (2, 0)
     np.testing.assert_array_equal(plan.queries[:, 0], [40, 50])
     np.testing.assert_array_equal(plan.teacher.rows[:, 0], [1, 4])
+
+
+def test_fourier_phase_preserves_large_integer_offsets():
+    _, channels, _ = timeline([], [])
+    starts = [2**60 + 5, 2**60 + 6]
+    keys = np.array([(t, 1, 0) for t in starts], dtype="<i8")
+    geometry, _, _ = coordinates(keys, channels, [10, 37])
+    phases = np.array([[2 * np.pi * (t % period) / period for period in (10, 37)] for t in starts])
+    np.testing.assert_allclose(
+        geometry[:, :4], np.column_stack((np.sin(phases), np.cos(phases))), atol=1e-7
+    )

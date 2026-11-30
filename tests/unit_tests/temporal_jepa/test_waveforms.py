@@ -109,3 +109,14 @@ def test_decimated_waveform_retains_source_sequence_steps(tmp_path):
         actual = native.read(window, max_events=65536).events
         for f in fields(EventBatch):
             np.testing.assert_array_equal(getattr(actual, f.name), getattr(expected, f.name))
+
+    w = data.ds.windows[0]
+    end = w.b_us + 240_000_000
+    expected = data.ds.read_window(0, evidence_end_us=end)
+    extended = native.read(w, max_events=65536, evidence_end_us=end)
+    assert extended.window == expected.window == w
+    assert (extended.events.event_time_us >= w.b_us).any()
+    for f in fields(EventBatch):
+        np.testing.assert_array_equal(
+            getattr(extended.events, f.name), getattr(expected.events, f.name)
+        )
