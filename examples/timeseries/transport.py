@@ -39,13 +39,15 @@ def share_fields(fields, schema, group, device):
         indices = [i for i, (dt, _) in enumerate(schema) if dt == dtype]
         sizes = [prod(shapes[i]) for i in indices]
         total = sum(sizes)
-        if source:
+        if not total:
+            # Preserve the collective schedule even when every field of this type is empty.
+            packed = torch.zeros(1, dtype=dtype, device=device)
+        elif source:
             packed = torch.cat([values[i].reshape(-1) for i in indices])
         else:
             packed = torch.empty(total, dtype=dtype, device=device)
-        if total:
-            dist.broadcast(packed, src, group=group)
-        for i, field in zip(indices, packed.split(sizes)):
+        dist.broadcast(packed, src, group=group)
+        for i, field in zip(indices, packed[:total].split(sizes)):
             result[i] = field.view(shapes[i])
     return result
 

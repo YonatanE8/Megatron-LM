@@ -15,7 +15,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
 
-def test_typed_transport_preserves_large_clocks_empty_rows_and_known_false():
+def test_typed_transport_preserves_large_clocks_empty_rows_and_known_false(monkeypatch):
     Utils.initialize_model_parallel(2, 1)
     try:
         group = ProcessGroupCollection.use_mpu_process_groups().tp
@@ -25,10 +25,24 @@ def test_typed_transport_preserves_large_clocks_empty_rows_and_known_false():
             if group.rank() == 0
             else None
         )
+        order = []
+        broadcast = dist.broadcast
+
+        def record(tensor, *args, **kwargs):
+            order.append(tensor.dtype)
+            return broadcast(tensor, *args, **kwargs)
+
+        monkeypatch.setattr(dist, "broadcast", record)
         ticks, known, empty = share_fields(payload, schema, group, torch.device("cuda"))
         assert ticks.tolist() == [2**54 + 3] and ticks.dtype == torch.int64
         assert known.tolist() == [[True, False]] and known.dtype == torch.bool
         assert empty.shape == (0, 7) and empty.dtype == torch.float32
+        first = list(order)
+        order.clear()
+        tail = tuple(x[:0] for x in payload) if payload is not None else None
+        tail_fields = share_fields(tail, schema, group, torch.device("cuda"))
+        assert [v.shape for v in tail_fields] == [(0,), (0, 2), (0, 7)]
+        assert first == order == [torch.int64, torch.int64, torch.bool, torch.float32]
     finally:
         Utils.destroy_model_parallel()
 
