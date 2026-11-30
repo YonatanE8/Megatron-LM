@@ -133,7 +133,7 @@ class Fitting(Pretraining):
     def forward_step(self, iterator, model):
         i = next(iterator)
         data = self.data
-        index = 0 if i is None else i
+        index = 0 if i is None else i % len(data.ds)
         w = data.ds.windows[index]
         geom, channel, _ = coordinates(
             np.array([[5 * 60_000_000, 0, 0]], dtype="<i8"), data.ds.channels, data.periods

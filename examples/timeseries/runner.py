@@ -1,19 +1,25 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Finite deterministic external iteration and smoke-recipe configuration."""
 
+import fcntl
 import hashlib
+import json
 import multiprocessing
+import os
+import tempfile
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 
 import numpy as np
 import yaml
 
 from examples.timeseries.data import TemporalDataset, digest, json_bytes
 from megatron.temporal_data.features import coordinates, materialize
-from megatron.temporal_data.patches import PatchPolicy
-from megatron.temporal_data.schema import TemporalBatch
-from megatron.temporal_data.views import ViewPolicy, make_views
+from megatron.temporal_data.patches import PatchPolicy, index_patches
+from megatron.temporal_data.schema import SchemaError, TemporalBatch
+from megatron.temporal_data.views import ViewPolicy, make_views, selection_seed
 
 
 def hash_arrays(arrays):
@@ -49,6 +55,7 @@ class SmokeConfig:
     view: dict | None = None
     bucket_windows: int = 1
     pool_weights: dict | None = None
+    attention_budget: int | None = None
 
     @classmethod
     def read(cls, path):
@@ -75,6 +82,10 @@ class SmokeConfig:
             <= 0
         ):
             raise ValueError("invalid temporal recipe version or dimensions")
+        if cfg.attention_budget is not None and (
+            type(cfg.attention_budget) is not int or cfg.attention_budget <= 0
+        ):
+            raise ValueError("attention_budget must be positive")
         if cfg.pool_weights is not None:
             if (
                 not isinstance(cfg.pool_weights, dict)
@@ -94,9 +105,19 @@ class WindowSchedule:
     """Reconstruct the next real IDs from the trainer's committed count after prefetch or replay."""
 
     def __init__(
-        self, indices, *, rank, size, global_batch, committed=None, eval_batches=None, micro_batch=1
+        self,
+        indices,
+        *,
+        rank,
+        size,
+        global_batch,
+        committed=None,
+        eval_batches=None,
+        micro_batch=1,
+        epoch_order=None,
     ):
         self.indices = tuple(indices)
+        self.epoch_order = epoch_order
         self.rank, self.size = rank, size
         if micro_batch <= 0 or not 0 <= rank < size or global_batch % (size * micro_batch):
             raise ValueError("incompatible data lane and global batch")
@@ -111,11 +132,17 @@ class WindowSchedule:
         return self
 
     def __next__(self):
+        indices = self.indices
         if self.committed is not None:
             start = self.committed()
             if start != self.last_commit:
                 self.last_commit, self.micro = start, 0
-            if start >= len(self.indices):
+            if self.epoch_order is not None:
+                if not indices:
+                    raise ValueError("training split has no admitted windows")
+                epoch, start = divmod(start, len(indices))
+                indices = self.epoch_order(epoch)
+            if start >= len(indices):
                 raise StopIteration
             if self.micro >= self.microbatches:
                 raise RuntimeError("external iterator advanced beyond uncommitted batch")
@@ -125,7 +152,7 @@ class WindowSchedule:
             position = self.micro * self.size * self.micro_batch + self.rank
             self.micro = (self.micro + 1) % (self.eval_batches * self.microbatches)
         positions = range(position, position + self.micro_batch * self.size, self.size)
-        windows = tuple(self.indices[i] if i < len(self.indices) else None for i in positions)
+        windows = tuple(indices[i] if i < len(indices) else None for i in positions)
         return windows[0] if self.micro_batch == 1 else windows
 
 
@@ -134,7 +161,7 @@ class ViewReader:
 
     def __init__(self, manifest, cfg):
         self.manifest_path = manifest
-        self.ds = TemporalDataset(manifest)
+        self.ds = TemporalDataset(manifest, lazy_records=True)
         self.cfg = cfg
         self.patches = PatchPolicy(
             {c: cfg.cell_minutes * 60_000_000 for c in self.ds.channels}, cfg.slots, cfg.max_tokens
@@ -157,17 +184,22 @@ class ViewReader:
         )
 
     def views(self, index):
-        index_or_first = 0 if index is None else index
+        epoch, index_or_first = divmod(0 if index is None else index, len(self.ds.windows))
         w = self.ds.windows[index_or_first]
         end = self.evidence_end(w) if self.policy.mode == "future" and index is not None else w.b_us
         batch = self.ds.read_window(index_or_first, evidence_end_us=end)
         if index is None:
             batch = TemporalBatch(batch.window, batch.events.select(slice(0, 0)))
-        return self.views_for_batch(batch)
+        return self.views_for_batch(batch, epoch=epoch)
 
-    def views_for_batch(self, batch):
+    def views_for_batch(self, batch, *, epoch=0):
         """Construct identical features and alignment for any reader satisfying TemporalBatch."""
-        v = make_views(batch, self.ds.channels, self.policy, seed=self.cfg.seed)
+        v = make_views(
+            batch,
+            self.ds.channels,
+            replace(self.policy, epoch=self.policy.epoch + epoch),
+            seed=self.cfg.seed,
+        )
 
         def features(index):
             return materialize(
@@ -186,35 +218,43 @@ class RecipeData(ViewReader):
 
     def __init__(self, manifest, cfg, *, supervised=False):
         super().__init__(manifest, cfg)
-        self.indices = {key: [] for key in ("train", "validation", "test")}
-        for i, w in enumerate(self.ds.windows):
-            if self.policy.mode == "future" and not supervised:
-                if (
-                    self.ds.splits["mode"] == "chronological"
-                    and self.evidence_end(w) > self.ds.splits["intervals"][w.split][1]
-                ):
-                    continue
-            elif w.split == "train" and not supervised:
-                # Admission for this retrospective recipe depends on history only.
-                if make_views(self.ds[i], self.ds.channels, self.policy, seed=cfg.seed).reason:
-                    continue
-            self.indices[w.split].append(i)
-        np.random.Generator(np.random.PCG64(cfg.seed)).shuffle(self.indices["train"])
-        if cfg.bucket_windows > 1:
-            # Bound lookahead within the seeded training order. Only the visible prefix
-            # determines the sort key, including for prospective prediction.
-            train = self.indices["train"]
-
-            def visible_length(i):
-                return len(
-                    make_views(
-                        self.ds[i], self.ds.channels, self.policy, seed=cfg.seed
-                    ).context.keys
+        manifest_hash = digest(manifest)
+        self._orders = {}
+        self._cache_epoch = None
+        identity = {
+            "version": 1,
+            "manifest": manifest_hash,
+            "view": asdict(self.policy),
+            "seed": cfg.seed,
+            "supervised": supervised,
+            "attention_budget": cfg.attention_budget,
+        }
+        if int(os.getenv("WORLD_SIZE", "1")) > 1 or os.getenv("MEGATRON_TEMPORAL_INDEX_DIR"):
+            directory = Path(
+                os.getenv(
+                    "MEGATRON_TEMPORAL_INDEX_DIR",
+                    Path(tempfile.gettempdir()) / f"megatron-temporal-{os.getuid()}",
                 )
-
-            for start in range(0, len(train), cfg.bucket_windows):
-                span = slice(start, start + cfg.bucket_windows)
-                train[span] = sorted(train[span], key=visible_length)
+            )
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            key = hashlib.sha256(json_bytes(identity)).hexdigest()
+            path = directory / (key + ".json")
+            with (directory / (key + ".lock")).open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not path.exists():
+                    index = self._admission(supervised)
+                    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as staged:
+                        staged.write(json_bytes(index))
+                        staged.flush()
+                        os.fsync(staged.fileno())
+                    os.replace(staged.name, path)
+                admission = json.loads(path.read_bytes())
+        else:
+            admission = self._admission(supervised)
+        self.lengths = admission["lengths"]
+        self.rejected = admission["rejected"]
+        self._orders = admission["indices"]
+        self.indices = {**self._orders, "train": self.train_order(0)}
         self.eval_batches = max(
             1,
             max(
@@ -224,16 +264,18 @@ class RecipeData(ViewReader):
         )
         self.contract = {
             "format": 1,
-            "manifest": digest(manifest),
+            "manifest": manifest_hash,
             "registry": self.ds.registry,
             "normalizer": self.ds.normalizer,
             "geometry": {
                 k: v
                 for k, v in asdict(cfg).items()
-                if k not in ("view", "bucket_windows", "pool_weights")
+                if k not in ("view", "bucket_windows", "pool_weights", "attention_budget")
             },
             "schedule": hashlib.sha256(json_bytes(self.indices)).hexdigest(),
         }
+        if cfg.attention_budget is not None:
+            self.contract["attention_budget"] = cfg.attention_budget
         if cfg.pool_weights and not supervised:
             self.contract["pool_weights"] = cfg.pool_weights
         if cfg.bucket_windows > 1:
@@ -241,6 +283,88 @@ class RecipeData(ViewReader):
         if cfg.view is not None and not supervised:
             self.contract["view_policy"] = cfg.view
         self.query_width = 2 * len(self.periods) + 2 + len(self.ds.channels)
+
+    def _admission(self, supervised):
+        indices = {s: [] for s in ("train", "validation", "test")}
+        rejected = Counter()
+        lengths = []
+        for i, w in enumerate(self.ds.windows):
+            length = None
+            reason = ""
+            if (
+                not supervised
+                and self.policy.mode == "future"
+                and self.ds.splits["mode"] == "chronological"
+                and self.evidence_end(w) > self.ds.splits["intervals"][w.split][1]
+            ):
+                reason = "split_horizon"
+            else:
+                try:
+                    batch = self.ds[i]
+                    if supervised:
+                        e = batch.events
+                        idx = index_patches(
+                            e,
+                            w,
+                            self.patches,
+                            include=e.available_time_known
+                            & (e.available_time_us <= w.origin_us)
+                            & (e.event_time_us <= w.origin_us),
+                        )
+                        sc, st, sq = len(idx.keys), 0, 0
+                    else:
+                        plan = make_views(batch, self.ds.channels, self.policy, seed=self.cfg.seed)
+                        sc, st, sq = (
+                            len(plan.context.keys),
+                            len(plan.teacher.keys),
+                            len(plan.queries),
+                        )
+                        if self.policy.mode == "future":
+                            st = sq * self.policy.teacher_subpatch_cap
+                        elif w.split == "train":
+                            reason = plan.reason
+                    length = [sc, st, sq]
+                    # For later retrospective epochs, each branch can span the entire unmasked window.
+                    work = sc**2 + st**2 + (sc + sq) ** 2
+                    if (
+                        self.cfg.attention_budget is not None
+                        and not supervised
+                        and self.policy.mode != "future"
+                    ):
+                        total = len(index_patches(batch.events, w, self.patches).keys)
+                        work = max(work, 3 * total**2)
+                    if self.cfg.attention_budget is not None and work > self.cfg.attention_budget:
+                        reason = "attention_budget"
+                except SchemaError as exc:
+                    if "budget exceeded" not in str(exc):
+                        raise
+                    reason = "patch_budget"
+            lengths.append(length)
+            if reason:
+                rejected[f"{w.split}/{reason}"] += 1
+            else:
+                indices[w.split].append(i)
+        return {"indices": indices, "lengths": lengths, "rejected": dict(rejected)}
+
+    def train_order(self, epoch):
+        """Encode logical epoch in the sample ID passed to every rank and reader."""
+        if self._cache_epoch != epoch:
+            train = self._orders["train"].copy()
+            seed = (
+                self.cfg.seed
+                if epoch == 0
+                else selection_seed(self.cfg.seed, epoch, "train", 0, "order-v1")
+            )
+            np.random.Generator(np.random.PCG64(seed)).shuffle(train)
+            span = self.cfg.bucket_windows
+            if span > 1:
+                for start in range(0, len(train), span):
+                    train[start : start + span] = sorted(
+                        train[start : start + span], key=lambda i: self.lengths[i][0]
+                    )
+            self._train_order = [epoch * len(self.ds.windows) + i for i in train]
+            self._cache_epoch = epoch
+        return self._train_order
 
 
 _worker_source = None
@@ -277,7 +401,15 @@ class PrefetchedViews:
     def get(self, index, stride):
         if index is None:
             return self.data.views(None)
-        order, pos = self.positions[index]
+        epoch, physical = divmod(index, len(self.data.ds.windows))
+        if epoch and self.data.ds.windows[physical].split == "train":
+            order = self.data.train_order(epoch)
+            if getattr(self, "_epoch", None) != epoch:
+                self._epoch = epoch
+                self._epoch_positions = {i: p for p, i in enumerate(order)}
+            pos = self._epoch_positions[index]
+        else:
+            order, pos = self.positions[index]
         next_ids = order[pos : pos + self.capacity * stride : stride]
         for stale in self.pending.keys() - set(next_ids):
             future = self.pending.pop(stale)

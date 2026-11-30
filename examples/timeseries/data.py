@@ -252,7 +252,7 @@ def publish(root, registry, windows, records, *, splits, availability=(), proven
 class TemporalDataset:
     """Hash-checked immutable mmap reader with indexed, half-open time slicing."""
 
-    def __init__(self, manifest_path, *, object_root=None) -> None:
+    def __init__(self, manifest_path, *, object_root=None, lazy_records=False) -> None:
         path = Path(manifest_path)
         self.manifest = m = json.loads(path.read_bytes())
         root = Path(object_root) if object_root is not None else path.parent
@@ -285,25 +285,40 @@ class TemporalDataset:
         owners = _check_windows(self.windows, self.splits)
         rows = load("availability") if "availability" in m else ()
         self.availability = _availability(rows, owners, self.channels)
-        self.records = {}
-        offsets = [0]
-        for rec in m["records"]:
-            key = tuple(rec["key"])
-            if key in self.records:
-                raise SchemaError(f"duplicate recording {key}")
-            batch = EventBatch(
-                **{f.name: array(rec["columns"][f.name]) for f in fields(EventBatch)}
-            )
-            batch.validate(self.channels, len(self.registry["flags"]))
-            self.records[key] = batch
-            offsets.append(offsets[-1] + len(batch.value))
-        stored = array(m["record_offsets"])
+        records = {tuple(rec["key"]): rec["columns"] for rec in m["records"]}
+        offsets = array(m["record_offsets"])
         if (
-            stored.dtype != "<i8"
-            or not np.array_equal(stored, offsets)
-            or set(self.records) != set(owners)
+            len(records) != len(m["records"])
+            or set(records) != set(owners)
+            or offsets.dtype != "<i8"
+            or offsets.shape != (len(records) + 1,)
+            or offsets[0] != 0
         ):
             raise SchemaError("record offsets or identities disagree with index")
+        self.records = {}
+        self._sources = {}
+        for (key, columns), count in zip(records.items(), np.diff(offsets), strict=True):
+            if columns["value"]["shape"] != [int(count)]:
+                raise SchemaError("record offsets disagree with column length")
+            self._sources[key] = columns
+        self._root = root
+        if not lazy_records:
+            for key in records:
+                self._record(key)
+
+    def _record(self, key):
+        if key not in self.records:
+            columns = {}
+            for field in fields(EventBatch):
+                info = self._sources[key][field.name]
+                col = np.load(_checked_path(self._root, info), mmap_mode="r", allow_pickle=False)
+                if list(col.shape) != info["shape"] or col.dtype.str != info["dtype"]:
+                    raise SchemaError("column header disagrees with manifest")
+                columns[field.name] = col
+            batch = EventBatch(**columns)
+            batch.validate(self.channels, len(self.registry["flags"]))
+            self.records[key] = batch
+        return self.records[key]
 
     def __len__(self):
         return len(self.windows)
@@ -319,7 +334,7 @@ class TemporalDataset:
             raise SchemaError("evidence boundary precedes the end of the history")
         if self.splits["mode"] == "chronological" and stop > self.splits["intervals"][w.split][1]:
             raise SchemaError(f"{w.window_id}: evidence horizon crosses split")
-        batch = self.records[w.record_key]
+        batch = self._record(w.record_key)
         lo, hi = np.searchsorted(batch.event_time_us, [w.a_us, stop])
         return TemporalBatch(w, batch.select(slice(lo, hi)))
 

@@ -163,6 +163,7 @@ class Pretraining:
                     (lambda: get_train_state().consumed_train_samples) if s == "train" else None
                 ),
                 eval_batches=self.data.eval_batches,
+                epoch_order=self.data.train_order if s == "train" else None,
             )
             for s in ("train", "validation", "test")
         )
@@ -299,8 +300,17 @@ class Pretraining:
             stream.write(
                 json.dumps(
                     {
-                        "window": self.data.ds.windows[i].window_id if i is not None else None,
+                        "window": (
+                            self.data.ds.windows[i % len(self.data.ds)].window_id
+                            if i is not None
+                            else None
+                        ),
                         "view": view_hash.hexdigest(),
+                        "epoch": None if i is None else i // len(self.data.ds),
+                        "selection_attempts": plan.attempts,
+                        "empty_reason": plan.reason,
+                        "target_groups": plan.target_group_count,
+                        "omitted_teacher_rows": plan.omitted_teacher_rows,
                         "input_sha256": hash_arrays(fields),
                         "support": len(plan.prediction_rows),
                         "cursor": get_train_state().consumed_train_samples,

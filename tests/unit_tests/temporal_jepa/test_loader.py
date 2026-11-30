@@ -139,3 +139,51 @@ def test_length_buckets_preserve_bounded_membership_and_restore_order(tmp_path):
     for rank in (0, 1):
         loader = WindowSchedule(after, rank=rank, size=2, global_batch=4, committed=lambda: 8)
         assert [next(loader), next(loader)] == [after[8 + rank], after[10 + rank]]
+
+
+def test_cross_epoch_tail_and_view_replay(tmp_path, monkeypatch):
+    archive = os.environ.get("MEGATRON_UCI_HOUSEHOLD_ZIP")
+    if not archive:
+        pytest.skip("provision the public UCI ZIP for the epoch test")
+    path = prepare_uci(Path(archive), tmp_path / "public", False)
+    cfg = SmokeConfig.read(
+        Path(__file__).resolve().parents[3] / "examples/timeseries/configs/smoke.yaml"
+    )
+    monkeypatch.setenv("MEGATRON_TEMPORAL_INDEX_DIR", str(tmp_path / "indices"))
+    data = RecipeData(path, cfg)
+    peer = RecipeData(path, cfg)
+    assert not peer.ds.records
+    n = len(data.indices["train"])
+    start = [n - 1]
+
+    def lanes(source):
+        return [
+            WindowSchedule(
+                source.indices["train"],
+                rank=r,
+                size=2,
+                global_batch=4,
+                committed=lambda: start[0],
+                epoch_order=source.train_order,
+            )
+            for r in (0, 1)
+        ]
+
+    loaders = lanes(data)
+    assert [next(loaders[r]) for r in (0, 1, 0, 1)] == [data.indices["train"][-1], None, None, None]
+    start[0] = n
+    restored = lanes(peer)
+    ids = [next(loaders[r]) for r in (0, 1, 0, 1)]
+    assert ids == [next(restored[r]) for r in (0, 1, 0, 1)]
+    assert {i % len(data.ds) for i in data.train_order(1)} == set(data.indices["train"])
+    assert all(i // len(data.ds) == 1 for i in ids)
+    workers = PrefetchedViews(peer, 2)
+    try:
+        for i in ids:
+            v = data.views(i)[3]
+            np.testing.assert_array_equal(workers.get(i, 2)[3].queries, v.queries)
+            assert not np.array_equal(data.views(i % len(data.ds))[3].queries, v.queries)
+    finally:
+        workers.close()
+    limited = RecipeData(path, replace(cfg, attention_budget=1))
+    assert not limited.indices["train"] and limited.rejected["train/attention_budget"] >= n
