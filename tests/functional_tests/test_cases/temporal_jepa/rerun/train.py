@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 
+import torch
 import torch.distributed as dist
 
 from examples.timeseries.callbacks import MomentumCallback
@@ -25,7 +26,16 @@ class Replay(Pretraining):
         counter = int(unwrap_model(model).committed_updates)
         with (self.audit_dir / f"attempt-{dist.get_rank()}.jsonl").open("a") as stream:
             stream.write(
-                json.dumps({"cursor": cursor, "phase": state.state.name, "teacher_update": counter})
+                json.dumps(
+                    {
+                        "cursor": cursor,
+                        "phase": state.state.name,
+                        "teacher_update": counter,
+                        "device_uuid": str(
+                            torch.cuda.get_device_properties(torch.cuda.current_device()).uuid
+                        ),
+                    }
+                )
                 + "\n"
             )
 
@@ -35,7 +45,7 @@ class Replay(Pretraining):
                 total.detach(),
                 lambda _: cursor == self.data.cfg.global_batch_size and dist.get_rank() == 0,
                 "temporal nonfatal replay diagnostic",
-                fatal=False,
+                fatal=self.require_checkpoint,
             )
             return total, count, metrics
 
@@ -46,9 +56,12 @@ def main():
     p = argparse.ArgumentParser(add_help=False)
     for name in ("run-config", "data-manifest", "audit-dir"):
         p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument("--require-diagnostic-checkpoint", action="store_true")
     options, rest = p.parse_known_args()
     data = RecipeData(options.data_manifest, SmokeConfig.read(options.run_config))
-    launch(Replay(data), data, options, rest, callbacks=[MomentumCallback()])
+    recipe = Replay(data)
+    recipe.require_checkpoint = options.require_diagnostic_checkpoint
+    launch(recipe, data, options, rest, callbacks=[MomentumCallback()])
 
 
 if __name__ == "__main__":
