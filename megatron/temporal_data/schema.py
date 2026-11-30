@@ -149,6 +149,15 @@ class Window:
     origin_us: int
     split: str
 
+    @classmethod
+    def from_mapping(cls, row):
+        """Read v1 fields, allowing additive annotations and an absent encounter ID."""
+        values = {"encounter_id": "", **row}
+        try:
+            return cls(**{f.name: values[f.name] for f in fields(cls)})
+        except KeyError as exc:
+            raise SchemaError(f"missing window field {exc.args[0]}") from exc
+
     def __post_init__(self):
         for name in ("a_us", "b_us", "origin_us"):
             int64(getattr(self, name), name)

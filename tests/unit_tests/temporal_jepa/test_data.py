@@ -212,3 +212,26 @@ def test_measured_data_round_trip(tmp_path, irregular):
     labels = json.loads((path.parent / "labels.json").read_text())
     assert labels["manifest_sha256"] == digest(path)
     assert len(labels["labels"]) == len(ds) == 313
+
+
+def test_additive_minor_fields_and_optional_availability(tmp_path):
+    source = source_dir(tmp_path / "src")
+    index = source / "windows.jsonl"
+    windows = [json.loads(row) for row in index.read_text().splitlines()]
+    for window in windows:
+        del window["encounter_id"]
+        window["annotation"] = "v1 minor extension"
+    index.write_text("".join(json.dumps(w) + "\n" for w in windows))
+    path = prepare_events(source, tmp_path / "v1")
+    manifest = json.loads(path.read_bytes())
+    manifest["minor"] = 1
+    manifest["optional_metadata"] = {"reader_hint": 2}
+    del manifest["availability"]
+    replay = path.with_name("compatible.json")
+    replay.write_text(json.dumps(manifest))
+    data = TemporalDataset(replay)
+    assert data[0].window.encounter_id == ""
+    assert data.channel_status(data[0].window, 2, 0) == "unknown"
+    np.testing.assert_array_equal(data[0].events.value, [2.5, 0, 0])
+    with pytest.raises(SchemaError, match="missing window field origin_us"):
+        Window.from_mapping({k: v for k, v in windows[0].items() if k != "origin_us"})

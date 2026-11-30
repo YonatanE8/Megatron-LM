@@ -52,7 +52,7 @@ def event_records(source, registry, windows):
     with (source / "events.csv").open(newline="", encoding="utf8") as stream:
         for line, row in enumerate(csv.DictReader(stream), 2):
             key = (row["dataset_id"], row["record_id"])
-            if owners.get(key) != (row["entity_id"], row["encounter_id"]):
+            if owners.get(key) != (row["entity_id"], row.get("encounter_id", "")):
                 raise SchemaError(f"events.csv:{line}: record identity disagrees with window")
             cid = _number(row["channel_id"], "channel_id")
             if cid not in channels:
@@ -95,7 +95,7 @@ def prepare_events(source, output):
     """Read the neutral interchange from a directory and publish its immutable manifest."""
     registry = json.loads((source / "registry.json").read_text())
     with (source / "windows.jsonl").open() as stream:
-        windows = [Window(**json.loads(row)) for row in stream]
+        windows = [Window.from_mapping(json.loads(row)) for row in stream]
     availability = []
     if (source / "availability.csv").exists():
         with (source / "availability.csv").open(newline="") as stream:
