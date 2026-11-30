@@ -47,16 +47,34 @@ class JointEmbeddingModel(MegatronModule):
 
     def __init__(self, config, encoder_factory, predictor, *, pg_collection, momentum=0.99) -> None:
         super().__init__(config)
-        if pg_collection is None or not 0 <= momentum < 1:
-            raise ValueError("explicit process groups and momentum in [0,1) required")
+        if pg_collection is None:
+            raise ValueError("explicit process groups required")
+        self.momentum_steps = 0
+        if isinstance(momentum, dict):
+            if set(momentum) != {"version", "start", "end", "updates"} or momentum["version"] != 1:
+                raise ValueError("unknown EMA schedule version or fields")
+            start, end, steps = momentum["start"], momentum["end"], momentum["updates"]
+            if not 0 <= start <= end < 1 or type(steps) is not int or steps <= 0:
+                raise ValueError("invalid linear EMA schedule")
+            self.momentum, self.momentum_end, self.momentum_steps = start, end, steps
+        else:
+            if not 0 <= momentum < 1:
+                raise ValueError("EMA momentum must be in [0,1)")
+            self.momentum = momentum
         self.pg_collection = pg_collection
         self.online = encoder_factory()
         self.predictor = predictor
-        self.target_ema = encoder_factory().float().requires_grad_(False).eval()
+        self.target_ema = encoder_factory()
+        if self.online is self.target_ema or set(self.online.parameters()) & set(
+            self.target_ema.parameters()
+        ):
+            raise ValueError(
+                "encoder factory must create independent online and teacher parameters"
+            )
+        self.target_ema.float().requires_grad_(False).eval()
         for x in (*self.target_ema.parameters(), *self.target_ema.buffers()):
             if x.is_floating_point():
                 mark_keep_in_fp32(x)
-        self.momentum = momentum
         self.register_buffer("committed_updates", torch.tensor(-1, dtype=torch.int64))
 
     def set_input_tensor(self, input_tensor):
@@ -72,26 +90,34 @@ class JointEmbeddingModel(MegatronModule):
         self.target_ema.eval()
         return self
 
+    @staticmethod
+    def _ema_state(module):
+        state = dict(module.named_parameters())
+        for name, value in module.named_buffers():
+            path, _, leaf = name.rpartition(".")
+            if leaf not in module.get_submodule(path)._non_persistent_buffers_set:
+                state[name] = value
+        return state
+
     @torch.no_grad()
     def _copy_online(self, momentum):
-        for getter in ("named_parameters", "named_buffers"):
-            online = dict(getattr(self.online, getter)())
-            targets = dict(getattr(self.target_ema, getter)())
-            if online.keys() != targets.keys():
-                raise ValueError("encoder and EMA state keys differ")
-            for name, target in targets.items():
-                src = online[name]
-                if src.shape != target.shape:
-                    raise ValueError(f"shard shape mismatch for {name}")
-                if target.is_floating_point():
-                    if target.dtype != torch.float32:
-                        raise ValueError(f"EMA lost FP32 precision: {name}")
-                    if momentum:
-                        target.lerp_(src.float(), 1 - momentum)
-                    else:
-                        target.copy_(src)
+        online = self._ema_state(self.online)
+        targets = self._ema_state(self.target_ema)
+        if online.keys() != targets.keys():
+            raise ValueError("encoder and EMA state keys differ")
+        for name, target in targets.items():
+            src = online[name]
+            if src.shape != target.shape:
+                raise ValueError(f"shard shape mismatch for {name}")
+            if target.is_floating_point():
+                if target.dtype != torch.float32:
+                    raise ValueError(f"EMA lost FP32 precision: {name}")
+                if momentum:
+                    target.lerp_(src.float(), 1 - momentum)
                 else:
                     target.copy_(src)
+            else:
+                target.copy_(src)
 
     @torch.no_grad()
     def initialize_from_online(self):
@@ -103,7 +129,11 @@ class JointEmbeddingModel(MegatronModule):
     @torch.no_grad()
     def update_after_success(self):
         """Apply EMA exactly once at the trainer's successful-step callback."""
-        self._copy_online(self.momentum)
+        momentum = self.momentum
+        if self.momentum_steps:
+            fraction = min(int(self.committed_updates) / self.momentum_steps, 1.0)
+            momentum += (self.momentum_end - momentum) * fraction
+        self._copy_online(momentum)
         self.committed_updates.add_(1)
 
     def encode(self, view):

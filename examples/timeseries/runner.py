@@ -29,7 +29,7 @@ class SmokeConfig:
     predictor_width: int
     predictor_heads: int
     predictor_layers: int
-    momentum: float
+    momentum: float | dict
     mask_fraction: float
     seed: int
     global_batch_size: int

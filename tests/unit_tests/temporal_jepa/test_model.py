@@ -130,3 +130,38 @@ def test_latent_alignment_and_teacher_isolation():
         assert linear.committed_updates.item() == 1
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_linear_ema_on_tied_weights_and_persistent_buffers():
+    class Tied(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.tensor([2.0]))
+            self.alias = self.weight
+            self.register_buffer("generation", torch.tensor(0))
+            self.register_buffer("scratch", torch.tensor([0.0]), persistent=False)
+
+    cfg = TransformerConfig(num_layers=1, hidden_size=4, num_attention_heads=1)
+    model = JointEmbeddingModel(
+        cfg,
+        Tied,
+        None,
+        pg_collection=object(),
+        momentum={"version": 1, "start": 0.5, "end": 0.75, "updates": 1},
+    )
+    model.initialize_from_online()
+    with torch.no_grad():
+        model.online.weight.fill_(6.0)
+        model.online.generation.fill_(3)
+        model.online.scratch.fill_(9.0)
+    model.update_after_success()
+    assert float(model.target_ema.weight) == 4.0
+    assert model.target_ema.alias is model.target_ema.weight
+    assert int(model.target_ema.generation) == 3
+    assert float(model.target_ema.scratch) == 0
+    model.initialize_from_online()
+    model.update_after_success()
+    assert float(model.target_ema.weight) == 4.5
+    assert int(model.committed_updates) == 2
+    with pytest.raises(ValueError, match="independent"):
+        JointEmbeddingModel(cfg, lambda: model.online, None, pg_collection=object())
