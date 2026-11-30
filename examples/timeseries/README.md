@@ -65,8 +65,6 @@ directory for changed data. The reader verifies every referenced digest on open.
 labels are written separately to `labels.json`, bound to the published manifest digest.
 The neutral CSV importer currently holds the unsorted input in memory during canonicalization.
 
-Run the offline tests with the real ZIP provisioned locally.
-
 A native waveform reader can supply one `WaveformBlock` per contiguous clock interval.
 Give each block its channel ID, first acquisition tick, integer period, first source sequence
 number and typed value, timing and flag arrays. NumPy memory maps are supported. Construct a
@@ -74,7 +72,65 @@ number and typed value, timing and flag arrays. NumPy memory maps are supported.
 `recording.read(window, max_events=capacity)` to obtain the same `TemporalBatch` accepted
 by the view and patch functions. A gap between two blocks contributes no sample rows.
 
+Run the offline tests with the real ZIP provisioned locally.
+
 ```sh
 MEGATRON_UCI_HOUSEHOLD_ZIP=/path/to/household.zip python -m pytest \
   --confcutdir=tests/unit_tests/temporal_jepa tests/unit_tests/temporal_jepa/test_data.py
 ```
+
+## Train, restart and export
+
+Use a Megatron development environment with working CUDA, NCCL and Transformer Engine.
+From the checkout root, run the following in Bash with two visible GPUs. The smoke recipe
+uses two encoder layers, four windows per global batch and eight optimizer iterations.
+The external iterator partitions whole windows across data-parallel ranks. Only training
+histories determine the pretraining schedule. The separate forecast label file is first
+opened during supervised fitting.
+
+```bash
+data=/tmp/power-measured
+run_dir=$(mktemp -d)
+recipe=(--run-config examples/timeseries/configs/smoke.yaml --data-manifest "$data/manifest.json")
+train=(python -m torch.distributed.run --standalone --nproc-per-node=2
+       -m examples.timeseries.pretrain_jepa "${recipe[@]}")
+"${train[@]}" --save "$run_dir/control" --audit-dir "$run_dir/control-trace"
+"${train[@]}" --save "$run_dir/resumed" --audit-dir "$run_dir/resumed-trace" \
+  --exit-interval 3 --save-interval 3
+"${train[@]}" --load "$run_dir/resumed" --save "$run_dir/resumed" \
+  --audit-dir "$run_dir/resumed-trace"
+python -m examples.timeseries.verify_resume --control "$run_dir/control" \
+  --resumed "$run_dir/resumed" --control-trace "$run_dir/control-trace" \
+  --resumed-trace "$run_dir/resumed-trace"
+python -m examples.timeseries.checkpoint export-encoder --checkpoint "$run_dir/control" \
+  --source online --output "$run_dir/encoder"
+```
+
+A restart checks the input manifest, registry, feature statistics, model and schedule
+descriptor, topology and the tracked checkpoint generation. Keep each completed generation
+and its descriptor. A damaged or incompatible tracked generation raises an error. To recover
+from a failed experiment, select a complete archived run directory with its original tracker.
+The exporter accepts `--source ema` to select the FP32 momentum encoder.
+
+## Fit a forecast head
+
+Use the same data directory, recipe and encoder artifact for both comparisons.
+Each example predicts active power five minutes beyond the end of its history.
+The model receives the public query horizon and available observations. The loss
+uses the separate label validity bit.
+
+```bash
+for mode in frozen full; do
+  python -m torch.distributed.run --standalone --nproc-per-node=2 \
+    -m examples.timeseries.finetune "${recipe[@]}" --task forecast \
+    --encoder "$run_dir/encoder" --encoder-mode "$mode" --labels "$data/labels.json" \
+    --save "$run_dir/$mode" --audit-dir "$run_dir/$mode-trace"
+done
+```
+
+The fit audit records parameter and buffer hashes at training start and end, along with
+direct optimizer group membership. Use the validation split for model selection and the
+test split for the final forecast metric. For a multirate replay, prepare the irregular
+fixture and start a separate run with its manifest. FLOP estimates in the shared trainer
+use its language-model formula. Compare temporal workloads by measured observations and
+eligible queries per second.
