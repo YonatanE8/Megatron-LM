@@ -17,12 +17,12 @@ from examples.timeseries.callbacks import MomentumCallback
 from examples.timeseries.pretrain_jepa import Pretraining, launch
 from examples.timeseries.runner import SmokeConfig, WindowSchedule
 from megatron.core import parallel_state
+from megatron.core.models.jepa.context import align_context_targets
 from megatron.core.models.jepa.loss import latent_loss_sum
 from megatron.core.models.jepa.packing import SegmentedTokens
 from megatron.core.models.timeseries.encoder import EncodedViewInput
 from megatron.core.utils import unwrap_model
 from megatron.temporal_data.schema import ChannelSpec
-from megatron.training.callbacks import Callback
 from megatron.training.global_vars import get_train_state
 
 
@@ -121,6 +121,12 @@ class CapturedTraining(Pretraining):
             queries.append(torch.as_tensor(q, device=device))
             targets.append(torch.arange(start + half, start + 2 * half, device=device))
             start += 2 * half
+        idx = torch.arange(sum(map(len, queries)), device=device)
+        mapping = (idx, torch.cat(targets), idx)
+        if self.layout == "dense":
+            n = len(queries[0])
+            self.physical[ids] = {"online": n, "teacher": 2 * n, "predictor": 2 * n}
+            return contexts[0], queries[0], teachers[0], mapping
         ctx = EncodedViewInput.concatenate(contexts, self.layout)
         teacher = EncodedViewInput.concatenate(teachers, self.layout)
         qry = SegmentedTokens(torch.cat(queries), tuple(map(len, queries)), self.layout)
@@ -133,20 +139,26 @@ class CapturedTraining(Pretraining):
             "teacher": capacity(teacher.lengths),
             "predictor": capacity(teacher.lengths),
         }
-        idx = torch.arange(len(qry.values), device=device)
-        return ctx, qry, teacher, (idx, torch.cat(targets), idx)
+        return ctx, qry, teacher, mapping
 
     def forward_step(self, iterator, model):
         fetch = time.perf_counter()
         size = parallel_state.get_data_parallel_world_size()
         batch = self.data.cfg.global_batch_size
         # Give each lane all four lengths, including with constant per-device weak scaling.
-        ids = tuple((i % size) * (batch // size) + (i % batch) // size for i in next(iterator))
+        windows = next(iterator)
+        windows = windows if isinstance(windows, tuple) else (windows,)
+        ids = tuple((i % size) * (batch // size) + (i % batch) // size for i in windows)
         if ids not in self.batches:
             self.batches[ids] = self.materialize(ids)
         ctx, q, t, mapping = self.batches[ids]
         self.lookup_seconds += time.perf_counter() - fetch
         y, teacher = model(ctx, q, t)
+        group = parallel_state.get_context_parallel_group()
+        if group.size() > 1:
+            teacher, mapping = align_context_targets(
+                teacher, mapping, len(ctx.channel), len(q), len(t.channel), group
+            )
 
         def loss(output):
             total, count, reports = latent_loss_sum(output, teacher, mapping)
@@ -156,7 +168,7 @@ class CapturedTraining(Pretraining):
         return y, loss
 
 
-class Measurements(Callback):
+class Measurements(MomentumCallback):
     def __init__(self, options, recipe):
         self.opts, self.recipe = options, recipe
         self.step = 0
@@ -164,9 +176,12 @@ class Measurements(Callback):
         self.branches = {}
 
     def on_train_start(self, context):
+        super().on_train_start(context)
         if self.opts.profile_branches:
             (model,) = unwrap_model(context.model)
             for name in ("online", "target_ema", "predictor"):
+                if getattr(model, name) is None:
+                    continue
                 pairs = self.branches[name] = []
 
                 def begin(_, inputs, pairs=pairs):
@@ -198,9 +213,17 @@ class Measurements(Callback):
     def on_train_step_end(self, context):
         if context.skipped_iter:
             raise RuntimeError("benchmark optimizer skipped an update")
+        if self.opts.profile_branches:
+            start, stop = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+            start.record()
+        super().on_train_step_end(context)
+        if self.opts.profile_branches:
+            stop.record()
+            self.branches.setdefault("ema_update", []).append((start, stop))
         if self.step >= self.opts.warmup:
             self.events[-1][1].record()
-            self.counts.append(context.loss_dict["latent_mae-count"].detach().reshape(()))
+            if "latent_mae-count" in context.loss_dict:
+                self.counts.append(context.loss_dict["latent_mae-count"].detach().reshape(()))
         self.step += 1
 
     def on_train_end(self, context):
@@ -208,11 +231,30 @@ class Measurements(Callback):
         wall = time.perf_counter() - self.start
         opts, data = self.opts, self.recipe.data
         lengths = [data.lengths[i % 4] for i in range(data.cfg.global_batch_size)]
-        targets = int(torch.stack(self.counts).sum())
+        support = (
+            torch.stack(self.counts).sum()
+            if self.counts
+            else torch.zeros((), dtype=torch.int64, device="cuda")
+        )
+        group = parallel_state.get_pipeline_model_parallel_group()
+        if group.size() > 1:
+            dist.broadcast(support, src=dist.get_global_rank(group, group.size() - 1), group=group)
+        targets = int(support)
         if targets != sum(lengths) // 2 * opts.steps:
             raise AssertionError("timed updates did not process the intended eligible rows")
         row = {
             "rank": dist.get_rank(),
+            "groups": {
+                name: dist.get_process_group_ranks(
+                    getattr(parallel_state, f"get_{kind}_parallel_group")()
+                )
+                for name, kind in (
+                    ("tp", "tensor_model"),
+                    ("pp", "pipeline_model"),
+                    ("cp", "context"),
+                    ("dp", "data"),
+                )
+            },
             "seconds": wall,
             "step_ms": [a.elapsed_time(b) for a, b in self.events],
             "peak_allocated": torch.cuda.max_memory_allocated(),
@@ -260,7 +302,7 @@ class Measurements(Callback):
 def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--profile", choices=("high", "low"), required=True)
-    parser.add_argument("--layout", choices=("padded", "thd"), required=True)
+    parser.add_argument("--layout", choices=("dense", "padded", "thd"), required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--steps", type=int, default=100)
@@ -283,7 +325,7 @@ def main():
         options,
         [
             "--micro-batch-size",
-            "4",
+            "1" if options.layout == "dense" else "4",
             "--bf16",
             "--attention-backend",
             "fused",
@@ -291,7 +333,7 @@ def main():
             "10",
             *rest,
         ],
-        callbacks=[MomentumCallback(), Measurements(options, recipe)],
+        callbacks=[Measurements(options, recipe)],
     )
 
 
