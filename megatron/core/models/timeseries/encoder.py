@@ -70,20 +70,34 @@ class TemporalEncoder(MegatronModule):
     """Sequence-first continuous encoder for one independent compact recording window."""
 
     def __init__(
-        self, config, layer_spec, *, slot_dim, geometry_dim, channels, modalities, pg_collection
+        self,
+        config,
+        layer_spec,
+        *,
+        slot_dim,
+        geometry_dim,
+        channels,
+        modalities,
+        pg_collection,
+        pre_process=True,
+        post_process=True,
     ) -> None:
         super().__init__(config=config)
         if pg_collection is None:
             raise ValueError("explicit process groups required")
         self.pg_collection = pg_collection
-        self.embedding = TemporalPatchEmbedding(
-            slot_dim, geometry_dim, channels, modalities, config.hidden_size
+        self.embedding = (
+            TemporalPatchEmbedding(slot_dim, geometry_dim, channels, modalities, config.hidden_size)
+            if pre_process
+            else None
         )
-        self.block = TransformerBlock(config, layer_spec, pg_collection=pg_collection)
+        self.block = TransformerBlock(
+            config, layer_spec, pg_collection=pg_collection, post_process=post_process
+        )
 
     def forward(self, view):
-        x = self.embedding(view)
-        if view.lengths is not None:
+        x = self.embedding(view) if self.embedding is not None else view
+        if isinstance(view, EncodedViewInput) and view.lengths is not None:
             stream = SegmentedTokens(x, view.lengths, view.layout)
             return SegmentedTokens(stream.transform(self.block), stream.lengths, stream.layout)
         length = len(x)

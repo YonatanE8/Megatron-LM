@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from megatron.core.models.jepa.pipeline import envelope, received
 from megatron.core.transformer.module import MegatronModule
 
 
@@ -57,6 +58,41 @@ class TemporalHead(MegatronModule):
         else:
             x = pooled
         return self.head(x.to(self.head.weight.dtype))
+
+
+class PipelineTemporalHead(TemporalHead):
+    """Fit a forecast head on the last stage of a fixed two-stage encoder."""
+
+    def __init__(self, *args, capacity, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.capacity = capacity
+        self.incoming = None
+        if self.pg_collection.pp.rank() == 0:
+            del self.head
+
+    def set_input_tensor(self, input_tensor):
+        if isinstance(input_tensor, list):
+            (input_tensor,) = input_tensor
+        self.incoming = input_tensor
+
+    def forward(self, prefix, query_channels, horizons):
+        if self.pg_collection.pp.rank() == 0:
+            with torch.set_grad_enabled(torch.is_grad_enabled() and not self.frozen):
+                return envelope(
+                    self.encoder(prefix),
+                    self.encoder.embedding.channel(query_channels),
+                    self.capacity,
+                )
+        rx = self.incoming
+        ctx, channels = received(rx, self.capacity, len(prefix.channel), len(query_channels))
+        with torch.set_grad_enabled(torch.is_grad_enabled() and not self.frozen):
+            h = self.encoder(ctx)
+            pooled = h.float().sum(0, keepdim=True) / max(1, len(h))
+            features = torch.cat((pooled.expand(len(channels), -1), channels, horizons), dim=-1)
+        if self.frozen:
+            # The first stage is waiting for a real gradient message on every microbatch.
+            features = features.detach() + rx.narrow(0, 0, 0).sum()
+        return self.head(features.to(self.head.weight.dtype))
 
 
 def supervised_loss_sum(predictions, labels, valid, task):

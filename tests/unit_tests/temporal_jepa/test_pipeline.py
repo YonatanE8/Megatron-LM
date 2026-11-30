@@ -1,0 +1,87 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Verify the actual backwards message for fixed-size frozen/full pipeline receives."""
+
+from datetime import timedelta
+
+import pytest
+import torch
+import torch.distributed as dist
+from torch import nn
+
+from megatron.core.models.jepa.pipeline import envelope
+from megatron.core.models.timeseries.encoder import EncodedViewInput
+from megatron.core.models.timeseries.heads import PipelineTemporalHead, supervised_loss_sum
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.transformer_config import TransformerConfig
+from tests.unit_tests.test_utilities import Utils
+
+
+@pytest.mark.parametrize("mode", ["frozen", "full"])
+def test_pipeline_returns_gradient_for_every_microbatch(mode):
+    Utils.initialize_model_parallel(1, 2)
+    try:
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        dist.distributed_c10d._set_pg_timeout(timedelta(seconds=120), pg.pp)
+        stage = pg.pp.rank()
+        peer = dist.get_global_rank(pg.pp, 1 - stage)
+        device = torch.device("cuda", torch.cuda.current_device())
+        w = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=device)
+        ctx = torch.arange(6, device=device, dtype=torch.float32).view(3, 2)
+        query = torch.tensor([[3.0, 4.0]], device=device)
+        prefix = EncodedViewInput(
+            ctx,
+            ctx,
+            torch.arange(3, device=device),
+            torch.zeros(3, dtype=torch.long, device=device),
+        )
+        config = TransformerConfig(num_layers=2, hidden_size=2, num_attention_heads=1)
+        enc = nn.Linear(2, 2, bias=False, device=device)
+        with torch.no_grad():
+            enc.weight.copy_(w)
+        head = PipelineTemporalHead(
+            config,
+            enc,
+            mode=mode,
+            granularity="forecast",
+            outputs=1,
+            horizon_width=1,
+            pg_collection=pg,
+            capacity=4,
+        ).cuda()
+        if stage:
+            with torch.no_grad():
+                head.head.weight.fill_(1)
+                head.head.bias.zero_()
+        for valid in (False, True):
+            if stage == 0:
+                values = envelope(ctx, query, 4)
+                dist.send(values, peer, group=pg.pp)
+                grad = torch.empty_like(values)
+                dist.recv(grad, peer, group=pg.pp)
+                expected = torch.zeros_like(values)
+                if valid and mode == "full":
+                    expected[:3, 0] = w.sum(dim=0) / 3
+                    expected[4, 0] = 1
+                torch.testing.assert_close(grad, expected)
+            else:
+                rx = torch.empty((8, 1, 2), device=device)
+                dist.recv(rx, peer, group=pg.pp)
+                rx.requires_grad_()
+                head.set_input_tensor([rx])
+                pred = head(
+                    prefix,
+                    torch.zeros(1, dtype=torch.long, device=device),
+                    torch.ones(1, 1, device=device),
+                )
+                total, count, _ = supervised_loss_sum(
+                    pred,
+                    torch.zeros(1, device=device),
+                    torch.tensor([valid], device=device),
+                    "forecast",
+                )
+                total.backward()
+                assert int(count) == int(valid)
+                assert rx.grad is not None
+                dist.send(rx.grad.contiguous(), peer, group=pg.pp)
+    finally:
+        Utils.destroy_model_parallel()

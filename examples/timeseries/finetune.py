@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +15,11 @@ from examples.timeseries.data import digest
 from examples.timeseries.pretrain_jepa import Pretraining, launch, make_encoder
 from examples.timeseries.runner import RecipeData, SmokeConfig
 from megatron.core.models.timeseries.encoder import EncodedViewInput
-from megatron.core.models.timeseries.heads import TemporalHead, supervised_loss_sum
+from megatron.core.models.timeseries.heads import (
+    PipelineTemporalHead,
+    TemporalHead,
+    supervised_loss_sum,
+)
 from megatron.core.utils import unwrap_model
 from megatron.temporal_data.features import coordinates, materialize
 from megatron.temporal_data.patches import index_patches
@@ -81,7 +86,9 @@ class Fitting(Pretraining):
     def model_provider(
         self, pre_process=True, post_process=True, vp_stage=None, config=None, pg_collection=None
     ):
-        encoder = make_encoder(self.data, config, pg_collection)
+        encoder = make_encoder(
+            self.data, config, pg_collection, pre_process=pre_process, post_process=post_process
+        )
         load_encoder(
             self.artifact,
             encoder,
@@ -89,7 +96,12 @@ class Fitting(Pretraining):
                 k: self.data.contract[k] for k in ("registry", "normalizer", "geometry")
             },
         )
-        return TemporalHead(
+        factory = (
+            partial(PipelineTemporalHead, capacity=self.data.cfg.max_tokens)
+            if pg_collection.pp.size() > 1
+            else TemporalHead
+        )
+        return factory(
             config,
             encoder,
             mode=self.options.encoder_mode,

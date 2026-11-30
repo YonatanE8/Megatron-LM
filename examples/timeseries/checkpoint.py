@@ -63,7 +63,22 @@ def load_encoder(artifact, model, *, feature_contract):
         raise ValueError("unknown encoder artifact version or keys")
     if payload["features"] != feature_contract or payload["source"] not in ("online", "ema"):
         raise ValueError("incompatible encoder features")
-    model.load_state_dict(payload["encoder"], strict=True)
+    weights = payload["encoder"]
+    if model.config.pipeline_model_parallel_size > 1:
+        local_keys = {}
+        for name in model.state_dict():
+            parts = name.split(".")
+            if parts[:2] == ["block", "layers"]:
+                parts[2] = str(model.block.layers[int(parts[2])].layer_number - 1)
+            local_keys[name] = ".".join(parts)
+        pp = model.pg_collection.pp
+        by_stage = [None] * pp.size()
+        torch.distributed.all_gather_object(by_stage, tuple(local_keys.values()), group=pp)
+        all_keys = [key for keys in by_stage for key in keys]
+        if len(all_keys) != len(set(all_keys)) or set(all_keys) != set(weights):
+            raise ValueError("pipeline stages do not cover the exported encoder state exactly")
+        weights = {local: weights[stored] for local, stored in local_keys.items()}
+    model.load_state_dict(weights, strict=True)
 
 
 def export_encoder(checkpoint, destination, *, source="online"):

@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import sys
+from copy import copy
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -22,6 +23,7 @@ from megatron.core.models.bert.bert_layer_specs import get_bert_layer_with_trans
 from megatron.core.models.jepa.loss import Alignment, latent_loss_sum
 from megatron.core.models.jepa.model import JointEmbeddingModel, Predictor
 from megatron.core.models.jepa.packing import SegmentedTokens
+from megatron.core.models.jepa.pipeline import PipelineJointEmbeddingModel
 from megatron.core.models.timeseries.encoder import EncodedViewInput, TemporalEncoder
 from megatron.training import pretrain
 from megatron.training.argument_utils import gpt_config_from_args, pretrain_cfg_container_from_args
@@ -29,7 +31,7 @@ from megatron.training.arguments import parse_and_validate_args
 from megatron.training.global_vars import get_train_state, set_run_config
 
 
-def make_encoder(data, config, pg):
+def make_encoder(data, config, pg, *, pre_process=True, post_process=True):
     cfg = data.cfg
     return TemporalEncoder(
         config,
@@ -39,6 +41,8 @@ def make_encoder(data, config, pg):
         channels=len(data.ds.channels),
         modalities=len({c.modality_id for c in data.ds.channels.values()}),
         pg_collection=pg,
+        pre_process=pre_process,
+        post_process=post_process,
     )
 
 
@@ -62,10 +66,9 @@ class Pretraining:
         self, pre_process=True, post_process=True, vp_stage=None, config=None, pg_collection=None
     ):
         cfg = self.data.cfg
-        if not pre_process or not post_process or vp_stage is not None:
-            raise ValueError(
-                "dense temporal pretraining currently requires a single pipeline stage"
-            )
+        if vp_stage is not None:
+            raise ValueError("temporal pretraining uses a non-interleaved pipeline")
+        pipelined = pg_collection.pp.size() > 1
         pc = replace(
             config,
             num_layers=cfg.predictor_layers,
@@ -74,17 +77,37 @@ class Pretraining:
             num_query_groups=cfg.predictor_heads,
             kv_channels=cfg.predictor_width // cfg.predictor_heads,
             ffn_hidden_size=4 * cfg.predictor_width,
+            pipeline_model_parallel_size=1,
         )
-        predictor = Predictor(
-            pc,
-            get_bert_layer_with_transformer_engine_spec(),
-            encoder_width=cfg.width,
-            query_width=self.data.query_width,
-            pg_collection=pg_collection,
+        pp_local = copy(pg_collection)
+        if pipelined:
+            pp_local.pp = pg_collection.tp  # a singleton in the fixed TP1/PP2 topology
+        predictor = (
+            Predictor(
+                pc,
+                get_bert_layer_with_transformer_engine_spec(),
+                encoder_width=cfg.width,
+                query_width=self.data.query_width,
+                pg_collection=pp_local,
+            )
+            if post_process
+            else None
         )
-        model = JointEmbeddingModel(
+        factory = (
+            partial(PipelineJointEmbeddingModel, capacity=cfg.max_tokens)
+            if pipelined
+            else JointEmbeddingModel
+        )
+        model = factory(
             config,
-            partial(make_encoder, self.data, config, pg_collection),
+            partial(
+                make_encoder,
+                self.data,
+                config,
+                pg_collection,
+                pre_process=pre_process,
+                post_process=post_process,
+            ),
             predictor,
             pg_collection=pg_collection,
             momentum=cfg.momentum,
@@ -152,7 +175,7 @@ class Pretraining:
                     mapping.teachers,
                     mapping.inverse,
                 )
-                if self.audit_dir:
+                if self.audit_dir and parallel_state.get_pipeline_model_parallel_rank() == 0:
                     self.record_view(i, plan, model.training)
             fields = share_fields(fields, self._wire, group, device)
             xs.append(EncodedViewInput(*fields[:4]))
@@ -283,12 +306,20 @@ def launch(recipe, data, options, rest, *, callbacks):
             "attention": recipe.layout,
             "micro_batch_size": recipe.micro_batch,
         }
-    if (args.pipeline_model_parallel_size, args.context_parallel_size, args.global_batch_size) != (
-        1,
-        1,
-        cfg.global_batch_size,
-    ):
-        raise ValueError("temporal pretraining requires PP1/CP1 and the configured global batch")
+    if args.context_parallel_size != 1 or args.global_batch_size != cfg.global_batch_size:
+        raise ValueError("temporal pretraining requires CP1 and the configured global batch")
+    if args.pipeline_model_parallel_size != 1:
+        if (
+            args.pipeline_model_parallel_size != 2
+            or args.tensor_model_parallel_size != 1
+            or args.virtual_pipeline_model_parallel_size is not None
+            or recipe.layout != "dense"
+            or cfg.layers % 2
+        ):
+            raise ValueError(
+                "fixed PP requires two stages, TP1, one dense window and evenly split layers"
+            )
+        data.contract["pipeline_parallel"] = 2
     if args.tensor_model_parallel_size > 1:
         if recipe.metric != "latent_mae":
             raise ValueError("standalone supervised encoder imports require TP1")
