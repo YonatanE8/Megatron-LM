@@ -1,0 +1,76 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Ordered continuous patches projected into a bidirectional Core TransformerBlock."""
+
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+
+from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.transformer_block import TransformerBlock
+
+
+@dataclass(frozen=True)
+class EncodedViewInput:
+    """Dense single-window inputs containing only admissible slots and coordinates."""
+
+    slots: torch.Tensor
+    geometry: torch.Tensor
+    channel: torch.Tensor
+    modality: torch.Tensor
+
+    @classmethod
+    def from_numpy(cls, features, device):
+        """Batch and transfer an independently materialized context or teacher view."""
+        return cls(
+            *(
+                torch.as_tensor(x, device=device)
+                for x in (features.slots, features.geometry, features.channel, features.modality)
+            )
+        )
+
+
+class TemporalPatchEmbedding(nn.Module):
+    """Flatten ordered finite slots and add physical-time, channel and modality features."""
+
+    def __init__(self, slot_dim, geometry_dim, channels, modalities, hidden) -> None:
+        super().__init__()
+        self.slots = nn.Sequential(
+            nn.Linear(slot_dim, hidden), nn.GELU(), nn.Linear(hidden, hidden)
+        )
+        self.geometry = nn.Linear(geometry_dim, hidden)
+        self.channel = nn.Embedding(channels, hidden)
+        self.modality = nn.Embedding(modalities, hidden)
+        self.norm = nn.LayerNorm(hidden)
+
+    def forward(self, view):
+        dtype = self.geometry.weight.dtype
+        return self.norm(
+            self.slots(view.slots.flatten(1).to(dtype))
+            + self.geometry(view.geometry.to(dtype))
+            + self.channel(view.channel)
+            + self.modality(view.modality)
+        )
+
+
+class TemporalEncoder(MegatronModule):
+    """Sequence-first continuous encoder for one independent compact recording window."""
+
+    def __init__(
+        self, config, layer_spec, *, slot_dim, geometry_dim, channels, modalities, pg_collection
+    ) -> None:
+        super().__init__(config=config)
+        if pg_collection is None:
+            raise ValueError("explicit process groups required")
+        self.pg_collection = pg_collection
+        self.embedding = TemporalPatchEmbedding(
+            slot_dim, geometry_dim, channels, modalities, config.hidden_size
+        )
+        self.block = TransformerBlock(config, layer_spec, pg_collection=pg_collection)
+
+    def forward(self, view):
+        x = self.embedding(view)
+        length = len(x)
+        if length == 0:
+            x = torch.cat((x, x.new_zeros((1, x.size(-1)))), dim=0)
+        return self.block(x[:, None, :].contiguous(), attention_mask=None)[:length, 0]

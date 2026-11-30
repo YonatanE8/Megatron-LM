@@ -1,0 +1,132 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Latent arithmetic, EMA and real bidirectional encoder tests."""
+
+from functools import partial
+
+import numpy as np
+import pytest
+import torch
+from torch import nn
+
+from megatron.core.models.bert.bert_layer_specs import get_bert_layer_with_transformer_engine_spec
+from megatron.core.models.jepa.loss import Alignment, latent_loss_sum, representation_metrics
+from megatron.core.models.jepa.model import JointEmbeddingModel, Predictor
+from megatron.core.models.timeseries.encoder import EncodedViewInput, TemporalEncoder
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.transformer_config import TransformerConfig
+from tests.unit_tests.test_utilities import Utils
+
+
+def test_masked_latent_sums_match_independent_reference():
+    pred = torch.tensor([[1.0], [3.0], [3.0], [3.0], [float("nan")]], requires_grad=True)
+    target = torch.tensor([[0.0], [0.0], [0.0], [0.0], [float("nan")]])
+    idx = torch.arange(4)
+    total, count, _ = latent_loss_sum(pred, target, (idx, idx, idx))
+    assert (total.item(), count.item()) == (10.0, 4)
+    total.backward()
+    torch.testing.assert_close(pred.grad, torch.tensor([[1.0], [1.0], [1.0], [1.0], [0.0]]))
+    empty = idx[:0]
+    total, count, _ = latent_loss_sum(pred, target, (empty, empty, empty))
+    assert total.requires_grad and total.item() == 0 and count.item() == 0
+    # Two teacher subpatches, one eligible future cell.
+    pooled, count, _ = latent_loss_sum(
+        torch.tensor([[5.0]]),
+        torch.tensor([[1.0], [7.0]]),
+        (idx[:1], idx[:2], torch.zeros(2, dtype=torch.long)),
+    )
+    assert float(pooled) == 1.0 and int(count) == 1
+    r = torch.tensor([[-3.0], [1.0], [2.0]])
+    groups = torch.tensor([0, 0, 1])
+    total, count, _ = latent_loss_sum(
+        r, torch.zeros_like(r), (idx[:3], idx[:3], idx[:3]), grouped_terms=[(0.5, groups, 2)]
+    )
+    assert total.item() == 8 and count.item() == 3
+
+
+def test_alignment_checks_segment_identity():
+    q = np.array([[11, 0, 1, 0], [12, 0, 1, 0]])
+    teacher = q[::-1]
+    a = Alignment.from_keys(q, teacher, [0, 1], [1, 0])
+    np.testing.assert_array_equal(a.teachers, [1, 0])
+    for indices in ([0, 1], [-1, 0], [0, 2]):
+        with pytest.raises(ValueError):
+            Alignment.from_keys(q, teacher, [0, 1], indices)
+    with pytest.raises(ValueError, match="duplicate"):
+        Alignment.from_keys(q, np.vstack((q, q)), [0], [0])
+
+
+def test_participation_ratio():
+    assert representation_metrics(torch.ones(8, 2))[0].item() == 0
+    assert representation_metrics(torch.tensor([[-1.0, 0.0], [1.0, 0.0]]))[0].item() == 1
+    assert (
+        representation_metrics(torch.tensor([[-1.0, 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0]]))[
+            0
+        ].item()
+        == 2
+    )
+
+
+def test_latent_alignment_and_teacher_isolation():
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(17)
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=16,
+            num_attention_heads=4,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+        )
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        spec = get_bert_layer_with_transformer_engine_spec()
+        enc = partial(
+            TemporalEncoder,
+            config,
+            spec,
+            slot_dim=4,
+            geometry_dim=3,
+            channels=2,
+            modalities=1,
+            pg_collection=pg,
+        )
+        predictor = Predictor(config, spec, encoder_width=16, query_width=3, pg_collection=pg)
+        model = JointEmbeddingModel(config, enc, predictor, pg_collection=pg).cuda()
+        model.initialize_from_online()
+        model.train()
+        assert not model.target_ema.training
+        x = EncodedViewInput(
+            torch.randn(3, 1, 4, device="cuda"),
+            torch.randn(3, 3, device="cuda"),
+            torch.tensor([0, 1, 0], device="cuda"),
+            torch.zeros(3, dtype=torch.long, device="cuda"),
+        )
+        q = torch.randn(2, 3, device="cuda")
+        pred, target = model(x, q, x)
+        torch.testing.assert_close(target, model.online(x))
+        changed = EncodedViewInput(x.slots + 2, x.geometry, x.channel, x.modality)
+        replay, new_target = model(x, q, changed)
+        torch.testing.assert_close(pred, replay, rtol=0, atol=0)
+        assert not torch.equal(target, new_target)
+        assert not target.requires_grad
+        pred.sum().backward()
+        assert all(p.grad is None for p in model.target_ema.parameters())
+        # The generic model also accepts a discrete-vector frontend with no temporal adapter.
+        linear = JointEmbeddingModel(
+            config, lambda: nn.Linear(5, 16), predictor, pg_collection=pg, momentum=0.75
+        ).cuda()
+        with torch.no_grad():
+            linear.online.weight.fill_(2)
+        linear.initialize_from_online()
+        with torch.no_grad():
+            linear.online.weight.fill_(6)
+        features = torch.randn(3, 5, device="cuda")
+        linear(features, q, features)
+        assert linear.committed_updates.item() == 0
+        linear.update_after_success()
+        torch.testing.assert_close(
+            linear.target_ema.weight, torch.full_like(linear.online.weight, 3)
+        )
+        assert linear.committed_updates.item() == 1
+    finally:
+        Utils.destroy_model_parallel()

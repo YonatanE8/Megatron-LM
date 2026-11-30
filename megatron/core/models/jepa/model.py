@@ -1,0 +1,111 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Encoder-independent joint embedding prediction using bidirectional Core blocks."""
+
+import torch
+from torch import nn
+from torch.func import functional_call
+
+from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.transformer_block import TransformerBlock
+
+
+class Predictor(MegatronModule):
+    """Predict a whole public query grid, including its currently unsupervised coordinates."""
+
+    def __init__(self, config, layer_spec, *, encoder_width, query_width, pg_collection) -> None:
+        super().__init__(config)
+        if pg_collection is None:
+            raise ValueError("explicit process groups required")
+        self.context = nn.Linear(encoder_width, config.hidden_size)
+        self.query = nn.Linear(query_width, config.hidden_size)
+        self.block = TransformerBlock(config, layer_spec, pg_collection=pg_collection)
+        self.output = nn.Linear(config.hidden_size, encoder_width)
+
+    def forward(self, context, queries):
+        q = self.query(queries.to(self.query.weight.dtype))
+        h = torch.cat((self.context(context), q))
+        if len(h) == 0:
+            h = torch.cat((h, h.new_zeros(1, h.size(-1))))
+        out = self.block(h[:, None, :].contiguous(), attention_mask=None)[:, 0, :]
+        return self.output(out[len(context) : len(context) + len(q)])
+
+
+class JointEmbeddingModel(MegatronModule):
+    """Online encoder, predictor and frozen FP32 target. Only the loss joins supervision."""
+
+    def __init__(self, config, encoder_factory, predictor, *, pg_collection, momentum=0.99) -> None:
+        super().__init__(config)
+        if pg_collection is None or not 0 <= momentum < 1:
+            raise ValueError("explicit process groups and momentum in [0,1) required")
+        self.pg_collection = pg_collection
+        self.online = encoder_factory()
+        self.predictor = predictor
+        self.target_ema = encoder_factory().float().requires_grad_(False).eval()
+        for x in (*self.target_ema.parameters(), *self.target_ema.buffers()):
+            if x.is_floating_point():
+                mark_keep_in_fp32(x)
+        self.momentum = momentum
+        self.register_buffer("committed_updates", torch.tensor(-1, dtype=torch.int64))
+
+    def set_input_tensor(self, input_tensor):
+        """Accept the first-stage placeholder supplied by the ordinary Core schedule."""
+        if any(
+            t is not None
+            for t in (input_tensor if isinstance(input_tensor, list) else [input_tensor])
+        ):
+            raise ValueError("this dense encoder expects PP=1")
+
+    def train(self, mode=True):
+        super().train(mode)
+        self.target_ema.eval()
+        return self
+
+    @torch.no_grad()
+    def _copy_online(self, momentum):
+        for getter in ("named_parameters", "named_buffers"):
+            online = dict(getattr(self.online, getter)())
+            targets = dict(getattr(self.target_ema, getter)())
+            if online.keys() != targets.keys():
+                raise ValueError("encoder and EMA state keys differ")
+            for name, target in targets.items():
+                src = online[name]
+                if src.shape != target.shape:
+                    raise ValueError(f"shard shape mismatch for {name}")
+                if target.is_floating_point():
+                    if target.dtype != torch.float32:
+                        raise ValueError(f"EMA lost FP32 precision: {name}")
+                    if momentum:
+                        target.lerp_(src.float(), 1 - momentum)
+                    else:
+                        target.copy_(src)
+                else:
+                    target.copy_(src)
+
+    @torch.no_grad()
+    def initialize_from_online(self):
+        """Bootstrap once after trainable replica synchronization; preserve restored state."""
+        if self.committed_updates.item() < 0:
+            self._copy_online(0)
+            self.committed_updates.zero_()
+
+    @torch.no_grad()
+    def update_after_success(self):
+        """Apply EMA exactly once at the trainer's successful-step callback."""
+        self._copy_online(self.momentum)
+        self.committed_updates.add_(1)
+
+    def encode(self, view):
+        return self.online(view)
+
+    def predict(self, context, queries):
+        return self.predictor(context, queries)
+
+    @torch.no_grad()
+    def target(self, view):
+        # The registered target is the sole checkpoint copy. Cast only the forward values.
+        named = dict(self.online.named_parameters())
+        weights = {n: t.to(named[n].dtype) for n, t in self.target_ema.named_parameters()}
+        return functional_call(self.target_ema, weights, (view,))
+
+    def forward(self, context, queries, teacher):
+        return self.predict(self.encode(context), queries), self.target(teacher)
