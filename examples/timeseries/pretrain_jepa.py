@@ -99,6 +99,16 @@ class Pretraining:
             kv_channels=cfg.predictor_width // cfg.predictor_heads,
             ffn_hidden_size=4 * cfg.predictor_width,
             pipeline_model_parallel_size=1,
+            hidden_dropout=(
+                config.hidden_dropout
+                if cfg.predictor_hidden_dropout is None
+                else cfg.predictor_hidden_dropout
+            ),
+            attention_dropout=(
+                config.attention_dropout
+                if cfg.predictor_attention_dropout is None
+                else cfg.predictor_attention_dropout
+            ),
         )
         pp_local = copy(pg_collection)
         if pipelined:
@@ -399,6 +409,26 @@ def launch(recipe, data, options, rest, *, callbacks):
             or args.context_parallel_size != 1
         ):
             raise ValueError("pooled temporal loss requires a complete dense window on one owner")
+    if (
+        args.hidden_dropout
+        or args.attention_dropout
+        or (
+            recipe.metric == "latent_mae"
+            and (
+                cfg.predictor_hidden_dropout is not None
+                or cfg.predictor_attention_dropout is not None
+            )
+        )
+    ):
+        data.contract["dropout"] = {
+            "encoder_hidden": args.hidden_dropout,
+            "encoder_attention": args.attention_dropout,
+        }
+        if recipe.metric == "latent_mae":
+            data.contract["dropout"].update(
+                predictor_hidden=cfg.predictor_hidden_dropout,
+                predictor_attention=cfg.predictor_attention_dropout,
+            )
     if recipe.layout == "dense" and recipe.micro_batch != 1:
         raise ValueError("dense single-window mode requires micro batch size one")
     if recipe.layout != "dense":

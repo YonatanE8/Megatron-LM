@@ -216,3 +216,48 @@ def test_teacher_rejects_equal_local_shapes_at_different_global_offsets():
     model.online.offset, model.target_ema.offset = 0, 1
     with pytest.raises(ValueError, match="global offsets differ"):
         model.initialize_from_online()
+
+
+def test_external_model_provider_resolves_predictor_dropout_independently():
+    from dataclasses import replace
+
+    from examples.timeseries.benchmark import CapturedWindows
+    from examples.timeseries.pretrain_jepa import Pretraining
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(17)
+        data = CapturedWindows("high", 4, 1, 17)
+        data.cfg = replace(
+            data.cfg,
+            layers=2,
+            width=16,
+            heads=2,
+            predictor_width=8,
+            predictor_heads=2,
+            predictor_layers=1,
+            predictor_attention_dropout=0.25,
+            predictor_hidden_dropout=0.35,
+        )
+        cfg = TransformerConfig(
+            num_layers=2,
+            hidden_size=16,
+            num_attention_heads=2,
+            attention_dropout=0.1,
+            hidden_dropout=0.15,
+        )
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        model = Pretraining(data).model_provider(config=cfg, pg_collection=pg).cuda()
+        model.initialize_from_online()
+        model.train()
+        assert (
+            model.online.config.hidden_dropout == 0.15
+            and model.online.config.attention_dropout == 0.1
+        )
+        assert (
+            model.predictor.config.hidden_dropout == 0.35
+            and model.predictor.config.attention_dropout == 0.25
+        )
+        assert not any(m.training for m in model.target_ema.modules())
+    finally:
+        Utils.destroy_model_parallel()

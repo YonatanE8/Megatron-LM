@@ -56,6 +56,8 @@ class SmokeConfig:
     bucket_windows: int = 1
     pool_weights: dict | None = None
     attention_budget: int | None = None
+    predictor_attention_dropout: float | None = None
+    predictor_hidden_dropout: float | None = None
 
     @classmethod
     def read(cls, path):
@@ -82,6 +84,9 @@ class SmokeConfig:
             <= 0
         ):
             raise ValueError("invalid temporal recipe version or dimensions")
+        for value in (cfg.predictor_attention_dropout, cfg.predictor_hidden_dropout):
+            if value is not None and (type(value) not in (int, float) or not 0 <= value < 1):
+                raise ValueError("predictor dropout must be in [0,1)")
         if cfg.attention_budget is not None and (
             type(cfg.attention_budget) is not int or cfg.attention_budget <= 0
         ):
@@ -249,7 +254,15 @@ class RecipeData(ViewReader):
             "geometry": {
                 k: v
                 for k, v in asdict(cfg).items()
-                if k not in ("view", "bucket_windows", "pool_weights", "attention_budget")
+                if k
+                not in (
+                    "view",
+                    "bucket_windows",
+                    "pool_weights",
+                    "attention_budget",
+                    "predictor_attention_dropout",
+                    "predictor_hidden_dropout",
+                )
             },
             "schedule": hashlib.sha256(json_bytes(self.indices)).hexdigest(),
         }

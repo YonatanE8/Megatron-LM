@@ -209,6 +209,8 @@ For a token-level head under fixed CP2, pass the globally scheduled token rows t
 head and index labels with the positions returned by `ContextLayout.owned_token_rows`.
 The local predictions and labels preserve their relative order, including on an empty owner.
 
+Set `predictor_attention_dropout` and `predictor_hidden_dropout` in the recipe to give the predictor independent dropout probabilities. Omitted values inherit the online encoder settings. The EMA teacher runs in evaluation mode.
+
 Set `view.target_channels` and/or `view.target_families` to restrict retrospective
 prediction to registered target channels. For independent masking, `target_groups`
 selects a fixed number of time/family groups. The positive integer
