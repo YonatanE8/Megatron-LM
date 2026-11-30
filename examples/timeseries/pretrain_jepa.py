@@ -253,7 +253,9 @@ def launch(recipe, data, options, rest, *, callbacks):
         raise ValueError("requested combination is unsupported for strict temporal pretraining")
     args.calculate_per_token_loss = True
     args.ddp_average_in_collective = False
-    full = pretrain_cfg_container_from_args(args, gpt_config_from_args(args))
+    # The shared accounting code reads a concrete vocab size even for continuous models.
+    model_cfg = gpt_config_from_args(args, vocab_size_from_tokenizer=False)
+    full = pretrain_cfg_container_from_args(args, model_cfg)
     full.train.supervision_metric = recipe.metric
     feat = {k: data.contract[k] for k in ("registry", "normalizer", "geometry")}
     tc = full.model.transformer
