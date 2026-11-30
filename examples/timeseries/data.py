@@ -91,6 +91,15 @@ def _check_windows(windows, splits):
     chronological = splits["mode"] == "chronological"
     if not chronological and splits["mode"] != "entity":
         raise SchemaError("unknown split mode")
+    entity_groups = {}
+    for row in splits.get("entity_groups", []):
+        key = (row["dataset_id"], row["entity_id"])
+        group = row["group_id"]
+        if not all(isinstance(k, str) and k for k in (*key, group)):
+            raise SchemaError("invalid source-supplied split group")
+        if key in entity_groups and entity_groups[key] != group:
+            raise SchemaError("entity belongs to conflicting split groups")
+        entity_groups[key] = group
     if chronological:
         intervals = splits["intervals"]
         prev = None
@@ -108,8 +117,11 @@ def _check_windows(windows, splits):
             lo, hi = intervals[w.split]
             if not lo <= w.a_us < w.b_us <= hi or not lo <= w.origin_us < hi:
                 raise SchemaError(f"{w.window_id}: history or origin crosses split")
-        elif entities.setdefault((w.dataset_id, w.entity_id), w.split) != w.split:
-            raise SchemaError(f"{w.entity_id}: entity crosses splits")
+        else:
+            key = (w.dataset_id, w.entity_id)
+            owner = entity_groups.get(key, key)
+            if entities.setdefault(owner, w.split) != w.split:
+                raise SchemaError(f"{w.entity_id}: entity crosses splits")
     return owners
 
 
@@ -130,6 +142,18 @@ def _availability(rows, record_keys, channels):
         key = (ds, record, cid, lo, hi, issue, int64(seq, "source_seq"))
         if revisions.setdefault(key, state) != state:
             raise SchemaError("conflicting availability revision")
+    by_revision = defaultdict(list)
+    for (ds, rec, cid, lo, hi, issue, seq), state in revisions.items():
+        by_revision[(ds, rec, cid, issue, seq)].append((lo, hi, state))
+    for intervals in by_revision.values():
+        end, active = None, None
+        for lo, hi, state in sorted(intervals):
+            if end is None or lo >= end:
+                end, active = hi, state
+            elif state != active:
+                raise SchemaError("conflicting overlapping availability revision")
+            else:
+                end = max(end, hi)
     return sorted([list(k) + [v] for k, v in revisions.items()], key=json_bytes)
 
 
