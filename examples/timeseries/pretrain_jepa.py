@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import json
 import os
 import sys
 from dataclasses import replace
@@ -119,6 +120,33 @@ class Pretraining:
     def forward_step(self, iterator, model):
         i = next(iterator)
         x, q, t, plan = self.data.views(i)
+        if getattr(self, "audit_dir", None):
+            phase = "train" if model.training else "eval"
+            rank = torch.distributed.get_rank()
+            view_hash = hashlib.sha256()
+            for keys in (
+                plan.context.keys,
+                plan.teacher.keys,
+                plan.queries,
+                plan.prediction_rows,
+                plan.teacher_rows,
+            ):
+                view_hash.update(json_bytes(list(keys.shape)))
+                view_hash.update(keys.tobytes())
+            with (self.audit_dir / f"{phase}-rank-{rank}.jsonl").open(
+                "a", encoding="utf8"
+            ) as stream:
+                stream.write(
+                    json.dumps(
+                        {
+                            "window": self.data.ds.windows[i].window_id if i is not None else None,
+                            "view": view_hash.hexdigest(),
+                            "support": len(plan.prediction_rows),
+                            "cursor": get_train_state().consumed_train_samples,
+                        }
+                    )
+                    + "\n"
+                )
         device = torch.device("cuda", torch.cuda.current_device())
         a = Alignment.from_keys(
             plan.queries, plan.teacher.keys, plan.prediction_rows, plan.teacher_rows
@@ -144,6 +172,9 @@ class Pretraining:
 def launch(recipe, data, options, rest, *, callbacks):
     """Translate the versioned recipe to the normal Megatron configuration and trainer."""
     cfg = data.cfg
+    recipe.audit_dir = getattr(options, "audit_dir", None)
+    if recipe.audit_dir:
+        recipe.audit_dir.mkdir(parents=True, exist_ok=True)
     if int(os.environ.get("WORLD_SIZE", 1)) > cfg.global_batch_size:
         raise ValueError("global batch must accommodate all data lanes")
     # Ordinary Megatron arguments can override the stop iteration and checkpoint paths.
@@ -267,6 +298,7 @@ def launch(recipe, data, options, rest, *, callbacks):
 
 def main():
     parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--audit-dir", type=Path)
     parser.add_argument("--run-config", type=Path, required=True)
     parser.add_argument("--data-manifest", type=Path, required=True)
     options, rest = parser.parse_known_args()
