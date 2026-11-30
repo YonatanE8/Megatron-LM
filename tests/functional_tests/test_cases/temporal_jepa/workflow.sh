@@ -85,6 +85,22 @@ elif [[ "$case_name" == supervised_tasks ]]; then
     done
     python "$root/check_supervised.py" "$out"
 elif [[ "$case_name" == parallel_parity ]]; then
+    check_truncated_reader() {
+        local name=$1 ranks=$2 rc=0
+        shift 2
+        local logs="$out/reader-$name"
+        timeout 140 python -m torch.distributed.run --standalone --nproc-per-node="$ranks" \
+            --log-dir "$logs" --redirects 3 "$root/reader_failure.py" "${common[@]}" \
+            --train-iters 1 "$@" >"$logs.log" 2>&1 || rc=$?
+        [[ $rc != 0 && $rc != 124 ]] || return 1
+        local matched
+        matched=$(find "$logs" -name stderr.log -exec grep -l 'truncated temporal acceptance fixture' {} + | wc -l)
+        ((matched == ranks))
+    }
+    CUDA_VISIBLE_DEVICES="$pair_a" check_truncated_reader tp 2 --tensor-model-parallel-size 2 & a=$!
+    CUDA_VISIBLE_DEVICES="$pair_b" check_truncated_reader cp 2 --context-parallel-size 2 --bf16 --attention-backend fused & b=$!
+    join "$a" "$b"
+    check_truncated_reader pp 4 --pipeline-model-parallel-size 2
     "${four[@]}" "${train[@]}" --train-iters 1 --save "$out/source" >"$out/source.log" 2>&1
     train_shape() {
         local name=$1 ranks=$2
