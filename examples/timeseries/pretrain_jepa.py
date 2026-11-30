@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from examples.timeseries.callbacks import MomentumCallback
+from examples.timeseries.callbacks import MomentumCallback, PipelineReaderCallback
 from examples.timeseries.checkpoint import (
     complete_iteration,
     encoder_config,
@@ -79,6 +79,7 @@ class Pretraining:
     def __init__(self, data):
         self.data = data
         self.prefetch = None
+        self.prepared_inputs = None
         self.pipeline_metadata = None
 
     def model_provider(
@@ -162,8 +163,8 @@ class Pretraining:
             parallel_state.get_data_parallel_rank(),
             parallel_state.get_data_parallel_world_size(),
         )
-        return tuple(
-            WindowSchedule(
+        self.schedules = {
+            s: WindowSchedule(
                 self.data.indices[s],
                 rank=rank,
                 size=size,
@@ -180,6 +181,17 @@ class Pretraining:
                 ),
             )
             for s in ("train", "validation", "test")
+        }
+        return tuple(self.schedules.values())
+
+    def read_input(self, index):
+        if self.prefetch is not None:
+            return self.prefetch.get(index, parallel_state.get_data_parallel_world_size())
+        return self.data.views(index)
+
+    def get_input(self, index):
+        return (
+            self.read_input(index) if self.prepared_inputs is None else self.prepared_inputs[index]
         )
 
     def forward_step(self, iterator, model):
@@ -200,11 +212,7 @@ class Pretraining:
             payload = []
             try:
                 for i in windows:
-                    x, q, t, plan = (
-                        self.prefetch.get(i, parallel_state.get_data_parallel_world_size())
-                        if self.prefetch is not None
-                        else self.data.views(i)
-                    )
+                    x, q, t, plan = self.get_input(i)
                     mapping = Alignment.from_keys(
                         plan.queries,
                         plan.teacher.keys,
@@ -538,6 +546,8 @@ def launch(recipe, data, options, rest, *, callbacks):
     def input_stage(ranks):
         return ranks[:1]
 
+    if args.pipeline_model_parallel_size > 1 and isinstance(data, RecipeData):
+        callbacks = [*callbacks, PipelineReaderCallback(recipe)]
     pretrain(
         full,
         datasets,

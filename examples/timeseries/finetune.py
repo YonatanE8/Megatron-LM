@@ -147,8 +147,10 @@ class Fitting(Pretraining):
                 pg_collection=pg_collection,
             )
 
-    def prefix_fields(self, i, index, w):
+    def read_input(self, i):
         data = self.data
+        index = 0 if i is None else i % len(data.ds)
+        w = data.ds.windows[index]
         batch = data.ds[index]
         if i is None:
             batch = TemporalBatch(w, batch.events.select(slice(0, 0)))
@@ -179,7 +181,7 @@ class Fitting(Pretraining):
             fields = None
             if cp.rank() == 0:
                 try:
-                    fields = self.prefix_fields(i, index, w)
+                    fields = self.get_input(i)
                 except Exception as exc:
                     fields = exc
             *features, wire_keys = share_fields(

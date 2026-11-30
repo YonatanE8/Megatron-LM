@@ -219,7 +219,7 @@ counts distinct channel/time cells. The audit records the number of attempts,
 target groups, omitted teacher rows and the reason for an empty selection.
 
 The training schedule pads the tail of each epoch and advances by real windows.
-The next epoch deterministically reshuffles training IDs and reseeds views. Evaluation
+The next epoch deterministically reshuffles training IDs and reseeds views. Fixed PP reads each lane’s CPU inputs for the next global batch before the activation exchange. If a source ends early, all stages receive the failure during that preflight. Evaluation
 keeps chronological order. Set `MEGATRON_TEMPORAL_INDEX_DIR` to a shared writable cache
 for distributed launches. Rank zero publishes each admission index under a file lock and shares it through
 the launch rendezvous. Peer processes open recording payloads only when they own
