@@ -34,7 +34,9 @@ def test_typed_transport_preserves_large_clocks_empty_rows_and_known_false():
 
 
 @pytest.mark.parametrize("sp", [False, True])
-def test_tp_sp_dense_input_gradient_parity(tmp_path_dist_ckpt, run_config, sp):
+def test_tp_sp_dense_input_gradient_parity(tmp_path_dist_ckpt, run_config, sp, monkeypatch):
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     reference = None
     checkpoint = tmp_path_dist_ckpt / f"temporal-tp-sp-{int(sp)}"
     for tp in (1, 2):
