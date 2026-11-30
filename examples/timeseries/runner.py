@@ -58,6 +58,7 @@ class SmokeConfig:
     attention_budget: int | None = None
     predictor_attention_dropout: float | None = None
     predictor_hidden_dropout: float | None = None
+    channel_widths_us: dict[str, int] | None = None
 
     @classmethod
     def read(cls, path):
@@ -168,9 +169,13 @@ class ViewReader:
         self.manifest_path = manifest
         self.ds = TemporalDataset(manifest, lazy_records=True)
         self.cfg = cfg
-        self.patches = PatchPolicy(
-            {c: cfg.cell_minutes * 60_000_000 for c in self.ds.channels}, cfg.slots, cfg.max_tokens
-        )
+        widths = {c: cfg.cell_minutes * 60_000_000 for c in self.ds.channels}
+        overrides = cfg.channel_widths_us
+        if overrides is not None:
+            if not isinstance(overrides, dict) or overrides.keys() - {str(c) for c in widths}:
+                raise SchemaError("channel_widths_us requires registered channel IDs as strings")
+            widths.update((int(cid), width) for cid, width in overrides.items())
+        self.patches = PatchPolicy(widths, cfg.slots, cfg.max_tokens)
         self.periods = [p * 60_000_000 for p in cfg.period_minutes]
         settings = dict(cfg.view or {})
         settings.setdefault("fraction", cfg.mask_fraction)
@@ -212,9 +217,10 @@ class ViewReader:
             )
 
         coords, channel, _ = coordinates(v.queries, self.ds.channels, self.periods)
-        query = np.column_stack(
-            (coords, np.log1p(v.queries[:, 2]), np.eye(len(self.ds.channels), dtype="<f4")[channel])
-        ).astype("<f4")
+        query = np.zeros((len(coords), coords.shape[1] + 1 + len(self.ds.channels)), dtype="<f4")
+        query[:, : coords.shape[1]] = coords
+        query[:, coords.shape[1]] = np.log1p(v.queries[:, 2])
+        query[np.arange(len(coords)), coords.shape[1] + 1 + channel] = 1
         return features(v.context), query, features(v.teacher), v
 
 
@@ -224,10 +230,9 @@ class RecipeData(ViewReader):
     def __init__(self, manifest, cfg, *, supervised=False, distributed_launch=False):
         super().__init__(manifest, cfg)
         manifest_hash = digest(manifest)
-        self._orders = {}
         self._cache_epoch = None
         identity = {
-            "version": 1,
+            "version": 2,
             "manifest": manifest_hash,
             "view": asdict(self.policy),
             "seed": cfg.seed,
@@ -254,7 +259,8 @@ class RecipeData(ViewReader):
             "geometry": {
                 k: v
                 for k, v in asdict(cfg).items()
-                if k
+                if (k != "channel_widths_us" or v)
+                and k
                 not in (
                     "view",
                     "bucket_windows",
@@ -404,6 +410,10 @@ class RecipeData(ViewReader):
                 rejected[f"{w.split}/{reason}"] += 1
             else:
                 indices[w.split].append(i)
+        for split in ("validation", "test"):
+            indices[split].sort(
+                key=lambda i: (self.ds.windows[i].origin_us, self.ds.windows[i].window_id)
+            )
         return {"indices": indices, "lengths": lengths, "rejected": dict(rejected)}
 
     def train_order(self, epoch):

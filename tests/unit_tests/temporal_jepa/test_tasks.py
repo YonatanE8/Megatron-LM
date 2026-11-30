@@ -95,3 +95,20 @@ def test_forecast_labels_respect_half_open_split_without_removing_queries():
     rows[1]["label_valid"] = True
     with pytest.raises(ValueError, match="crosses its chronological split"):
         LabelTable(task, payload, dataset, "digest")
+
+
+@pytest.mark.parametrize("width,value", [(2, [[1.0, 2.0]]), (1, [[0.0]]), (1, "0")])
+def test_label_payload_has_declared_numeric_dimensions(width, value):
+    window = SimpleNamespace(window_id="w", origin_us=80)
+    dataset = SimpleNamespace(windows=[window], channels={}, splits={"mode": "entity"})
+    task = SupervisedTask(1, "sequence", "mae", width, "V")
+    row = {"window_id": "w", "origin_us": 80, "label_valid": True, "value": value}
+    payload = {
+        "manifest_sha256": "digest",
+        "version": 1,
+        "unit": "V",
+        "granularity": "sequence",
+        "labels": [row],
+    }
+    with pytest.raises(ValueError, match="label"):
+        LabelTable(task, payload, dataset, "digest")

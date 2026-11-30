@@ -9,9 +9,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from examples.timeseries.prepare import prepare_uci
+from examples.timeseries.data import TemporalDataset, publish
+from examples.timeseries.prepare import prepare_events, prepare_uci
 from examples.timeseries.runner import PrefetchedViews, RecipeData, SmokeConfig, WindowSchedule
 from megatron.temporal_data.schema import SchemaError
+from tests.unit_tests.temporal_jepa.test_data import source_dir
 
 
 def test_logical_cursor_and_finite_evaluation():
@@ -233,3 +235,52 @@ def test_cold_distributed_index_opens_records_only_on_rank_zero(tmp_path):
                 proc.terminate()
                 proc.join()
         output.close()
+
+
+def test_held_out_order_uses_prediction_time_in_a_shuffled_manifest(tmp_path):
+    dataset = TemporalDataset(prepare_events(source_dir(tmp_path / "source"), tmp_path / "input"))
+    a, b = dataset.windows
+    windows = [
+        a,
+        *(
+            replace(b, window_id=name, origin_us=t)
+            for name, t in [("last", 150), ("first-b", 90), ("middle", 120), ("first-a", 90)]
+        ),
+    ]
+    manifest = publish(
+        tmp_path / "shuffled",
+        dataset.registry,
+        windows,
+        dataset.records.items(),
+        splits=dataset.splits,
+    )
+    cfg = SmokeConfig.read(
+        Path(__file__).resolve().parents[3] / "examples/timeseries/configs/smoke.yaml"
+    )
+    for supervised in (False, True):
+        data = RecipeData(manifest, cfg, supervised=supervised)
+        assert [windows[i].window_id for i in data.indices["test"]] == [
+            "first-a",
+            "first-b",
+            "middle",
+            "last",
+        ]
+
+
+def test_per_channel_duration_reaches_reader_views_and_feature_contract(tmp_path):
+    manifest = prepare_events(source_dir(tmp_path / "source"), tmp_path / "input")
+    cfg = SmokeConfig.read(
+        Path(__file__).resolve().parents[3] / "examples/timeseries/configs/smoke.yaml"
+    )
+    default = RecipeData(manifest, cfg)
+    data = RecipeData(manifest, replace(cfg, channel_widths_us={"2": 100}))
+    assert "channel_widths_us" not in default.contract["geometry"]
+    assert data.contract["geometry"]["channel_widths_us"] == {"2": 100}
+    assert data.patches.widths_us == {1: 240_000_000, 2: 100}
+    plan = data.views(0)[3]
+    assert (100, 2, 0) in set(map(tuple, plan.context.keys))
+    np.testing.assert_array_equal(
+        data.views(0)[1][:, -len(data.ds.channels) :].sum(axis=1), np.ones(len(plan.queries))
+    )
+    with pytest.raises(SchemaError, match="registered channel"):
+        RecipeData(manifest, replace(cfg, channel_widths_us={"99": 5}))

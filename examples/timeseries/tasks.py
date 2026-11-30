@@ -121,11 +121,17 @@ class LabelTable:
                         raise ValueError("invalid multiclass label")
                     value = raw
                 else:
-                    value = np.asarray(raw, dtype="<f4").reshape(-1)
+                    numeric = np.asarray(raw)
+                    if numeric.dtype.kind not in ("biuf" if task.loss == "binary" else "iuf"):
+                        raise ValueError("label must contain numeric values")
+                    if numeric.ndim == 0 and task.outputs == 1:
+                        numeric = numeric.reshape(1)
+                    with np.errstate(over="ignore"):
+                        value = numeric.astype("<f4")
                     if (
                         value.shape != (task.outputs,)
                         or not np.isfinite(value).all()
-                        or (task.loss == "binary" and value[0] not in (0, 1))
+                        or (task.loss == "binary" and numeric[0] not in (0, 1))
                     ):
                         raise ValueError("invalid continuous or binary label")
             self.values[wid, key] = value

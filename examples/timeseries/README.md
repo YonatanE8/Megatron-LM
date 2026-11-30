@@ -154,7 +154,9 @@ JSON contains `version: 1`, the manifest SHA-256 in `manifest_sha256`, matching
 `granularity` and `unit`, and a `labels` array. Each entry names `window_id`,
 `origin_us`, `label_valid` and `value`. Forecast rows additionally name `target_id`
 and `horizon_us`. Token rows name `channel_id`, `start_us` relative to the window
-start, and `ordinal`. A missing or invalid label contributes zero support. An observed forecast outcome must lie within its window’s chronological split. The trainer
+start, and `ordinal`. Supply a numeric scalar for a scalar label, or a flat numeric
+array of exactly `outputs` elements for regression. A multiclass label is an integer class
+index. A missing or invalid label contributes zero support. An observed forecast outcome must lie within its window’s chronological split. The trainer
 generates the task grid from the visible input before joining labels. The task and
 label digest participate in strict restart checks. The prepared UCI label file uses
 the original `--task forecast` contract.
@@ -172,6 +174,11 @@ A registry can supply `unseen_channel_scales`, a map from decimal continuous cha
 to positive scales in canonical units. An observed channel without training statistics then
 uses zero center and its declared scale. Enabling this feature adds a geometry indicator
 for channels with no training observations and binds the choice to the encoder artifact.
+
+Patch widths default to `cell_minutes` across channels. Use a YAML mapping such as
+`channel_widths_us: {"2": 60000000}` to override a registered channel's duration in
+integer microseconds. The reader, mask generator and encoder feature contract use the
+same widths.
 
 The default smoke configuration uses retrospective masking. To run prospective
 pretraining, add a `view` mapping to a copy of the smoke YAML. The following offsets
@@ -195,7 +202,8 @@ and evaluation audit traces include a digest of the typed inputs and target alig
 alongside the window and view identities.
 Set `bucket_windows` in the YAML to group nearby training windows by visible context
 length within each span of the seeded schedule. The default of one preserves the
-original order. Validation and test retain their chronological ordering.
+original order. Validation and test windows are ordered by prediction origin, with
+stable window ID breaking ties, independently of their manifest order.
 
 For a dense window owned by one rank, optional YAML `pool_weights: {cell: 0.25, window: 0.1}`
 adds absolute mean residuals pooled by physical cell start or by window. Each group
