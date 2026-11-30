@@ -1,0 +1,115 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Compare final, independently restored temporal JEPA checkpoints and their actual view traces."""
+
+import argparse
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+from examples.timeseries.checkpoint import complete_iteration
+from megatron.core import dist_checkpointing
+from megatron.core.dist_checkpointing.serialization import load_sharded_metadata
+
+
+def load_generation(root):
+    path = complete_iteration(root)
+    templates = {
+        k: v for k, v in load_sharded_metadata(str(path)).items() if v.key != "common_state"
+    }
+    loaded = dist_checkpointing.load(templates, str(path))
+    keys = set(templates) | {"iteration", "opt_param_scheduler", "optimizer"}
+    state = {k: loaded[k] for k in keys}
+    if "train_state_metadata" in loaded:
+        state["train_state_metadata"] = loaded["train_state_metadata"]
+    args = loaded["args"]
+    state["consumed"] = (args.consumed_train_samples, args.consumed_valid_samples)
+    return state
+
+
+def compare(left, right, path, errors):
+    if type(left) is not type(right):
+        raise AssertionError(f"{path}: types differ")
+    if isinstance(left, dict):
+        if left.keys() != right.keys():
+            raise AssertionError(f"{path}: keys differ by {left.keys() ^ right.keys()}")
+        for k, v in left.items():
+            compare(v, right[k], f"{path}/{k}", errors)
+    elif isinstance(left, (list, tuple)):
+        for i, (a, b) in enumerate(zip(left, right, strict=True)):
+            compare(a, b, f"{path}/{i}", errors)
+    elif isinstance(left, torch.Tensor):
+        if left.dtype != right.dtype or left.shape != right.shape:
+            raise AssertionError(f"{path}: tensor metadata differs")
+        if left.is_floating_point() and left.numel():
+            errors[path] = float((left.double() - right.double()).abs().max())
+        torch.testing.assert_close(left, right, rtol=0, atol=0, msg=lambda why: f"{path}: {why}")
+    elif isinstance(left, np.ndarray):
+        np.testing.assert_array_equal(left, right, strict=True, err_msg=path)
+    elif isinstance(left, io.BytesIO):
+        if left.getvalue() != right.getvalue():
+            raise AssertionError(f"{path}: serialized bytes differ")
+    elif left != right:
+        raise AssertionError(f"{path}: values differ")
+
+
+def verify(control, resumed, control_trace, resumed_trace, updates):
+    if (control / "temporal.json").read_bytes() != (resumed / "temporal.json").read_bytes():
+        raise AssertionError("feature descriptors differ")
+    descriptor = json.loads((control / "temporal.json").read_bytes())
+    batch = descriptor["input"]["geometry"]["global_batch_size"]
+    windows = []
+    for rank in range(descriptor["dp"]):
+        name = f"train-rank-{rank}.jsonl"
+        left, right = (
+            [json.loads(line) for line in (p / name).read_text().splitlines()]
+            for p in (control_trace, resumed_trace)
+        )
+        if left != right:
+            raise AssertionError(f"rank {rank} sample/view traces differ")
+        windows.extend(left)
+    if (
+        len(windows) != updates * batch
+        or len({x["window"] for x in windows}) != len(windows)
+        or any(x["window"] is None for x in windows)
+    ):
+        raise AssertionError("unexpected number of distinct committed real windows")
+    state, replay = load_generation(control), load_generation(resumed)
+    for required in ("online.", "predictor.", "target_ema.", "optimizer.", "rng_state"):
+        if not any(k.startswith(required) for k in state):
+            raise AssertionError(f"missing checkpoint family {required}")
+    if int(state["committed_updates"]) != updates or state["iteration"] != updates:
+        raise AssertionError("incorrect committed update count")
+    errors = {}
+    compare(state, replay, "checkpoint", errors)
+    return {
+        "updates": updates,
+        "windows": len(windows),
+        "float_tensors_compared": len(errors),
+        "max_absolute_error": max(errors.values()),
+        "views_identical": True,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ("control", "resumed", "control-trace", "resumed-trace"):
+        parser.add_argument("--" + flag, type=Path, required=True)
+    parser.add_argument("--updates", type=int, default=8)
+    args = parser.parse_args()
+    with TemporaryDirectory() as rendezvous:
+        dist.init_process_group(
+            "nccl", rank=0, world_size=1, init_method=f"file://{rendezvous}/verification"
+        )
+        try:
+            print(json.dumps(verify(**vars(args)), sort_keys=True))
+        finally:
+            dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
