@@ -1,0 +1,132 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Fit an exported encoder and affine forecast head with Megatron."""
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from examples.timeseries.checkpoint import load_encoder
+from examples.timeseries.data import digest
+from examples.timeseries.pretrain_jepa import Pretraining, launch, make_encoder
+from examples.timeseries.runner import RecipeData, SmokeConfig
+from megatron.core.models.timeseries.encoder import EncodedViewInput
+from megatron.core.models.timeseries.heads import TemporalHead, supervised_loss_sum
+from megatron.temporal_data.features import coordinates, materialize
+from megatron.temporal_data.patches import index_patches
+from megatron.temporal_data.schema import TemporalBatch
+
+
+class Fitting(Pretraining):
+    """Forecast every scheduled coordinate from the prefix, then join independent labels."""
+
+    metric = "supervised"
+
+    def __init__(self, data, options):
+        super().__init__(data)
+        self.options = options
+        payload = json.loads(options.labels.read_bytes())
+        if payload["manifest_sha256"] != data.contract["manifest"] or payload["task"] != "forecast":
+            raise ValueError("label manifest is incompatible with the selected dataset")
+        self.labels = {v["window_id"]: v for v in payload["labels"]}
+        if len(self.labels) != len(payload["labels"]) or set(self.labels) != {
+            w.window_id for w in data.ds.windows
+        }:
+            raise ValueError("missing, extra or duplicate forecast label keys")
+        artifact = options.encoder / "encoder.pt" if options.encoder.is_dir() else options.encoder
+        self.artifact = artifact
+        self.data.contract["fit"] = {
+            "mode": options.encoder_mode,
+            "artifact": digest(artifact),
+            "labels": digest(options.labels),
+            "task": "forecast",
+        }
+
+    def model_provider(
+        self, pre_process=True, post_process=True, vp_stage=None, config=None, pg_collection=None
+    ):
+        encoder = make_encoder(self.data, config, pg_collection)
+        load_encoder(
+            self.artifact,
+            encoder,
+            feature_contract={
+                k: self.data.contract[k] for k in ("registry", "normalizer", "geometry")
+            },
+        )
+        return TemporalHead(
+            config,
+            encoder,
+            mode=self.options.encoder_mode,
+            granularity="forecast",
+            outputs=1,
+            horizon_width=2 * len(self.data.periods) + 1,
+            pg_collection=pg_collection,
+        )
+
+    def forward_step(self, iterator, model):
+        i = next(iterator)
+        data = self.data
+        batch = data.ds[0 if i is None else i]
+        if i is None:
+            batch = TemporalBatch(batch.window, batch.events.select(slice(0, 0)))
+        w, e = batch.window, batch.events
+        # The UCI forward task registers active power (ID 0) at origin + five minutes.
+        # Label validity and label timing are consulted only by the loss closure.
+        keep = (
+            e.available_time_known
+            & (e.available_time_us <= w.origin_us)
+            & (e.event_time_us <= w.origin_us)
+        )
+        idx = index_patches(e, w, data.patches, include=keep)
+        x = materialize(
+            batch, idx, data.ds.channels, data.ds.normalizer, data.patches, data.periods
+        )
+        geom, channel, _ = coordinates(
+            np.array([[5 * 60_000_000, 0, 0]], dtype="<i8"), data.ds.channels, data.periods
+        )
+        device = torch.device("cuda", torch.cuda.current_device())
+        pred = model(
+            EncodedViewInput.from_numpy(x, device),
+            torch.as_tensor(channel, device=device),
+            torch.as_tensor(geom, device=device),
+        )
+
+        def loss(output):
+            label = self.labels[w.window_id]
+            if (label["origin_us"], label["target_id"], label["horizon_us"]) != (
+                w.origin_us,
+                0,
+                5 * 60_000_000,
+            ):
+                raise ValueError(f"incorrect forecast label join for {w.window_id}")
+            valid = torch.tensor(
+                [i is not None and len(idx.keys) > 0 and label["label_valid"]],
+                dtype=torch.bool,
+                device=device,
+            )
+            y = torch.tensor([label["value"]], device=device)
+            total, count, reports = supervised_loss_sum(output, y, valid, "forecast")
+            if model.training:
+                reports["_samples_seen"] = torch.tensor(int(i is not None), device=device)
+            return total, count, reports
+
+        return pred, loss
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--run-config", type=Path, required=True)
+    parser.add_argument("--data-manifest", type=Path, required=True)
+    parser.add_argument("--encoder", type=Path, required=True)
+    parser.add_argument("--labels", type=Path, required=True)
+    parser.add_argument("--encoder-mode", choices=["frozen", "full"], required=True)
+    parser.add_argument("--task", choices=["forecast"], required=True)
+    opts, rest = parser.parse_known_args()
+    data = RecipeData(opts.data_manifest, SmokeConfig.read(opts.run_config), supervised=True)
+    launch(Fitting(data, opts), data, opts, rest, callbacks=[])
+
+
+if __name__ == "__main__":
+    main()

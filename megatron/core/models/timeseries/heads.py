@@ -1,0 +1,79 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Supervised prediction at visible tokens, on whole windows or on a public forecast grid."""
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from megatron.core.transformer.module import MegatronModule
+
+
+class TemporalHead(MegatronModule):
+    """Affine prediction from a compact prefix, visible rows or horizon/channel features."""
+
+    def __init__(
+        self, config, encoder, *, mode, granularity, outputs, horizon_width, pg_collection
+    ):
+        super().__init__(config)
+        if mode not in ("full", "frozen") or granularity not in ("sequence", "token", "forecast"):
+            raise ValueError("unknown head policy")
+        self.pg_collection = pg_collection
+        self.encoder = encoder
+        self.frozen = mode == "frozen"
+        self.granularity = granularity
+        width = config.hidden_size
+        self.head = nn.Linear(
+            2 * width + horizon_width if granularity == "forecast" else width, outputs
+        )
+        if self.frozen:
+            self.encoder.requires_grad_(False).eval()
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.frozen:
+            self.encoder.eval()
+        return self
+
+    def set_input_tensor(self, input_tensor):
+        if any(
+            t is not None
+            for t in (input_tensor if isinstance(input_tensor, list) else [input_tensor])
+        ):
+            raise ValueError("dense supervised head expects PP1")
+
+    def forward(self, prefix, query_channels=None, horizons=None, token_rows=None):
+        with torch.set_grad_enabled(torch.is_grad_enabled() and not self.frozen):
+            h = self.encoder(prefix)
+            channel = (
+                self.encoder.embedding.channel(query_channels)
+                if self.granularity == "forecast"
+                else None
+            )
+        pooled = h.float().sum(0, keepdim=True) / max(1, len(h))
+        if self.granularity == "forecast":
+            x = torch.cat((pooled.expand(len(channel), -1), channel, horizons), dim=-1)
+        elif self.granularity == "token":
+            x = h.index_select(0, token_rows)
+        else:
+            x = pooled
+        return self.head(x.to(self.head.weight.dtype))
+
+
+def supervised_loss_sum(predictions, labels, valid, task):
+    """Select visible labels before arithmetic and preserve a zero-gradient edge on empty input."""
+    p = predictions[valid].float()
+    y = labels[valid]
+    if task == "binary":
+        total = F.binary_cross_entropy_with_logits(
+            p.reshape(-1), y.float().reshape(-1), reduction="sum"
+        )
+    elif task == "multiclass":
+        total = F.cross_entropy(p, y.long().reshape(-1), reduction="sum")
+    elif task in ("mae", "mse", "forecast"):
+        err = p - y.float().reshape_as(p)
+        residual = err.square() if task == "mse" else err.abs()
+        total = residual.mean(dim=-1).sum()
+    else:
+        raise ValueError(f"unknown supervised task {task}")
+    count = torch.tensor(len(p), dtype=torch.int32, device=p.device)
+    return total, count, {"supervised": (total.detach().double(), count.long())}
