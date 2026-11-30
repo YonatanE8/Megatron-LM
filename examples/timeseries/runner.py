@@ -34,6 +34,7 @@ class SmokeConfig:
     seed: int
     global_batch_size: int
     train_iters: int
+    view: dict | None = None
 
     @classmethod
     def read(cls, path):
@@ -112,10 +113,18 @@ class RecipeData:
             {c: cfg.cell_minutes * 60_000_000 for c in self.ds.channels}, cfg.slots, cfg.max_tokens
         )
         self.periods = [p * 60_000_000 for p in cfg.period_minutes]
-        self.policy = ViewPolicy(self.patches, fraction=cfg.mask_fraction)
+        settings = dict(cfg.view or {})
+        settings.setdefault("fraction", cfg.mask_fraction)
+        self.policy = ViewPolicy(self.patches, **settings)
         self.indices = {key: [] for key in ("train", "validation", "test")}
         for i, w in enumerate(self.ds.windows):
-            if w.split == "train" and not supervised:
+            if self.policy.mode == "future" and not supervised:
+                if (
+                    self.ds.splits["mode"] == "chronological"
+                    and self.evidence_end(w) > self.ds.splits["intervals"][w.split][1]
+                ):
+                    continue
+            elif w.split == "train" and not supervised:
                 # Admission for this retrospective recipe depends on history only.
                 if make_views(self.ds[i], self.ds.channels, self.policy, seed=cfg.seed).reason:
                     continue
@@ -133,13 +142,30 @@ class RecipeData:
             "manifest": digest(manifest),
             "registry": self.ds.registry,
             "normalizer": self.ds.normalizer,
-            "geometry": asdict(cfg),
+            "geometry": {k: v for k, v in asdict(cfg).items() if k != "view"},
             "schedule": hashlib.sha256(json_bytes(self.indices)).hexdigest(),
         }
+        if cfg.view is not None and not supervised:
+            self.contract["view_policy"] = cfg.view
         self.query_width = 2 * len(self.periods) + 2 + len(self.ds.channels)
 
+    def evidence_end(self, window):
+        """Bound the teacher read by the public schedule, independently of future observations."""
+        return max(
+            [
+                window.b_us,
+                *(
+                    window.origin_us + dt + self.patches.widths_us[cid]
+                    for dt, cid in self.policy.future_cells
+                ),
+            ]
+        )
+
     def views(self, index):
-        batch = self.ds[0 if index is None else index]
+        index_or_first = 0 if index is None else index
+        w = self.ds.windows[index_or_first]
+        end = self.evidence_end(w) if self.policy.mode == "future" and index is not None else w.b_us
+        batch = self.ds.read_window(index_or_first, evidence_end_us=end)
         if index is None:
             batch = TemporalBatch(batch.window, batch.events.select(slice(0, 0)))
         v = make_views(batch, self.ds.channels, self.policy, seed=self.cfg.seed)

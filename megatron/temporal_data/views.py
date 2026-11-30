@@ -2,7 +2,7 @@
 """Select admissible temporal evidence before computing any learned features."""
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -96,7 +96,8 @@ def _future(batch, channels, policy):
     scheduled = np.isin(
         events.channel_id, [cid for cid, c in channels.items() if c.role == "known_future"]
     )
-    allowed = issued & ((events.event_time_us <= w.origin_us) | scheduled)
+    past = (events.event_time_us < w.b_us) & (events.event_time_us <= w.origin_us)
+    allowed = issued & (past | scheduled)
     # Restrict measurement history to the declared half-open interval. Known-future schedules
     # may have later acquisition ticks inside explicitly declared evidence bounds.
     for start, cid, _ in requested:
@@ -108,7 +109,8 @@ def _future(batch, channels, policy):
             & (events.event_time_us < hi)
             & np.isin(events.channel_id, relatives)
         )
-    context = index_patches(events, w, p, include=allowed)
+    end = max([w.b_us, *(w.a_us + start + p.widths_us[cid] for start, cid, _ in requested)])
+    context = index_patches(events, replace(w, b_us=end), p, include=allowed)
     rows, teacher_keys, prediction, omitted = [], [], [], 0
     for q, (start, cid, _) in enumerate(requested):
         lo = int64(w.a_us + start, "cell start")

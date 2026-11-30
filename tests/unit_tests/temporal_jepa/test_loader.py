@@ -1,9 +1,16 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Finite-pass ownership and trainer-authoritative cursor tests."""
 
+import os
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
 import pytest
 
-from examples.timeseries.runner import WindowSchedule
+from examples.timeseries.prepare import prepare_uci
+from examples.timeseries.runner import RecipeData, SmokeConfig, WindowSchedule
+from megatron.temporal_data.schema import SchemaError
 
 
 def test_logical_cursor_and_finite_evaluation():
@@ -45,3 +52,38 @@ def test_grouped_microbatches_preserve_each_data_lanes_window_order():
             assert [next(single) for _ in range(8)] == [
                 window for _ in range(4) for window in next(grouped)
             ]
+
+
+def test_prospective_public_reader_uses_schedule_to_bound_teacher_horizon(tmp_path):
+    archive = os.environ.get("MEGATRON_UCI_HOUSEHOLD_ZIP")
+    if archive is None:
+        pytest.skip("provision the public UCI archive")
+    manifest = prepare_uci(Path(archive), tmp_path / "data", irregular=True)
+    cfg = SmokeConfig.read(
+        Path(__file__).resolve().parents[3] / "examples/timeseries/configs/smoke.yaml"
+    )
+    cfg = replace(
+        cfg,
+        view={
+            "mode": "future",
+            "future_cells": [[0, 0], [240_000_000, 0]],
+            "teacher_subpatch_cap": 2,
+        },
+    )
+    data = RecipeData(manifest, cfg)
+    for i in data.indices["train"]:
+        x, q, teacher, plan = data.views(i)
+        if len(plan.teacher_rows):
+            break
+    else:
+        pytest.fail("public prospective schedule returned no eligible training teacher")
+    w = data.ds.windows[i]
+    assert data.ds[i].events.event_time_us.max() < w.b_us
+    batch = data.ds.read_window(i, evidence_end_us=data.evidence_end(w))
+    student_rows = plan.context.rows[plan.context.rows >= 0]
+    teacher_rows = plan.teacher.rows[plan.teacher.rows >= 0]
+    assert np.all(batch.events.event_time_us[student_rows] < w.b_us)
+    assert np.all(batch.events.event_time_us[teacher_rows] >= w.origin_us)
+    assert len(q) == 2 and len(teacher.channel) and len(x.channel)
+    with pytest.raises(SchemaError, match="crosses split"):
+        data.ds.read_window(i, evidence_end_us=data.ds.splits["intervals"]["train"][1] + 1)

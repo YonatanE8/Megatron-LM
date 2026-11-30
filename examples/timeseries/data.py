@@ -277,9 +277,18 @@ class TemporalDataset:
         return len(self.windows)
 
     def __getitem__(self, index):
+        return self.read_window(index)
+
+    def read_window(self, index, *, evidence_end_us=None):
+        """Read a bounded teacher horizon while preserving the original student origin and history."""
         w = self.windows[index]
+        stop = w.b_us if evidence_end_us is None else int64(evidence_end_us, "evidence_end_us")
+        if stop < w.b_us:
+            raise SchemaError("evidence boundary precedes the end of the history")
+        if self.splits["mode"] == "chronological" and stop > self.splits["intervals"][w.split][1]:
+            raise SchemaError(f"{w.window_id}: evidence horizon crosses split")
         batch = self.records[w.record_key]
-        lo, hi = np.searchsorted(batch.event_time_us, [w.a_us, w.b_us])
+        lo, hi = np.searchsorted(batch.event_time_us, [w.a_us, stop])
         return TemporalBatch(w, batch.select(slice(lo, hi)))
 
     def channel_status(self, window, channel_id, tick):
