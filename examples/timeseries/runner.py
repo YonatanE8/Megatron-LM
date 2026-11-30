@@ -2,6 +2,8 @@
 """Finite deterministic external iteration and smoke-recipe configuration."""
 
 import hashlib
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 
 import numpy as np
@@ -10,7 +12,7 @@ import yaml
 from examples.timeseries.data import TemporalDataset, digest, json_bytes
 from megatron.temporal_data.features import coordinates, materialize
 from megatron.temporal_data.patches import PatchPolicy
-from megatron.temporal_data.schema import SchemaError, TemporalBatch
+from megatron.temporal_data.schema import TemporalBatch
 from megatron.temporal_data.views import ViewPolicy, make_views
 
 
@@ -103,10 +105,11 @@ class WindowSchedule:
         return windows[0] if self.micro_batch == 1 else windows
 
 
-class RecipeData:
-    """Open and validate a dataset once and derive an immutable schedule from histories."""
+class ViewReader:
+    """Materialize independent deterministic CPU views from an immutable recording index."""
 
-    def __init__(self, manifest, cfg, *, supervised=False):
+    def __init__(self, manifest, cfg):
+        self.manifest_path = manifest
         self.ds = TemporalDataset(manifest)
         self.cfg = cfg
         self.patches = PatchPolicy(
@@ -116,38 +119,6 @@ class RecipeData:
         settings = dict(cfg.view or {})
         settings.setdefault("fraction", cfg.mask_fraction)
         self.policy = ViewPolicy(self.patches, **settings)
-        self.indices = {key: [] for key in ("train", "validation", "test")}
-        for i, w in enumerate(self.ds.windows):
-            if self.policy.mode == "future" and not supervised:
-                if (
-                    self.ds.splits["mode"] == "chronological"
-                    and self.evidence_end(w) > self.ds.splits["intervals"][w.split][1]
-                ):
-                    continue
-            elif w.split == "train" and not supervised:
-                # Admission for this retrospective recipe depends on history only.
-                if make_views(self.ds[i], self.ds.channels, self.policy, seed=cfg.seed).reason:
-                    continue
-            self.indices[w.split].append(i)
-        np.random.Generator(np.random.PCG64(cfg.seed)).shuffle(self.indices["train"])
-        self.eval_batches = max(
-            1,
-            max(
-                (len(self.indices[s]) + cfg.global_batch_size - 1) // cfg.global_batch_size
-                for s in ("validation", "test")
-            ),
-        )
-        self.contract = {
-            "format": 1,
-            "manifest": digest(manifest),
-            "registry": self.ds.registry,
-            "normalizer": self.ds.normalizer,
-            "geometry": {k: v for k, v in asdict(cfg).items() if k != "view"},
-            "schedule": hashlib.sha256(json_bytes(self.indices)).hexdigest(),
-        }
-        if cfg.view is not None and not supervised:
-            self.contract["view_policy"] = cfg.view
-        self.query_width = 2 * len(self.periods) + 2 + len(self.ds.channels)
 
     def evidence_end(self, window):
         """Bound the teacher read by the public schedule, independently of future observations."""
@@ -184,3 +155,91 @@ class RecipeData:
             (coords, np.log1p(v.queries[:, 2]), np.eye(len(self.ds.channels), dtype="<f4")[channel])
         ).astype("<f4")
         return features(v.context), query, features(v.teacher), v
+
+
+class RecipeData(ViewReader):
+    """Bind source views to the canonical training and evaluation schedules."""
+
+    def __init__(self, manifest, cfg, *, supervised=False):
+        super().__init__(manifest, cfg)
+        self.indices = {key: [] for key in ("train", "validation", "test")}
+        for i, w in enumerate(self.ds.windows):
+            if self.policy.mode == "future" and not supervised:
+                if (
+                    self.ds.splits["mode"] == "chronological"
+                    and self.evidence_end(w) > self.ds.splits["intervals"][w.split][1]
+                ):
+                    continue
+            elif w.split == "train" and not supervised:
+                # Admission for this retrospective recipe depends on history only.
+                if make_views(self.ds[i], self.ds.channels, self.policy, seed=cfg.seed).reason:
+                    continue
+            self.indices[w.split].append(i)
+        np.random.Generator(np.random.PCG64(cfg.seed)).shuffle(self.indices["train"])
+        self.eval_batches = max(
+            1,
+            max(
+                (len(self.indices[s]) + cfg.global_batch_size - 1) // cfg.global_batch_size
+                for s in ("validation", "test")
+            ),
+        )
+        self.contract = {
+            "format": 1,
+            "manifest": digest(manifest),
+            "registry": self.ds.registry,
+            "normalizer": self.ds.normalizer,
+            "geometry": {k: v for k, v in asdict(cfg).items() if k != "view"},
+            "schedule": hashlib.sha256(json_bytes(self.indices)).hexdigest(),
+        }
+        if cfg.view is not None and not supervised:
+            self.contract["view_policy"] = cfg.view
+        self.query_width = 2 * len(self.periods) + 2 + len(self.ds.channels)
+
+
+_worker_source = None
+
+
+def _open_worker(manifest, cfg):
+    global _worker_source
+    _worker_source = ViewReader(manifest, cfg)
+
+
+def _worker_view(index):
+    return _worker_source.views(index)
+
+
+class PrefetchedViews:
+    """Schedule a bounded lookahead on one data lane without advancing its committed cursor."""
+
+    def __init__(self, data, workers):
+        if type(workers) is not int or workers < 1:
+            raise ValueError("view worker count must be positive")
+        self.data = data
+        self.capacity = 2 * workers
+        self.positions = {
+            i: (order, pos) for order in data.indices.values() for pos, i in enumerate(order)
+        }
+        self.pending = {}
+        self.pool = ProcessPoolExecutor(
+            workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_open_worker,
+            initargs=(data.manifest_path, data.cfg),
+        )
+
+    def get(self, index, stride):
+        if index is None:
+            return self.data.views(None)
+        order, pos = self.positions[index]
+        next_ids = order[pos : pos + self.capacity * stride : stride]
+        for stale in self.pending.keys() - set(next_ids):
+            future = self.pending.pop(stale)
+            if not future.cancel():
+                future.result()
+        for i in next_ids:
+            if i not in self.pending:
+                self.pending[i] = self.pool.submit(_worker_view, i)
+        return self.pending.pop(index).result()
+
+    def close(self):
+        self.pool.shutdown(wait=True, cancel_futures=True)

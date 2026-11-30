@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from examples.timeseries.prepare import prepare_uci
-from examples.timeseries.runner import RecipeData, SmokeConfig, WindowSchedule
+from examples.timeseries.runner import PrefetchedViews, RecipeData, SmokeConfig, WindowSchedule
 from megatron.temporal_data.schema import SchemaError
 
 
@@ -87,3 +87,31 @@ def test_prospective_public_reader_uses_schedule_to_bound_teacher_horizon(tmp_pa
     assert len(q) == 2 and len(teacher.channel) and len(x.channel)
     with pytest.raises(SchemaError, match="crosses split"):
         data.ds.read_window(i, evidence_end_us=data.ds.splits["intervals"]["train"][1] + 1)
+
+
+def test_two_spawned_workers_preserve_views_across_prefetch_and_replay(tmp_path):
+    archive = os.environ.get("MEGATRON_UCI_HOUSEHOLD_ZIP")
+    if not archive:
+        pytest.skip("provision the public UCI ZIP for the worker replay test")
+    path = prepare_uci(Path(archive), tmp_path / "public", True)
+    cfg = SmokeConfig.read(
+        Path(__file__).resolve().parents[3] / "examples/timeseries/configs/smoke.yaml"
+    )
+    ds = RecipeData(path, cfg)
+    ids = ds.indices["train"][:12:2]
+    workers = PrefetchedViews(ds, 2)
+    try:
+        for i in [*ids[:2], ids[1], *ids[2:], ds.indices["validation"][1], None]:
+            expected = ds.views(i)
+            observed = workers.get(i, 2)
+            for a, b in zip(expected[:3], observed[:3], strict=True):
+                if isinstance(a, np.ndarray):
+                    np.testing.assert_array_equal(a, b)
+                else:
+                    for name in ("slots", "geometry", "channel", "modality"):
+                        np.testing.assert_array_equal(getattr(a, name), getattr(b, name))
+            np.testing.assert_array_equal(expected[3].queries, observed[3].queries)
+            np.testing.assert_array_equal(expected[3].prediction_rows, observed[3].prediction_rows)
+            assert len(workers.pending) <= 3
+    finally:
+        workers.close()

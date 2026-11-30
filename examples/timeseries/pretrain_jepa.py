@@ -20,7 +20,7 @@ from examples.timeseries.checkpoint import (
     publish_descriptor,
 )
 from examples.timeseries.data import json_bytes
-from examples.timeseries.runner import RecipeData, SmokeConfig, WindowSchedule
+from examples.timeseries.runner import PrefetchedViews, RecipeData, SmokeConfig, WindowSchedule
 from examples.timeseries.transport import share_fields
 from megatron.core import parallel_state
 from megatron.core.enums import ModelType
@@ -68,6 +68,7 @@ class Pretraining:
 
     def __init__(self, data):
         self.data = data
+        self.prefetch = None
 
     def model_provider(
         self, pre_process=True, post_process=True, vp_stage=None, config=None, pg_collection=None
@@ -165,7 +166,11 @@ class Pretraining:
         for i in windows:
             fields = None
             if group.rank() == 0:
-                x, q, t, plan = self.data.views(i)
+                x, q, t, plan = (
+                    self.prefetch.get(i, parallel_state.get_data_parallel_world_size())
+                    if self.prefetch is not None
+                    else self.data.views(i)
+                )
                 mapping = Alignment.from_keys(
                     plan.queries,
                     plan.teacher.keys,
@@ -428,6 +433,7 @@ def launch(recipe, data, options, rest, *, callbacks):
 
 def main():
     parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--view-workers", type=int, default=0)
     parser.add_argument("--audit-dir", type=Path)
     parser.add_argument("--layout", choices=("dense", "padded", "thd", "auto"), default="dense")
     parser.add_argument("--run-config", type=Path, required=True)
@@ -435,7 +441,15 @@ def main():
     options, rest = parser.parse_known_args()
     data = RecipeData(options.data_manifest, SmokeConfig.read(options.run_config))
     recipe = Pretraining(data)
-    launch(recipe, data, options, rest, callbacks=[MomentumCallback()])
+    if options.view_workers < 0:
+        parser.error("--view-workers must be nonnegative")
+    if options.view_workers:
+        recipe.prefetch = PrefetchedViews(data, options.view_workers)
+    try:
+        launch(recipe, data, options, rest, callbacks=[MomentumCallback()])
+    finally:
+        if recipe.prefetch is not None:
+            recipe.prefetch.close()
 
 
 if __name__ == "__main__":
