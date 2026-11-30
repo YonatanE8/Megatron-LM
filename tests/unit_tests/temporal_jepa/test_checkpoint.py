@@ -115,3 +115,50 @@ def test_source_shards_must_cover_global_tensor_exactly_once():
     spec["chunks"].pop()
     with pytest.raises(ValueError, match="coverage"):
         _validate_source_layout(layout, weights, "online")
+
+
+@pytest.mark.parametrize("damage", ["empty_offset", "outside", "alias", "swap", "orphan", "dtype"])
+def test_export_binds_each_dense_layer_to_its_checkpoint_slice(damage):
+    names = [f"block.layers.{i}.weight" for i in range(2)]
+    key = "online.block.layers.weight"
+    weights = {name: torch.zeros(4) for name in names}
+    spec = {"shape": [2, 4], "dtype": "torch.bfloat16", "chunks": [[[0, 0], [2, 4]]]}
+    bindings = {
+        name: {"key": key, "offset": [i, 0], "shape": [4], "dtype": "torch.float32"}
+        for i, name in enumerate(names)
+    }
+    layout = {
+        "topology": {"dp": 1, "tensor_parallel": 1, "context_parallel": 1, "pipeline_parallel": 2},
+        "tensors": {key: spec},
+        "bindings": bindings,
+    }
+    _validate_source_layout(layout, weights, "online")
+    if damage == "orphan":
+        layout["tensors"]["online.unused"] = spec.copy()
+    elif damage == "dtype":
+        spec["dtype"] = "torch.int64"
+    else:
+        bindings[names[1]]["offset"] = {
+            "empty_offset": [],
+            "outside": [1, 3],
+            "alias": [0, 0],
+            "swap": [0, 0],
+        }[damage]
+        if damage == "swap":
+            bindings[names[0]]["offset"] = [1, 0]
+    with pytest.raises(ValueError, match="binding"):
+        _validate_source_layout(layout, weights, "online")
+
+
+def test_invalid_transfer_preserves_initialized_backbone(tmp_path):
+    features = {"geometry": {"layers": 1, "width": 4, "heads": 1}}
+    model = torch.nn.Linear(4, 4)
+    model.config = encoder_config(features)
+    before = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    bad = {"weight": torch.full_like(model.weight, 17), "bias": torch.ones(3)}
+    artifact = tmp_path / "encoder.pt"
+    torch.save({"version": 1, "features": features, "encoder": bad, "source": "online"}, artifact)
+    with pytest.raises(ValueError, match="shape for bias"):
+        load_encoder(artifact, model, feature_contract=features)
+    for name, tensor in model.state_dict().items():
+        assert torch.equal(tensor, before[name])

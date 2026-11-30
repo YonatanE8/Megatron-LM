@@ -152,11 +152,15 @@ def _source_layout(path, prefix, shards, weights, descriptor):
             if name.endswith("_extra_state"):
                 continue
             raise ValueError(f"missing DCP tensor metadata for {name}")
+        # Gated FC1 uses a factory for its two chunks. Their union is the dense layer.
+        offset = getattr(shard, "global_offset", None)
+        if offset is None:
+            offset = min(part.global_offset for part in shard.build())
         bindings[name] = {
             "key": shard.key,
             "shape": list(value.shape),
             "dtype": str(value.dtype),
-            "offset": list(getattr(shard, "global_offset", ())),
+            "offset": list(offset),
         }
     topology = {
         "dp": descriptor["dp"],
@@ -168,7 +172,7 @@ def _source_layout(path, prefix, shards, weights, descriptor):
     return {"topology": topology, "tensors": inventory, "bindings": bindings}
 
 
-def _validate_source_layout(layout, weights, source):
+def _validate_source_layout(layout, weights, source, *, gated=False):
     if (
         set(layout) != {"topology", "tensors", "bindings"}
         or set(layout["topology"])
@@ -213,23 +217,58 @@ def _validate_source_layout(layout, weights, source):
             volume += prod(size)
         if volume != prod(shape):
             raise ValueError("incomplete encoder shard coverage")
+    bound_elements = dict.fromkeys(tensors, 0)
     for name, binding in bindings.items():
         value = weights[name]
-        spec = tensors.get(binding["key"])
+        key = binding["key"]
+        spec = tensors.get(key)
         if (
             spec is None
             or binding["shape"] != list(value.shape)
             or binding["dtype"] != str(value.dtype)
-        ):
-            raise ValueError("incompatible encoder shard binding")
-        offset = binding["offset"]
-        if offset and (
-            len(offset) != len(spec["shape"])
-            or any(
-                type(o) is not int or o < 0 or o >= max(1, n) for o, n in zip(offset, spec["shape"])
+            or not (
+                spec["dtype"] == str(value.dtype)
+                or value.dtype == torch.float32
+                and spec["dtype"] in ("torch.bfloat16", "torch.float16")
             )
         ):
-            raise ValueError("invalid encoder shard binding offset")
+            raise ValueError("incompatible encoder shard binding")
+
+        # Core either stores a layer under its own key or prepends its layer index
+        # to a homogeneous global tensor. Export reconstructs full TP dimensions.
+        shape = list(value.shape)
+        offset = [0] * value.ndim
+        if key != prefix + name:
+            parts = name.split(".")
+            if (
+                parts[:2] != ["block", "layers"]
+                or len(parts) < 4
+                or not parts[2].isdecimal()
+                or key != prefix + ".".join(parts[:2] + parts[3:])
+                or len(spec["shape"]) != value.ndim + 1
+            ):
+                raise ValueError("invalid encoder shard binding key")
+            layer = int(parts[2])
+            if parts[2] != str(layer) or layer >= spec["shape"][0]:
+                raise ValueError("invalid encoder shard binding layer")
+            shape.insert(0, spec["shape"][0])
+            offset.insert(0, layer)
+        # Earlier v3 exports omitted the factory offset for gated FC1. Its layer
+        # and full dense extent are recoverable from the same canonical key.
+        legacy_factory = gated and name.endswith((".mlp.linear_fc1.weight", ".mlp.linear_fc1.bias"))
+        actual = binding["offset"]
+        if shape != spec["shape"] or not (
+            actual == offset
+            and all(type(v) is int for v in actual)
+            or legacy_factory
+            and actual == []
+        ):
+            raise ValueError("invalid encoder shard binding extent or offset")
+        bound_elements[key] += value.numel()
+    if {b["key"] for b in bindings.values()} != tensors.keys() or any(
+        count != prod(tensors[key]["shape"]) for key, count in bound_elements.items()
+    ):
+        raise ValueError("incomplete encoder shard binding coverage")
 
 
 def load_encoder(artifact, model, *, feature_contract):
@@ -254,21 +293,40 @@ def load_encoder(artifact, model, *, feature_contract):
         raise ValueError("incompatible encoder backbone options")
     weights = payload["encoder"]
     if version == 3:
-        _validate_source_layout(payload["source_layout"], weights, payload["source"])
-    if model.config.pipeline_model_parallel_size > 1:
-        local_keys = {}
-        for name in model.state_dict():
+        _validate_source_layout(
+            payload["source_layout"], weights, payload["source"], gated=options["gated_linear_unit"]
+        )
+    state = model.state_dict()
+    local_keys = {name: name for name in state}
+    pipeline = model.config.pipeline_model_parallel_size > 1
+    if pipeline:
+        for name in state:
             parts = name.split(".")
             if parts[:2] == ["block", "layers"]:
                 parts[2] = str(model.block.layers[int(parts[2])].layer_number - 1)
             local_keys[name] = ".".join(parts)
+    shapes = {
+        stored: (
+            tuple(state[name].shape)
+            if isinstance(state[name], torch.Tensor) and not name.endswith("_extra_state")
+            else None
+        )
+        for name, stored in local_keys.items()
+    }
+    by_stage = [shapes]
+    if pipeline:
         pp = model.pg_collection.pp
         by_stage = [None] * pp.size()
-        torch.distributed.all_gather_object(by_stage, tuple(local_keys.values()), group=pp)
-        all_keys = [key for keys in by_stage for key in keys]
-        if len(all_keys) != len(set(all_keys)) or set(all_keys) != set(weights):
-            raise ValueError("pipeline stages do not cover the exported encoder state exactly")
-        weights = {local: weights[stored] for local, stored in local_keys.items()}
+        torch.distributed.all_gather_object(by_stage, shapes, group=pp)
+    all_shapes = {name: shape for stage in by_stage for name, shape in stage.items()}
+    if len(all_shapes) != sum(map(len, by_stage)) or all_shapes.keys() != weights.keys():
+        raise ValueError("encoder keys do not cover the backbone exactly")
+    for name, shape in all_shapes.items():
+        if shape is not None and (
+            not isinstance(weights[name], torch.Tensor) or tuple(weights[name].shape) != shape
+        ):
+            raise ValueError(f"incompatible encoder parameter shape for {name}")
+    weights = {local: weights[stored] for local, stored in local_keys.items()}
     model.load_state_dict(weights, strict=True)
 
 
