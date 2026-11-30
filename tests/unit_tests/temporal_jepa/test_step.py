@@ -35,6 +35,8 @@ def test_supervision_totals_across_actual_dp():
                 reports = [{"loss": (x * 0, s["loss"][1])} for s in reports]
             value, count = _supervision_totals(reports, "loss", pg, device)
             output = _supervision_report("loss", value, count)
+            assert output["loss-sum"].item() == (10 if expected else 0)
+            assert output["loss-has-support"].item() == int(expected > 0)
             assert output["loss-count"].item() == expected
             assert output["loss"].item() == (10 / expected if expected else 0.0)
     finally:

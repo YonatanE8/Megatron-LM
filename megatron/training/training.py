@@ -3064,6 +3064,7 @@ def _supervision_report(metric, numerator, count):
     """Display a finite ratio and retain the raw denominator and support status."""
     return {
         metric: numerator / count.clamp_min(1),
+        f"{metric}-sum": numerator,
         f"{metric}-count": count,
         f"{metric}-has-support": (count > 0).long(),
     }
@@ -5827,8 +5828,10 @@ def evaluate_and_print_results(
         string = f' validation{suffix} loss at {prefix} | '
         for key in total_loss_dict:
             string += '{} value: {:.6E} | '.format(key, total_loss_dict[key].item())
-            ppl = math.exp(min(20, total_loss_dict[key].item()))
-            string += '{} PPL: {:.6E} | '.format(key, ppl)
+            ppl = None
+            if getattr(cfg.train, "supervision_metric", None) is None:
+                ppl = math.exp(min(20, total_loss_dict[key].item()))
+                string += '{} PPL: {:.6E} | '.format(key, ppl)
             if writer:
                 writer.add_scalar('{} validation{}'.format(key, suffix), total_loss_dict[key].item(), iteration)
                 writer.add_scalar(
@@ -5836,7 +5839,7 @@ def evaluate_and_print_results(
                     total_loss_dict[key].item(),
                     train_state.consumed_train_samples,
                 )
-                if cfg.logger.log_validation_ppl_to_tensorboard:
+                if cfg.logger.log_validation_ppl_to_tensorboard and ppl is not None:
                     writer.add_scalar('{} validation{} ppl'.format(key, suffix), ppl, iteration)
                     writer.add_scalar(
                         '{} validation{} ppl vs samples'.format(key, suffix), ppl, train_state.consumed_train_samples
