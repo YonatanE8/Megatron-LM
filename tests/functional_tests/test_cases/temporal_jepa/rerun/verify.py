@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import torch
 import torch.distributed as dist
 
 from examples.timeseries.verify_resume import compare, load_generation
@@ -39,6 +40,21 @@ def verify(control, control_trace, candidate, trace):
         assert initial == read(control_trace / f"train-rank-{rank}.jsonl")
     left, right = load_generation(control), load_generation(candidate)
     assert int(right["committed_updates"]) == 8
+    # Only rank zero triggered the diagnostic. Its durable incident record must
+    # identify that call, while every other checkpoint field matches control.
+    incident = next(k for k in right if k.startswith("rerun_state_machine_state/shard_0_"))
+    clean, reported = left[incident], right[incident]
+    for name in (
+        "failed_validation_call",
+        "initial_result",
+        "suspicious_node",
+        "suspicious_device",
+    ):
+        assert clean.pop(name) is None
+    call = reported.pop("failed_validation_call")
+    assert call.caller.rank == 0 and call.caller.message == "temporal nonfatal replay diagnostic"
+    assert torch.isfinite(reported.pop("initial_result")).item()
+    assert reported.pop("suspicious_node") and reported.pop("suspicious_device") >= 0
     errors = {}
     compare(left, right, "after nonfatal replay", errors)
     return {

@@ -19,6 +19,29 @@ from megatron.training.callbacks import Callback
 class SameWeights(Pretraining):
     """Reshard each actual module from the same source before constructing optimizers."""
 
+    def forward_step(self, iterator, model):
+        if not self.empty_lane or not model.training:
+            return super().forward_step(iterator, model)
+        index = next(iterator)
+        prediction, original = super().forward_step(iter((index,)), model)
+        if index not in self.empty_lane:
+            return prediction, original
+
+        def empty(output):
+            _, _, metrics = original(output)
+            zero = output.reshape(-1)[:0].float().sum()
+            count = torch.zeros((), dtype=torch.int32, device=output.device)
+            return (
+                zero,
+                count,
+                {
+                    self.metric: (zero.detach().double(), count.long()),
+                    "_samples_seen": metrics["_samples_seen"],
+                },
+            )
+
+        return prediction, empty
+
     def model_provider(self, *args, **kwargs):
         model = super().model_provider(*args, **kwargs).cuda()
         pg = model.pg_collection
@@ -65,6 +88,7 @@ def main():
     parser = argparse.ArgumentParser(add_help=False)
     for name in ("run-config", "data-manifest", "source-weights", "audit-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--exercise-empty-lane", action="store_true")
     options, rest = parser.parse_known_args()
     data = RecipeData(options.data_manifest, SmokeConfig.read(options.run_config))
     root = options.source_weights
@@ -73,6 +97,15 @@ def main():
         raise ValueError("reference weights and test feature contracts differ")
     recipe = SameWeights(data)
     recipe.source = complete_iteration(root)
+    # Remove supervision for exactly the windows that DP lane zero owns at step two.
+    # The single-rank reference uses the same two windows in its concatenated batch.
+    recipe.empty_lane = set(data.indices["train"][4:8:2]) if options.exercise_empty_lane else set()
+    if options.exercise_empty_lane:
+        assert data.cfg.global_batch_size == 4
+        data.indices["validation"] = [
+            i for i in data.indices["validation"] if len(data.views(i)[-1].prediction_rows) == 0
+        ]
+        assert data.indices["validation"], "fixture must retain real ineligible windows"
     launch(recipe, data, options, rest, callbacks=[MomentumCallback(), Updates(options.audit_dir)])
 
 
