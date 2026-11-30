@@ -73,25 +73,32 @@ def verify(control, resumed, control_trace, resumed_trace, updates):
         if left != right:
             raise AssertionError(f"rank {rank} sample/view traces differ")
         windows.extend(left)
-    if (
-        len(windows) != updates * batch
-        or len({x["window"] for x in windows}) != len(windows)
-        or any(x["window"] is None for x in windows)
-    ):
-        raise AssertionError("unexpected number of distinct committed real windows")
+    if len(windows) != updates * batch:
+        raise AssertionError("unexpected scheduled slot count")
+    real = [w for w in windows if w["window"] is not None]
+    if len({(w.get("epoch", 0), w["window"]) for w in real}) != len(real):
+        raise AssertionError("duplicate real window in a training epoch")
+    cursor = 0
+    for start in sorted({w["cursor"] for w in windows}):
+        slots = [w for w in windows if w["cursor"] == start]
+        if start != cursor or len(slots) != batch:
+            raise AssertionError("invalid global batch or committed cursor")
+        cursor += sum(w["window"] is not None for w in slots)
     state, replay = load_generation(control), load_generation(resumed)
     for required in ("online.", "predictor.", "target_ema.", "optimizer.", "rng_state"):
         if not any(k.startswith(required) for k in state):
             raise AssertionError(f"missing checkpoint family {required}")
     if int(state["committed_updates"]) != updates or state["iteration"] != updates:
         raise AssertionError("incorrect committed update count")
-    if int(state["train_state"]["consumed_train_samples"]) != len(windows):
+    if int(state["train_state"]["consumed_train_samples"]) != len(real):
         raise AssertionError("checkpoint sample counter differs from the actual window trace")
     errors = {}
     compare(state, replay, "checkpoint", errors)
     return {
         "updates": updates,
-        "windows": len(windows),
+        "windows": len(real),
+        "dummy_slots": len(windows) - len(real),
+        "epochs": sorted({w.get("epoch", 0) for w in real}),
         "float_tensors_compared": len(errors),
         "max_absolute_error": max(errors.values()),
         "views_identical": True,

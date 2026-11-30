@@ -89,6 +89,7 @@ def main():
     for name in ("run-config", "data-manifest", "source-weights", "audit-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--exercise-empty-lane", action="store_true")
+    parser.add_argument("--layout", choices=("dense", "padded", "thd"), default="dense")
     options, rest = parser.parse_known_args()
     data = RecipeData(options.data_manifest, SmokeConfig.read(options.run_config))
     root = options.source_weights

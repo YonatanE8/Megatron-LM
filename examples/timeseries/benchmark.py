@@ -174,22 +174,61 @@ class Measurements(MomentumCallback):
         self.step = 0
         self.events, self.counts = [], []
         self.branches = {}
+        self.branch_memory = {}
+        self.peaks = [0, 0]
+        self.ema_bytes = {}
+
+    def capture_peak(self):
+        peak = (torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved())
+        self.peaks = [max(previous, value) for previous, value in zip(self.peaks, peak)]
+        return peak
 
     def on_train_start(self, context):
         super().on_train_start(context)
         if self.opts.profile_branches:
             (model,) = unwrap_model(context.model)
+            online, target = model._ema_state(model.online), model._ema_state(model.target_ema)
+
+            def size(tensor):
+                return tensor.numel() * tensor.element_size()
+
+            self.ema_bytes = {
+                "persistent_fp32_shadow": sum(
+                    size(v) for v in target.values() if v.is_floating_point()
+                ),
+                "forward_compute_copy": sum(
+                    size(v)
+                    for n, v in model.online.named_parameters()
+                    if v.dtype != target[n].dtype
+                ),
+                "online_read_per_update": sum(map(size, online.values())),
+                "target_read_per_update": sum(
+                    size(v) for v in target.values() if v.is_floating_point()
+                ),
+                "target_write_per_update": sum(map(size, target.values())),
+            }
             for name in ("online", "target_ema", "predictor"):
                 if getattr(model, name) is None:
                     continue
                 pairs = self.branches[name] = []
 
-                def begin(_, inputs, pairs=pairs):
+                memory = self.branch_memory[name] = []
+
+                def begin(_, inputs, pairs=pairs, memory=memory):
+                    if self.step < self.opts.warmup:
+                        return
+                    self.capture_peak()
+                    torch.cuda.reset_peak_memory_stats()
+                    memory.append([torch.cuda.memory_allocated(), 0, 0])
                     event = torch.cuda.Event(enable_timing=True)
                     event.record()
                     pairs.append([event, None])
 
-                def end(_, inputs, output, pairs=pairs):
+                def end(_, inputs, output, pairs=pairs, memory=memory):
+                    if self.step < self.opts.warmup:
+                        return
+                    allocated, reserved = self.capture_peak()
+                    memory[-1][1:] = [allocated, reserved]
                     event = torch.cuda.Event(enable_timing=True)
                     event.record()
                     pairs[-1][1] = event
@@ -204,6 +243,7 @@ class Measurements(MomentumCallback):
             dist.barrier()
             torch.cuda.reset_peak_memory_stats()
             self.recipe.lookup_seconds = 0.0
+            self.peaks = [0, 0]
             self.start = time.perf_counter()
         if self.step >= self.opts.warmup:
             begin, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
@@ -242,6 +282,7 @@ class Measurements(MomentumCallback):
         targets = int(support)
         if targets != sum(lengths) // 2 * opts.steps:
             raise AssertionError("timed updates did not process the intended eligible rows")
+        peak, reserved = self.capture_peak()
         row = {
             "rank": dist.get_rank(),
             "groups": {
@@ -257,8 +298,17 @@ class Measurements(MomentumCallback):
             },
             "seconds": wall,
             "step_ms": [a.elapsed_time(b) for a, b in self.events],
-            "peak_allocated": torch.cuda.max_memory_allocated(),
-            "peak_reserved": torch.cuda.max_memory_reserved(),
+            "peak_allocated": max(self.peaks[0], peak),
+            "peak_reserved": max(self.peaks[1], reserved),
+            "forward_branch_memory_bytes": {
+                name: {
+                    "peak_allocated": max((v[1] for v in samples), default=0),
+                    "peak_reserved": max((v[2] for v in samples), default=0),
+                    "peak_above_entry": max((v[1] - v[0] for v in samples), default=0),
+                }
+                for name, samples in self.branch_memory.items()
+            },
+            "ema_tensor_bytes": self.ema_bytes,
             "capture": self.recipe.hashes,
             "eligible_queries": targets,
             "physical_tokens_per_global_update": {
