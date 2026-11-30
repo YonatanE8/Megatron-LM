@@ -4,19 +4,18 @@
 import argparse
 import hashlib
 import json
-import os
 import sys
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
-import numpy as np
 import torch
 
 from examples.timeseries.callbacks import MomentumCallback
 from examples.timeseries.checkpoint import complete_iteration, publish_descriptor
 from examples.timeseries.data import json_bytes
 from examples.timeseries.runner import RecipeData, SmokeConfig, WindowSchedule
+from examples.timeseries.transport import share_fields
 from megatron.core import parallel_state
 from megatron.core.enums import ModelType
 from megatron.core.models.bert.bert_layer_specs import get_bert_layer_with_transformer_engine_spec
@@ -53,6 +52,8 @@ class Pretraining:
     """Own the example providers and keep checkpointed sample progress in TrainState."""
 
     metric = "latent_mae"
+    _features = ((torch.float32, 3), (torch.float32, 2), (torch.int64, 1), (torch.int64, 1))
+    _wire = _features + ((torch.float32, 2),) + _features + ((torch.int64, 1),) * 3
 
     def __init__(self, data):
         self.data = data
@@ -125,22 +126,39 @@ class Pretraining:
         windows = ids if isinstance(ids, tuple) else (ids,)
         device = torch.device("cuda", torch.cuda.current_device())
         xs, qs, ts, alignments = [], [], [], []
+        group = parallel_state.get_tensor_model_parallel_group()
         for i in windows:
-            x, q, t, plan = self.data.views(i)
-            xs.append(EncodedViewInput.from_numpy(x, device))
-            qs.append(torch.as_tensor(q, device=device))
-            ts.append(EncodedViewInput.from_numpy(t, device))
-            alignments.append(
-                Alignment.from_keys(
+            fields = None
+            if group.rank() == 0:
+                x, q, t, plan = self.data.views(i)
+                mapping = Alignment.from_keys(
                     plan.queries,
                     plan.teacher.keys,
                     plan.prediction_rows,
                     plan.teacher_rows,
                     pool_cells=self.data.policy.mode == "future",
                 )
-            )
-            if self.audit_dir:
-                self.record_view(i, plan, model.training)
+                fields = (
+                    x.slots,
+                    x.geometry,
+                    x.channel,
+                    x.modality,
+                    q,
+                    t.slots,
+                    t.geometry,
+                    t.channel,
+                    t.modality,
+                    mapping.predictions,
+                    mapping.teachers,
+                    mapping.inverse,
+                )
+                if self.audit_dir:
+                    self.record_view(i, plan, model.training)
+            fields = share_fields(fields, self._wire, group, device)
+            xs.append(EncodedViewInput(*fields[:4]))
+            qs.append(fields[4])
+            ts.append(EncodedViewInput(*fields[5:9]))
+            alignments.append(fields[9:])
         if self.layout == "dense":
             context, queries, teacher = xs[0], qs[0], ts[0]
         else:
@@ -150,14 +168,14 @@ class Pretraining:
         # Individual window identities were validated before translating local rows to batch rows.
         selections = ([], [], [])
         p_offset = t_offset = eligible_offset = 0
-        for a, q, t in zip(alignments, qs, ts):
-            selections[0].append(a.predictions + p_offset)
-            selections[1].append(a.teachers + t_offset)
-            selections[2].append(a.inverse + eligible_offset)
+        for (predictions, teachers, inverse), q, t in zip(alignments, qs, ts):
+            selections[0].append(predictions + p_offset)
+            selections[1].append(teachers + t_offset)
+            selections[2].append(inverse + eligible_offset)
             p_offset += len(q)
             t_offset += len(t.channel)
-            eligible_offset += len(a.predictions)
-        align = tuple(torch.as_tensor(np.concatenate(s), device=device) for s in selections)
+            eligible_offset += len(predictions)
+        align = tuple(torch.cat(s) for s in selections)
         pred, target = model(context, queries, teacher)
 
         def loss(output):
@@ -173,7 +191,7 @@ class Pretraining:
     def record_view(self, i, plan, training):
         """Record only stable source identities and indices for exact restart validation."""
         phase = "train" if training else "eval"
-        rank = torch.distributed.get_rank()
+        rank = parallel_state.get_data_parallel_rank()
         view_hash = hashlib.sha256()
         for keys in (
             plan.context.keys,
@@ -204,8 +222,6 @@ def launch(recipe, data, options, rest, *, callbacks):
     recipe.audit_dir = getattr(options, "audit_dir", None)
     if recipe.audit_dir:
         recipe.audit_dir.mkdir(parents=True, exist_ok=True)
-    if int(os.environ.get("WORLD_SIZE", 1)) > cfg.global_batch_size:
-        raise ValueError("global batch must accommodate all data lanes")
     # Ordinary Megatron arguments can override the stop iteration and checkpoint paths.
     sys.argv = [
         sys.argv[0],
@@ -267,17 +283,22 @@ def launch(recipe, data, options, rest, *, callbacks):
             "attention": recipe.layout,
             "micro_batch_size": recipe.micro_batch,
         }
-    if (
-        args.tensor_model_parallel_size,
-        args.pipeline_model_parallel_size,
-        args.context_parallel_size,
-        args.global_batch_size,
-    ) != (1, 1, 1, cfg.global_batch_size):
-        raise ValueError("dense temporal recipe requires TP1/PP1/CP1 and the configured batch")
+    if (args.pipeline_model_parallel_size, args.context_parallel_size, args.global_batch_size) != (
+        1,
+        1,
+        cfg.global_batch_size,
+    ):
+        raise ValueError("temporal pretraining requires PP1/CP1 and the configured global batch")
+    if args.tensor_model_parallel_size > 1:
+        if recipe.metric != "latent_mae":
+            raise ValueError("standalone supervised encoder imports require TP1")
+        data.contract["tensor_parallel"] = args.tensor_model_parallel_size
+        data.contract["sequence_parallel"] = args.sequence_parallel
+    if args.data_parallel_size * recipe.micro_batch > cfg.global_batch_size:
+        raise ValueError("global batch must accommodate all data lanes")
     if any(
         getattr(args, n, False)
         for n in (
-            "sequence_parallel",
             "overlap_param_gather",
             "use_torch_fsdp2",
             "use_megatron_fsdp",
@@ -302,7 +323,7 @@ def launch(recipe, data, options, rest, *, callbacks):
         "features": feat,
         "input": data.contract,
         "dtype": str(tc.params_dtype),
-        "dp": int(os.environ.get("WORLD_SIZE", 1)),
+        "dp": args.data_parallel_size,
         "layernorm_epsilon": tc.layernorm_epsilon,
         "add_bias_linear": tc.add_bias_linear,
         "normalization": tc.normalization,

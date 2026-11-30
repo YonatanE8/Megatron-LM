@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from megatron.core.models.jepa.packing import SegmentedTokens
+from megatron.core.models.jepa.packing import SegmentedTokens, run_block
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_block import TransformerBlock
 
@@ -90,4 +90,4 @@ class TemporalEncoder(MegatronModule):
         if length == 0:
             x = torch.cat((x, x.new_zeros((1, x.size(-1)))), dim=0)
         padding = torch.zeros((1, 1, 1, len(x)), dtype=torch.bool, device=x.device)
-        return self.block(x[:, None, :].contiguous(), attention_mask=padding)[:length, 0]
+        return run_block(self.block, x[:, None, :].contiguous(), padding)[:length, 0]

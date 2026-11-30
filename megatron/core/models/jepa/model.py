@@ -5,7 +5,7 @@ import torch
 from torch import nn
 from torch.func import functional_call
 
-from megatron.core.models.jepa.packing import SegmentedTokens
+from megatron.core.models.jepa.packing import SegmentedTokens, run_block
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.transformer_block import TransformerBlock
 
@@ -38,7 +38,7 @@ class Predictor(MegatronModule):
         if len(h) == 0:
             h = torch.cat((h, h.new_zeros(1, h.size(-1))))
         padding = torch.zeros((1, 1, 1, len(h)), dtype=torch.bool, device=h.device)
-        out = self.block(h[:, None, :].contiguous(), attention_mask=padding)[:, 0, :]
+        out = run_block(self.block, h[:, None, :].contiguous(), padding)[:, 0, :]
         return self.output(out[len(context) : len(context) + len(q)])
 
 
