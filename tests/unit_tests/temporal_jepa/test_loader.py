@@ -115,3 +115,27 @@ def test_two_spawned_workers_preserve_views_across_prefetch_and_replay(tmp_path)
             assert len(workers.pending) <= 3
     finally:
         workers.close()
+
+
+def test_length_buckets_preserve_bounded_membership_and_restore_order(tmp_path):
+    archive = os.environ.get("MEGATRON_UCI_HOUSEHOLD_ZIP")
+    if not archive:
+        pytest.skip("provision the public UCI ZIP for the bucket test")
+    path = prepare_uci(Path(archive), tmp_path / "public", True)
+    cfg = SmokeConfig.read(
+        Path(__file__).resolve().parents[3] / "examples/timeseries/configs/smoke.yaml"
+    )
+    original = RecipeData(path, cfg)
+    bucketed = RecipeData(path, replace(cfg, bucket_windows=9))
+    before, after = (d.indices["train"] for d in (original, bucketed))
+    assert len(before) == len(after) == len(set(after))
+    for start in range(0, len(before), 9):
+        group = before[start : start + 9]
+        expected = sorted(group, key=lambda i: len(original.views(i)[0].channel))
+        assert after[start : start + 9] == expected
+    for split in ("test", "validation"):
+        assert original.indices[split] == bucketed.indices[split]
+    assert RecipeData(path, replace(cfg, bucket_windows=9)).contract == bucketed.contract
+    for rank in (0, 1):
+        loader = WindowSchedule(after, rank=rank, size=2, global_batch=4, committed=lambda: 8)
+        assert [next(loader), next(loader)] == [after[8 + rank], after[10 + rank]]

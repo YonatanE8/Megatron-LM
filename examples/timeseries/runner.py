@@ -37,6 +37,7 @@ class SmokeConfig:
     global_batch_size: int
     train_iters: int
     view: dict | None = None
+    bucket_windows: int = 1
 
     @classmethod
     def read(cls, path):
@@ -44,6 +45,8 @@ class SmokeConfig:
             cfg = cls(**yaml.safe_load(stream))
         if (
             cfg.version != 1
+            or type(cfg.bucket_windows) is not int
+            or cfg.bucket_windows < 1
             or min(
                 cfg.cell_minutes,
                 cfg.max_tokens,
@@ -176,6 +179,21 @@ class RecipeData(ViewReader):
                     continue
             self.indices[w.split].append(i)
         np.random.Generator(np.random.PCG64(cfg.seed)).shuffle(self.indices["train"])
+        if cfg.bucket_windows > 1:
+            # Bound lookahead within the seeded training order. Only the visible prefix
+            # determines the sort key, including for prospective prediction.
+            train = self.indices["train"]
+
+            def visible_length(i):
+                return len(
+                    make_views(
+                        self.ds[i], self.ds.channels, self.policy, seed=cfg.seed
+                    ).context.keys
+                )
+
+            for start in range(0, len(train), cfg.bucket_windows):
+                span = slice(start, start + cfg.bucket_windows)
+                train[span] = sorted(train[span], key=visible_length)
         self.eval_batches = max(
             1,
             max(
@@ -188,9 +206,13 @@ class RecipeData(ViewReader):
             "manifest": digest(manifest),
             "registry": self.ds.registry,
             "normalizer": self.ds.normalizer,
-            "geometry": {k: v for k, v in asdict(cfg).items() if k != "view"},
+            "geometry": {
+                k: v for k, v in asdict(cfg).items() if k not in ("view", "bucket_windows")
+            },
             "schedule": hashlib.sha256(json_bytes(self.indices)).hexdigest(),
         }
+        if cfg.bucket_windows > 1:
+            self.contract["bucket_windows"] = cfg.bucket_windows
         if cfg.view is not None and not supervised:
             self.contract["view_policy"] = cfg.view
         self.query_width = 2 * len(self.periods) + 2 + len(self.ds.channels)

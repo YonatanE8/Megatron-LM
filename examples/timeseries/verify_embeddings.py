@@ -38,7 +38,11 @@ def dispersion(rows):
 def verify(checkpoint, manifest, online, ema):
     descriptor = json.loads((checkpoint / "temporal.json").read_bytes())
     features = descriptor["features"]
-    cfg = SmokeConfig(**features["geometry"], view=descriptor["input"].get("view_policy"))
+    cfg = SmokeConfig(
+        **features["geometry"],
+        view=descriptor["input"].get("view_policy"),
+        bucket_windows=descriptor["input"].get("bucket_windows", 1),
+    )
     data = RecipeData(manifest, cfg)
     if data.contract["manifest"] != descriptor["input"]["manifest"] or any(
         data.contract[k] != v for k, v in features.items()
