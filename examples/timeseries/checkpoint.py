@@ -41,8 +41,6 @@ def complete_iteration(root):
         raise ValueError(f"invalid checkpoint iteration {text!r}")
     path = root / f"iter_{int(text):07d}"
     dist_checkpointing.validation.verify_checkpoint(str(path))
-    if not (path / "common.pt").stat().st_size:
-        raise ValueError(f"missing common checkpoint state at iteration {text}")
     metadata = FileSystemReader(path).read_metadata()
     lengths = {}
     for loc in metadata.storage_data.values():
@@ -52,6 +50,9 @@ def complete_iteration(root):
         lengths[name] = max(lengths.get(name, 0), loc.offset + loc.length)
     if not lengths or any((path / name).stat().st_size < end for name, end in lengths.items()):
         raise ValueError(f"truncated checkpoint at iteration {text}")
+    common = dist_checkpointing.load_common_state_dict(path)
+    if common.get("iteration") != int(text):
+        raise ValueError(f"tracker and common checkpoint iteration disagree at {text}")
     return path
 
 

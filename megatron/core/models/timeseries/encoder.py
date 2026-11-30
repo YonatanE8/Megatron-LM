@@ -73,4 +73,5 @@ class TemporalEncoder(MegatronModule):
         length = len(x)
         if length == 0:
             x = torch.cat((x, x.new_zeros((1, x.size(-1)))), dim=0)
-        return self.block(x[:, None, :].contiguous(), attention_mask=None)[:length, 0]
+        padding = torch.zeros((1, 1, 1, len(x)), dtype=torch.bool, device=x.device)
+        return self.block(x[:, None, :].contiguous(), attention_mask=padding)[:length, 0]

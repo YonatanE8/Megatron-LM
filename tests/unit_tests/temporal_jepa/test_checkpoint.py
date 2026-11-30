@@ -1,0 +1,46 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Verify tracker selection against real, immutable-generation DCP contents."""
+
+import pytest
+import torch
+import torch.distributed as dist
+from torch.distributed.checkpoint import FileSystemReader
+
+from examples.timeseries.checkpoint import complete_iteration
+from megatron.core import dist_checkpointing
+from megatron.core.dist_checkpointing import ShardedTensor
+from tests.unit_tests.test_utilities import Utils
+
+
+def test_durable_tracker_rejects_partial_generation(tmp_path_dist_ckpt, run_config):
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        root = tmp_path_dist_ckpt / "temporal"
+        generation = root / "iter_0000003"
+        tracker = root / "latest_checkpointed_iteration.txt"
+        if dist.get_rank() == 0:
+            generation.mkdir(parents=True)
+            tracker.write_text("3")
+        dist.barrier()
+        tensor = torch.arange(8, dtype=torch.float32, device="cuda")
+        shard = ShardedTensor.from_rank_offsets("online.weight", tensor, replica_id=dist.get_rank())
+        dist_checkpointing.save({"online.weight": shard, "iteration": 3}, str(generation))
+        assert complete_iteration(root) == generation
+        dist.barrier()
+        if dist.get_rank() == 0:
+            tracker.write_text("incomplete")
+        dist.barrier()
+        with pytest.raises(ValueError, match="invalid checkpoint iteration"):
+            complete_iteration(root)
+        dist.barrier()
+        if dist.get_rank() == 0:
+            tracker.write_text("3")
+            metadata = FileSystemReader(generation).read_metadata()
+            loc = next(iter(metadata.storage_data.values()))
+            with (generation / loc.relative_path).open("r+b") as stream:
+                stream.truncate(0)
+        dist.barrier()
+        with pytest.raises(ValueError, match="truncated checkpoint at iteration 3"):
+            complete_iteration(root)
+    finally:
+        Utils.destroy_model_parallel()

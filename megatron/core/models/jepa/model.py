@@ -26,7 +26,8 @@ class Predictor(MegatronModule):
         h = torch.cat((self.context(context), q))
         if len(h) == 0:
             h = torch.cat((h, h.new_zeros(1, h.size(-1))))
-        out = self.block(h[:, None, :].contiguous(), attention_mask=None)[:, 0, :]
+        padding = torch.zeros((1, 1, 1, len(h)), dtype=torch.bool, device=h.device)
+        out = self.block(h[:, None, :].contiguous(), attention_mask=padding)[:, 0, :]
         return self.output(out[len(context) : len(context) + len(q)])
 
 
