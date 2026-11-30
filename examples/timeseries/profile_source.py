@@ -130,7 +130,9 @@ def main():
     opts, rest = p.parse_known_args()
     if not opts.run_config or not opts.output_dir:
         p.error("a timing run requires the run configuration and output directory")
-    data = SourceProfile(opts.data_manifest, SmokeConfig.read(opts.run_config))
+    data = SourceProfile(
+        opts.data_manifest, SmokeConfig.read(opts.run_config), distributed_launch=True
+    )
     data.native = open_native(opts.native_dir, data) if opts.source_profile == "waveform" else None
     data.max_events = 65536
     data.measuring = False

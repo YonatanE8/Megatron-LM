@@ -9,6 +9,40 @@ import torch
 import torch.distributed as dist
 
 
+def next_windows(iterator, micro_batch, group, device):
+    """Let each model-parallel lane owner advance its cursor and announce EOF before data transfer."""
+    source = group.rank() == 0
+    error = None
+    if source:
+        try:
+            result = next(iterator)
+            windows = result if isinstance(result, tuple) else (result,)
+            if len(windows) != micro_batch or any(i is not None and i < 0 for i in windows):
+                raise ValueError("invalid temporal microbatch identifiers")
+        except StopIteration:
+            error = RuntimeError("unexpected end of temporal window schedule")
+        except Exception as exc:
+            error = exc
+    if group.size() == 1:
+        if error is not None:
+            raise error
+        return windows
+    sender = dist.get_global_rank(group, 0)
+    if source and error is None:
+        header = torch.tensor(
+            [-1 if i is None else i for i in windows], device=device, dtype=torch.int64
+        )
+    else:
+        header = torch.full((micro_batch,), -2, device=device, dtype=torch.int64)
+    dist.broadcast(header, sender, group=group)
+    values = header.tolist()
+    if values[0] == -2:
+        msg = [str(error) if source else None]
+        dist.broadcast_object_list(msg, src=sender, group=group, device=device)
+        raise RuntimeError(f"temporal schedule failed: {msg[0]}") from error
+    return tuple(None if i == -1 else i for i in values)
+
+
 def share_fields(fields, schema, group, device):
     """Broadcast shape metadata once and one flat payload per dtype, preserving empty shapes.
 

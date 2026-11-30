@@ -1,6 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Finite-pass ownership and trainer-authoritative cursor tests."""
 
+import multiprocessing
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -187,3 +188,48 @@ def test_cross_epoch_tail_and_view_replay(tmp_path, monkeypatch):
         workers.close()
     limited = RecipeData(path, replace(cfg, attention_budget=1))
     assert not limited.indices["train"] and limited.rejected["train/attention_budget"] >= n
+
+
+def _admit_on_rank(rank, manifest, cfg, cache, output):
+    os.environ.update(
+        RANK=str(rank),
+        WORLD_SIZE="2",
+        MASTER_ADDR="localhost",
+        MASTER_PORT="1",
+        MEGATRON_TEMPORAL_INDEX_DIR=str(cache),
+    )
+    try:
+        source = RecipeData(manifest, cfg, distributed_launch=True)
+        output.put((rank, bool(source.ds.records), source.contract["schedule"]))
+    except Exception as exc:
+        output.put((rank, False, str(exc)))
+
+
+def test_cold_distributed_index_opens_records_only_on_rank_zero(tmp_path):
+    archive = os.environ.get("MEGATRON_UCI_HOUSEHOLD_ZIP")
+    if not archive:
+        pytest.skip("provision the public UCI ZIP for the distributed admission test")
+    pytest.importorskip("torch.distributed")
+    manifest = prepare_uci(Path(archive), tmp_path / "public", False)
+    cfg = SmokeConfig.read(
+        Path(__file__).resolve().parents[3] / "examples/timeseries/configs/smoke.yaml"
+    )
+    ctx = multiprocessing.get_context("spawn")
+    output = ctx.Queue()
+    processes = [
+        ctx.Process(target=_admit_on_rank, args=(rank, manifest, cfg, tmp_path / "cache", output))
+        for rank in (1, 0)
+    ]
+    try:
+        for proc in processes:
+            proc.start()
+        first, peer = sorted(output.get(timeout=75) for _ in processes)
+        assert first[:2] == (0, True) and peer[:2] == (1, False)
+        assert first[-1] == peer[-1] and len(first[-1]) == 64
+    finally:
+        for proc in processes:
+            proc.join(timeout=5)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join()
+        output.close()

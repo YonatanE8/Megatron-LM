@@ -2,6 +2,7 @@
 """Supervised prediction at visible tokens, on whole windows or on a public forecast grid."""
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
@@ -78,12 +79,34 @@ class TemporalHead(MegatronModule):
 class PipelineTemporalHead(TemporalHead):
     """Fit a forecast head on the last stage of a fixed two-stage encoder."""
 
-    def __init__(self, *args, capacity, **kwargs):
+    def __init__(self, *args, capacity, num_channels, **kwargs):
         super().__init__(*args, **kwargs)
         self.capacity = capacity
         self.incoming = None
-        if self.pg_collection.pp.rank() == 0:
+        group = self.pg_collection.pp
+        self.pre_process = group.rank() == 0
+        self.post_process = not self.pre_process
+        forecast = self.granularity == "forecast"
+        self.share_embeddings_and_output_weights = forecast and not self.frozen
+        if self.pre_process:
             del self.head
+        elif forecast:
+            self.query_channel = nn.Embedding(num_channels, self.config.hidden_size)
+            self.query_channel.requires_grad_(not self.frozen)
+        if forecast:
+            weight = self.shared_embedding_or_output_weight()
+            weight.shared_embedding = True
+            if not self.pre_process:
+                weight.shared = True
+            with torch.no_grad():
+                weight.data = weight.data.to(torch.cuda.current_device())
+                dist.broadcast(weight, src=dist.get_global_rank(group, 0), group=group)
+
+    def shared_embedding_or_output_weight(self):
+        """Expose the channel table to Core's first/last-stage gradient reduction."""
+        return (
+            self.encoder.embedding.channel.weight if self.pre_process else self.query_channel.weight
+        )
 
     def set_input_tensor(self, input_tensor):
         if isinstance(input_tensor, list):
@@ -96,18 +119,12 @@ class PipelineTemporalHead(TemporalHead):
         if prefix_length is None:
             prefix_length = len(prefix.channel)
         forecast = self.granularity == "forecast"
-        distinct = inverse = None
-        if forecast:
-            distinct, inverse = torch.unique(query_channels, sorted=True, return_inverse=True)
-        used = prefix_length + (len(distinct) if forecast else 0)
-        if not 0 <= prefix_length <= used <= self.capacity:
+        if not 0 <= prefix_length <= self.capacity:
             raise ValueError("supervised prefix exceeds declared transport capacity")
-        if self.pg_collection.pp.rank() == 0:
+        if self.pre_process:
             with torch.set_grad_enabled(torch.is_grad_enabled() and not self.frozen):
                 h = self.encoder(prefix)
-                if forecast:
-                    h = torch.cat((h, self.encoder.embedding.channel(distinct)))
-                return F.pad(h.unsqueeze(1), (0, 0, 0, 0, 0, self.capacity - used)).contiguous()
+                return F.pad(h.unsqueeze(1), (0, 0, 0, 0, 0, self.capacity - prefix_length))
         rx = self.incoming
         if rx is None or rx.ndim != 3 or rx.shape[:2] != (self.capacity, 1):
             raise ValueError("invalid single-stream supervised pipeline envelope")
@@ -118,7 +135,7 @@ class PipelineTemporalHead(TemporalHead):
             else:
                 features = h.float().sum(0, keepdim=True) / max(1, len(h))
                 if forecast:
-                    channel = rx[prefix_length:used, 0].index_select(0, inverse)
+                    channel = self.query_channel(query_channels)
                     features = torch.cat(
                         (features.expand(len(channel), -1), channel, horizons), dim=-1
                     )

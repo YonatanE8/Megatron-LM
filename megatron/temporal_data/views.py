@@ -79,6 +79,7 @@ class ViewPlan:
     omitted_teacher_rows: int = 0
     attempts: int = 1
     target_group_count: int = 0
+    omitted_per_query: tuple[int, ...] = ()
 
 
 def selection_seed(seed, epoch, window_id, view_id, version):
@@ -152,13 +153,13 @@ def scheduled_context(batch, channels, policy):
 def _future(batch, channels, policy):
     context, keys = scheduled_context(batch, channels, policy)
     w, events, p = batch.window, batch.events, policy.patches
-    rows, teacher_keys, prediction, omitted = [], [], [], 0
+    rows, teacher_keys, prediction, omissions = [], [], [], []
     for q, (start, cid, _) in enumerate(keys.tolist()):
         lo = int64(w.a_us + start, "cell start")
         hi = int64(lo + p.widths_us[cid], "cell end")
         left, right = np.searchsorted(events.event_time_us, [lo, hi])
         evidence = np.flatnonzero(events.channel_id[left:right] == cid) + left
-        omitted += max(0, len(evidence) - policy.teacher_subpatch_cap * p.slots)
+        omissions.append(max(0, len(evidence) - policy.teacher_subpatch_cap * p.slots))
         for ordinal, k in enumerate(
             range(0, min(len(evidence), policy.teacher_subpatch_cap * p.slots), p.slots)
         ):
@@ -184,7 +185,8 @@ def _future(batch, channels, policy):
         keys,
         np.array(prediction, dtype="<i4"),
         np.arange(len(prediction), dtype="<i4"),
-        omitted_teacher_rows=omitted,
+        omitted_teacher_rows=sum(omissions),
+        omitted_per_query=tuple(omissions),
     )
 
 

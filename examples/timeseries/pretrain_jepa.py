@@ -28,7 +28,7 @@ from examples.timeseries.runner import (
     WindowSchedule,
     hash_arrays,
 )
-from examples.timeseries.transport import PipelineMetadata, share_fields
+from examples.timeseries.transport import PipelineMetadata, next_windows, share_fields
 from megatron.core import parallel_state
 from megatron.core.enums import ModelType
 from megatron.core.models.bert.bert_layer_specs import get_bert_layer_with_transformer_engine_spec
@@ -173,9 +173,10 @@ class Pretraining:
         )
 
     def forward_step(self, iterator, model):
-        ids = next(iterator)
-        windows = ids if isinstance(ids, tuple) else (ids,)
         device = torch.device("cuda", torch.cuda.current_device())
+        cp = parallel_state.get_context_parallel_group()
+        group = cp if cp.size() > 1 else parallel_state.get_tensor_model_parallel_group()
+        windows = next_windows(iterator, self.micro_batch, group, device)
         if self.pipeline_metadata and parallel_state.get_pipeline_model_parallel_rank() == 1:
             (index,) = windows
             lengths, queries, *maps = self.pipeline_metadata.receive(index)
@@ -184,10 +185,6 @@ class Pretraining:
             return pred, self.loss_function(target, align, windows, model.training, device)
         xs, qs, ts, alignments = [], [], [], []
         grouped_terms = []
-        group = parallel_state.get_tensor_model_parallel_group()
-        cp = parallel_state.get_context_parallel_group()
-        if cp.size() > 1:
-            group = cp
         payload = None
         if group.rank() == 0:
             payload = []
@@ -324,6 +321,7 @@ class Pretraining:
                         "empty_reason": plan.reason,
                         "target_groups": plan.target_group_count,
                         "omitted_teacher_rows": plan.omitted_teacher_rows,
+                        "omitted_per_query": plan.omitted_per_query,
                         "input_sha256": hash_arrays(fields),
                         "support": len(plan.prediction_rows),
                         "cursor": get_train_state().consumed_train_samples,
@@ -428,11 +426,12 @@ def launch(recipe, data, options, rest, *, callbacks):
             args.pipeline_model_parallel_size != 2
             or args.tensor_model_parallel_size != 1
             or args.virtual_pipeline_model_parallel_size is not None
+            or args.seq_length != getattr(recipe, "transport_length", 2 * cfg.max_tokens)
             or recipe.layout != "dense"
             or cfg.layers % 2
         ):
             raise ValueError(
-                "fixed PP requires two stages, TP1, one dense window and evenly split layers"
+                "fixed PP requires two stages, TP1, one dense window, the declared transport length and evenly split layers"
             )
         data.contract["pipeline_parallel"] = 2
     if args.tensor_model_parallel_size > 1:
@@ -442,22 +441,25 @@ def launch(recipe, data, options, rest, *, callbacks):
         data.contract["sequence_parallel"] = args.sequence_parallel
     if args.data_parallel_size * recipe.micro_batch > cfg.global_batch_size:
         raise ValueError("global batch must accommodate all data lanes")
-    if args.cuda_graph_impl != "none" or any(
-        getattr(args, n, False)
-        for n in (
-            "overlap_param_gather",
-            "fp8",
-            "fp4",
-            "dynamic_context_parallel",
-            "use_torch_fsdp2",
-            "use_megatron_fsdp",
-            "override_opt_param_scheduler",
-            "no_load_optim",
-            "no_load_rng",
-            "finetune",
+    restricted = (
+        "overlap_param_gather",
+        "fp8",
+        "fp4",
+        "dynamic_context_parallel",
+        "use_torch_fsdp2",
+        "use_megatron_fsdp",
+        "override_opt_param_scheduler",
+        "no_load_optim",
+        "no_load_rng",
+        "finetune",
+    )
+    incompatible = [name for name in restricted if getattr(args, name, False)]
+    if args.cuda_graph_impl != "none":
+        incompatible.append("cuda_graph_impl")
+    if incompatible:
+        raise ValueError(
+            f"requested combination is unsupported for strict temporal pretraining: {', '.join(incompatible)}"
         )
-    ):
-        raise ValueError("requested combination is unsupported for strict temporal pretraining")
     args.calculate_per_token_loss = True
     args.ddp_average_in_collective = False
     # The shared accounting code reads a concrete vocab size even for continuous models.
@@ -502,7 +504,7 @@ def launch(recipe, data, options, rest, *, callbacks):
 
     datasets.is_distributed = True
 
-    # Continuous input embeddings live only on the first stage, including forecast channels.
+    # Full forecast fitting ties the last-stage lookup to the first-stage frontend.
     def input_stage(ranks):
         return ranks[:1]
 
@@ -512,7 +514,9 @@ def launch(recipe, data, options, rest, *, callbacks):
         ModelType.encoder_or_decoder,
         recipe.forward_step,
         model_provider=recipe.model_provider,
-        get_embedding_ranks=input_stage,
+        get_embedding_ranks=(
+            None if getattr(recipe, "tie_pipeline_channels", False) else input_stage
+        ),
         get_position_embedding_ranks=input_stage,
         callbacks=callbacks,
         build_tokenizer=False,
@@ -529,7 +533,9 @@ def main():
     parser.add_argument("--run-config", type=Path, required=True)
     parser.add_argument("--data-manifest", type=Path, required=True)
     options, rest = parser.parse_known_args()
-    data = RecipeData(options.data_manifest, SmokeConfig.read(options.run_config))
+    data = RecipeData(
+        options.data_manifest, SmokeConfig.read(options.run_config), distributed_launch=True
+    )
     recipe = Pretraining(data)
     if options.view_workers < 0:
         parser.error("--view-workers must be nonnegative")

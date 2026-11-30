@@ -16,7 +16,7 @@ from examples.timeseries.data import digest
 from examples.timeseries.pretrain_jepa import Pretraining, launch, make_encoder
 from examples.timeseries.runner import RecipeData, SmokeConfig
 from examples.timeseries.tasks import LabelTable, SupervisedTask
-from examples.timeseries.transport import PipelineMetadata, share_fields
+from examples.timeseries.transport import PipelineMetadata, next_windows, share_fields
 from megatron.core import parallel_state
 from megatron.core.models.jepa.context import ContextLayout
 from megatron.core.models.timeseries.encoder import EncodedViewInput
@@ -96,8 +96,9 @@ class Fitting(Pretraining):
         self.labels = LabelTable(
             self.task, payload, data.ds, data.contract["manifest"], legacy=legacy
         )
-        self.transport_length = data.cfg.max_tokens + (
-            len(self.task.channels) if self.task.granularity == "forecast" else 0
+        self.transport_length = data.cfg.max_tokens
+        self.tie_pipeline_channels = (
+            self.task.granularity == "forecast" and options.encoder_mode == "full"
         )
         artifact = options.encoder / "encoder.pt" if options.encoder.is_dir() else options.encoder
         self.artifact = artifact
@@ -124,7 +125,11 @@ class Fitting(Pretraining):
             },
         )
         factory = (
-            partial(PipelineTemporalHead, capacity=self.transport_length)
+            partial(
+                PipelineTemporalHead,
+                capacity=self.transport_length,
+                num_channels=len(self.data.ds.channels),
+            )
             if pg_collection.pp.size() > 1
             else TemporalHead
         )
@@ -142,13 +147,30 @@ class Fitting(Pretraining):
                 pg_collection=pg_collection,
             )
 
-    def forward_step(self, iterator, model):
-        i = next(iterator)
+    def prefix_fields(self, i, index, w):
         data = self.data
-        index = 0 if i is None else i % len(data.ds)
-        w = data.ds.windows[index]
+        batch = data.ds[index]
+        if i is None:
+            batch = TemporalBatch(w, batch.events.select(slice(0, 0)))
+        e = batch.events
+        keep = (
+            e.available_time_known
+            & (e.available_time_us <= w.origin_us)
+            & (e.event_time_us <= w.origin_us)
+        )
+        idx = index_patches(e, w, data.patches, include=keep)
+        x = materialize(
+            batch, idx, data.ds.channels, data.ds.normalizer, data.patches, data.periods
+        )
+        return (x.slots, x.geometry, x.channel, x.modality, idx.keys)
+
+    def forward_step(self, iterator, model):
+        data = self.data
         device = torch.device("cuda", torch.cuda.current_device())
         cp = parallel_state.get_context_parallel_group()
+        (i,) = next_windows(iterator, 1, cp, device)
+        index = 0 if i is None else i % len(data.ds)
+        w = data.ds.windows[index]
         prefix = None
         if self.pipeline_metadata and parallel_state.get_pipeline_model_parallel_rank() == 1:
             (wire_keys,) = self.pipeline_metadata.receive(i)
@@ -156,20 +178,10 @@ class Fitting(Pretraining):
         else:
             fields = None
             if cp.rank() == 0:
-                batch = data.ds[index]
-                if i is None:
-                    batch = TemporalBatch(w, batch.events.select(slice(0, 0)))
-                e = batch.events
-                keep = (
-                    e.available_time_known
-                    & (e.available_time_us <= w.origin_us)
-                    & (e.event_time_us <= w.origin_us)
-                )
-                idx = index_patches(e, w, data.patches, include=keep)
-                x = materialize(
-                    batch, idx, data.ds.channels, data.ds.normalizer, data.patches, data.periods
-                )
-                fields = (x.slots, x.geometry, x.channel, x.modality, idx.keys)
+                try:
+                    fields = self.prefix_fields(i, index, w)
+                except Exception as exc:
+                    fields = exc
             *features, wire_keys = share_fields(
                 fields, self._features + ((torch.int64, 2),), cp, device
             )
@@ -224,7 +236,12 @@ def main():
     tasks.add_argument("--task", choices=["forecast"])
     tasks.add_argument("--task-spec", type=Path)
     opts, rest = parser.parse_known_args()
-    data = RecipeData(opts.data_manifest, SmokeConfig.read(opts.run_config), supervised=True)
+    data = RecipeData(
+        opts.data_manifest,
+        SmokeConfig.read(opts.run_config),
+        supervised=True,
+        distributed_launch=True,
+    )
     launch(
         Fitting(data, opts),
         data,

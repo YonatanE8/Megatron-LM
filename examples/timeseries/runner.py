@@ -216,7 +216,7 @@ class ViewReader:
 class RecipeData(ViewReader):
     """Bind source views to the canonical training and evaluation schedules."""
 
-    def __init__(self, manifest, cfg, *, supervised=False):
+    def __init__(self, manifest, cfg, *, supervised=False, distributed_launch=False):
         super().__init__(manifest, cfg)
         manifest_hash = digest(manifest)
         self._orders = {}
@@ -229,28 +229,7 @@ class RecipeData(ViewReader):
             "supervised": supervised,
             "attention_budget": cfg.attention_budget,
         }
-        if int(os.getenv("WORLD_SIZE", "1")) > 1 or os.getenv("MEGATRON_TEMPORAL_INDEX_DIR"):
-            directory = Path(
-                os.getenv(
-                    "MEGATRON_TEMPORAL_INDEX_DIR",
-                    Path(tempfile.gettempdir()) / f"megatron-temporal-{os.getuid()}",
-                )
-            )
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            key = hashlib.sha256(json_bytes(identity)).hexdigest()
-            path = directory / (key + ".json")
-            with (directory / (key + ".lock")).open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                if not path.exists():
-                    index = self._admission(supervised)
-                    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as staged:
-                        staged.write(json_bytes(index))
-                        staged.flush()
-                        os.fsync(staged.fileno())
-                    os.replace(staged.name, path)
-                admission = json.loads(path.read_bytes())
-        else:
-            admission = self._admission(supervised)
+        admission = self._admission_index(identity, supervised, distributed_launch)
         self.lengths = admission["lengths"]
         self.rejected = admission["rejected"]
         self._orders = admission["indices"]
@@ -288,6 +267,64 @@ class RecipeData(ViewReader):
         if cfg.view is not None and not supervised:
             self.contract["view_policy"] = cfg.view
         self.query_width = 2 * len(self.periods) + 2 + len(self.ds.channels)
+
+    def _admission_index(self, identity, supervised, distributed_launch):
+        world = int(os.getenv("WORLD_SIZE", "1"))
+        if world == 1 and not os.getenv("MEGATRON_TEMPORAL_INDEX_DIR"):
+            return self._admission(supervised)
+        directory = Path(
+            os.getenv(
+                "MEGATRON_TEMPORAL_INDEX_DIR",
+                Path(tempfile.gettempdir()) / f"megatron-temporal-{os.getuid()}",
+            )
+        )
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        key = hashlib.sha256(json_bytes(identity)).hexdigest()
+        path = directory / (key + ".json")
+
+        def read_or_build():
+            with (directory / (key + ".lock")).open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not path.exists():
+                    index = self._admission(supervised)
+                    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as staged:
+                        staged.write(json_bytes(index))
+                        staged.flush()
+                        os.fsync(staged.fileno())
+                    os.replace(staged.name, path)
+                return path.read_bytes()
+
+        if not distributed_launch or world == 1:
+            return json.loads(read_or_build())
+        from datetime import timedelta
+
+        from torch.distributed import FileStore
+
+        # Megatron constructs its groups after configuration. The torchrun workers
+        # share admission metadata here before model creation and restore validation.
+        launch = [
+            os.environ.get(k)
+            for k in (
+                "TORCHELASTIC_RUN_ID",
+                "TORCHELASTIC_RESTART_COUNT",
+                "MASTER_ADDR",
+                "MASTER_PORT",
+            )
+        ]
+        session = hashlib.sha256(json_bytes([key, launch])).hexdigest()
+        store = FileStore(str(directory / (session + ".rendezvous")), world)
+        store.set_timeout(timedelta(minutes=10))
+        if int(os.environ["RANK"]) == 0:
+            try:
+                content = read_or_build()
+            except Exception as exc:
+                store.set("admission", b"E" + str(exc).encode())
+                raise
+            store.set("admission", b"S" + content)
+        message = store.get("admission")
+        if not message.startswith(b"S"):
+            raise ValueError(f"temporal admission failed on rank zero: {message[1:].decode()}")
+        return json.loads(message[1:])
 
     def _admission(self, supervised):
         indices = {s: [] for s in ("train", "validation", "test")}

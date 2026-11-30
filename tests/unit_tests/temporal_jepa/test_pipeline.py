@@ -21,7 +21,10 @@ def test_pipeline_returns_gradient_for_every_microbatch(mode):
     Utils.initialize_model_parallel(1, 2)
     try:
         pg = ProcessGroupCollection.use_mpu_process_groups()
-        dist.distributed_c10d._set_pg_timeout(timedelta(seconds=120), pg.pp)
+        set_timeout = getattr(dist, "set_timeout", None)
+        if set_timeout is None:
+            set_timeout = dist.distributed_c10d._set_pg_timeout
+        set_timeout(timedelta(seconds=120), pg.pp)
         stage = pg.pp.rank()
         peer = dist.get_global_rank(pg.pp, 1 - stage)
         device = torch.device("cuda", torch.cuda.current_device())
@@ -38,6 +41,11 @@ def test_pipeline_returns_gradient_for_every_microbatch(mode):
         enc = nn.Linear(2, 2, bias=False, device=device)
         with torch.no_grad():
             enc.weight.copy_(w)
+        if stage == 0:
+            enc.embedding = nn.Module()
+            enc.embedding.channel = nn.Embedding(1, 2, device=device)
+            with torch.no_grad():
+                enc.embedding.channel.weight.copy_(query)
         head = PipelineTemporalHead(
             config,
             enc,
@@ -47,14 +55,16 @@ def test_pipeline_returns_gradient_for_every_microbatch(mode):
             horizon_width=1,
             pg_collection=pg,
             capacity=4,
+            num_channels=1,
         ).cuda()
         if stage:
             with torch.no_grad():
                 head.head.weight.fill_(1)
                 head.head.bias.zero_()
         for valid in (False, True):
+            head.zero_grad(set_to_none=True)
             if stage == 0:
-                values = torch.cat((ctx, query)).reshape(4, 1, 2).clone()
+                values = torch.cat((ctx, torch.zeros_like(query))).reshape(4, 1, 2).clone()
                 assert values._base is None
                 dist.send(values, peer, group=pg.pp)
                 grad = torch.empty_like(values)
@@ -62,7 +72,6 @@ def test_pipeline_returns_gradient_for_every_microbatch(mode):
                 expected = torch.zeros_like(values)
                 if valid and mode == "full":
                     expected[:3, 0] = w.sum(dim=0) / 3
-                    expected[3, 0] = 1
                 torch.testing.assert_close(grad, expected)
             else:
                 rx = torch.empty((4, 1, 2), device=device)
@@ -82,6 +91,10 @@ def test_pipeline_returns_gradient_for_every_microbatch(mode):
                 )
                 total.backward()
                 assert int(count) == int(valid)
+                if mode == "full":
+                    torch.testing.assert_close(
+                        head.query_channel.weight.grad, torch.full_like(query, int(valid))
+                    )
                 assert rx.grad is not None
                 dist.send(rx.grad.contiguous(), peer, group=pg.pp)
     finally:

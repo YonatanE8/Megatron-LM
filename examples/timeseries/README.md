@@ -219,9 +219,9 @@ target groups, omitted teacher rows and the reason for an empty selection.
 The training schedule pads the tail of each epoch and advances by real windows.
 The next epoch deterministically reshuffles training IDs and reseeds views. Evaluation
 keeps chronological order. Set `MEGATRON_TEMPORAL_INDEX_DIR` to a shared writable cache
-for distributed launches. One process builds each immutable admission index under a
-file lock. Other processes read the compact index and open recording payloads on
-demand. The optional `attention_budget` bounds context, teacher and predictor attention
+for distributed launches. Rank zero publishes each admission index under a file lock and shares it through
+the launch rendezvous. Peer processes open recording payloads only when they own
+a data lane. The optional `attention_budget` bounds context, teacher and predictor attention
 work per window. A prospective teacher uses its scheduled capacity during admission.
 
 ## Execution profiles
@@ -232,7 +232,7 @@ work per window. A prospective teacher uses its scheduled capacity during admiss
 | Padded or packed | Use `--layout padded` or `--layout thd` with `--micro-batch-size 2 --bf16 --attention-backend fused`. Context, teacher and predictor have separate document boundaries. `thd` requires a supported native half-precision kernel. |
 | Tensor and sequence parallel | Add `--tensor-model-parallel-size 2` and optionally `--sequence-parallel`. Features and indices retain their separate wire types. |
 | Distributed optimizer | Add `--use-distributed-optimizer --bf16`. Use synchronous parameter gathering for this example. `--dist-ckpt-optim-fully-reshardable` records parameter-addressable moments for topology comparisons. |
-| Fixed pipeline | Use `--pipeline-model-parallel-size 2`, TP1, CP1, noninterleaved dense windows and an even encoder depth. The predictor and supervised head are last-stage modules. Supervised fitting sends one activation buffer with a bounded prefix and one lookup row per distinct forecast channel. Only prefix rows enter the next encoder stage. |
+| Fixed pipeline | Use `--pipeline-model-parallel-size 2`, TP1, CP1, noninterleaved dense windows and an even encoder depth. The predictor and supervised head are last-stage modules. Supervised fitting sends one context-capacity activation buffer containing prefix rows. The last stage looks up forecast channels locally. Core synchronizes the two channel-table gradients during full fitting. |
 | Fixed context | Use `--context-parallel-size 2 --bf16 --attention-backend fused`, TP1, PP1 and dense single-window input. Teacher evidence and query ownership are resolved separately. CP rank zero owns each sequence-level label. |
 | Supervised fitting | Single-window sequence, token and forecast heads accept a fresh output dimension. The public example fits its five-minute forecast. Standalone supervised encoder imports use TP1. The fitter assigns each token label to its unique CP owner. |
 
@@ -299,7 +299,7 @@ The four-GPU functional case lives in
 `tests/functional_tests/test_cases/temporal_jepa/pretrain_dense/`. Its GB300 recipe runs
 the standard functional shell harness and checks all eight integer supervision counts.
 Provide the original ZIP as `uci-household.zip` in `MEGATRON_UCI_CACHE` (default
-`/opt/data`). The GB300 recipe also registers `restart_transfer` and `parallel_parity`. Replay either locally with `bash tests/functional_tests/test_cases/temporal_jepa/workflow.sh CASE /path/to/uci-household.zip /fresh/output` on four GPUs. The restart product measures identical post-checkpoint iterations and verifies both fit modes. The empty-update and replay cases in the same directory
+`/opt/data`). The GB300 recipe also registers `restart_transfer`, `supervised_tasks` and `parallel_parity`. Replay a product locally with `bash tests/functional_tests/test_cases/temporal_jepa/workflow.sh CASE /path/to/uci-household.zip /fresh/output` on four GPUs. The restart product measures identical post-checkpoint iterations and verifies both fit modes. The empty-update and replay cases in the same directory
 exercise the optimizer, rerun state machine and distributed checkpoint readers directly.
 
 For rollback, retain each immutable input and complete checkpoint directory. Use the

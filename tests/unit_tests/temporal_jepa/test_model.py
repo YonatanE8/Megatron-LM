@@ -194,3 +194,25 @@ def test_teacher_bootstrap_uses_post_sync_online_parameters():
         assert not model.target_ema.weight.requires_grad
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_teacher_rejects_equal_local_shapes_at_different_global_offsets():
+    from types import SimpleNamespace
+
+    from megatron.core.dist_checkpointing import ShardedTensor
+
+    class Partition(nn.Linear):
+        def sharded_state_dict(self, metadata):
+            return {
+                "weight": ShardedTensor.from_rank_offsets(
+                    "weight", self.weight, (0, self.offset, 2)
+                )
+            }
+
+    config = TransformerConfig(num_layers=1, hidden_size=4, num_attention_heads=1)
+    model = JointEmbeddingModel(
+        config, lambda: Partition(4, 4, bias=False), None, pg_collection=SimpleNamespace(dp_cp=None)
+    )
+    model.online.offset, model.target_ema.offset = 0, 1
+    with pytest.raises(ValueError, match="global offsets differ"):
+        model.initialize_from_online()

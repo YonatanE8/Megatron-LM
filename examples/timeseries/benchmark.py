@@ -86,6 +86,7 @@ class CapturedTraining(Pretraining):
         self.batches = {}
         self.hashes = {}
         self.physical = {}
+        self.modality_counts = {}
         self.lookup_seconds = 0.0
 
     def datasets(self, _):
@@ -114,6 +115,11 @@ class CapturedTraining(Pretraining):
             for array in (*fields, q):
                 sig.update(array.tobytes())
             self.hashes[i] = sig.hexdigest()
+            modality = fields[3]
+            self.modality_counts[i] = {
+                "observations": (np.bincount(modality, minlength=4) * self.data.cfg.slots).tolist(),
+                "target_queries": np.bincount(modality[len(q) :], minlength=4).tolist(),
+            }
             full = [torch.as_tensor(x, device=device) for x in fields]
             teachers.append(EncodedViewInput(*full))
             half = len(q)
@@ -310,6 +316,7 @@ class Measurements(MomentumCallback):
             },
             "ema_tensor_bytes": self.ema_bytes,
             "capture": self.recipe.hashes,
+            "counts_by_window_and_modality": self.recipe.modality_counts,
             "eligible_queries": targets,
             "physical_tokens_per_global_update": {
                 name: sum(p[name] for p in self.recipe.physical.values())

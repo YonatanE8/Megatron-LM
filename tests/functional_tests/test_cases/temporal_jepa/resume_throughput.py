@@ -23,7 +23,7 @@ if __name__ == "__main__":
         i not in control or control[i][1] != resumed[i][1] for i in matched
     ):
         raise ValueError("missing matched updates for resume throughput")
-    report = {"iterations": matched, "unit": "real windows per trainer second"}
+    report: dict[str, object] = {"iterations": matched, "unit": "real windows per trainer second"}
     for name, run in (("uninterrupted", control), ("restored", resumed)):
         report[name] = {
             "iteration_ms": [run[i][0] for i in matched],

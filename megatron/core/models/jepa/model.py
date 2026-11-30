@@ -134,9 +134,26 @@ class JointEmbeddingModel(MegatronModule):
                 cast_bytes += extra
             torch._foreach_lerp_(dst, src, 1 - momentum)
 
+    def _shard_layout(self, module):
+        if not hasattr(module, "sharded_state_dict"):
+            return None
+        shards = module.sharded_state_dict(metadata={"dp_cp_group": self.pg_collection.dp_cp})
+        return {
+            name: (
+                shard.key,
+                getattr(shard, "global_shape", None),
+                getattr(shard, "global_offset", None),
+                getattr(shard, "axis_fragmentations", None),
+            )
+            for name, shard in shards.items()
+            if hasattr(shard, "key")
+        }
+
     @torch.no_grad()
     def initialize_from_online(self):
         """Bootstrap once after trainable replica synchronization; preserve restored state."""
+        if self._shard_layout(self.online) != self._shard_layout(self.target_ema):
+            raise ValueError("online and teacher shard names, shapes or global offsets differ")
         if self.committed_updates.item() < 0:
             self._copy_online(0)
             self.committed_updates.zero_()

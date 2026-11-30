@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 
 from examples.timeseries.runner import hash_arrays
-from examples.timeseries.transport import share_fields
+from examples.timeseries.transport import next_windows, share_fields
 from megatron.core import dist_checkpointing
 from megatron.core.models.bert.bert_layer_specs import get_bert_layer_with_transformer_engine_spec
 from megatron.core.models.timeseries.encoder import EncodedViewInput, TemporalEncoder
@@ -65,6 +65,10 @@ def test_typed_transport_preserves_large_clocks_empty_rows_and_known_false(monke
             RuntimeError, match="temporal reader failed: EOFError: fixture truncated"
         ):
             share_fields(failure, schema, group, torch.device("cuda"))
+        reader = iter([(13, None)]) if group.rank() == 0 else None
+        assert next_windows(reader, 2, group, torch.device("cuda")) == (13, None)
+        with pytest.raises(RuntimeError, match="unexpected end of temporal window schedule"):
+            next_windows(reader, 2, group, torch.device("cuda"))
     finally:
         Utils.destroy_model_parallel()
 

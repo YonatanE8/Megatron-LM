@@ -206,3 +206,12 @@ def test_retrospective_retries_are_bounded_and_replayable():
     assert first.reason == "insufficient_target_cells" and first.attempts == 1
     failed = make_views(batch, channels, replace(p, min_context_cells=99), seed=seed)
     assert failed.reason and not len(failed.queries) and failed.attempts == 8
+
+
+def test_future_reports_capped_rows_per_scheduled_cell():
+    batch, channels, _ = timeline([0, 40, 41, 42, 50], [1] * 5)
+    policy = ViewPolicy(PatchPolicy({1: 10}, 1, 5), mode="future", future_cells=((0, 1), (10, 1)))
+    plan = make_views(batch, channels, policy, seed=3)
+    assert plan.omitted_teacher_rows == 2 and plan.omitted_per_query == (2, 0)
+    np.testing.assert_array_equal(plan.queries[:, 0], [40, 50])
+    np.testing.assert_array_equal(plan.teacher.rows[:, 0], [1, 4])
