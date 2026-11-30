@@ -26,8 +26,9 @@ def load_generation(root):
     state = {k: loaded[k] for k in keys}
     if "train_state_metadata" in loaded:
         state["train_state_metadata"] = loaded["train_state_metadata"]
-    args = loaded["args"]
-    state["consumed"] = (args.consumed_train_samples, args.consumed_valid_samples)
+    state["train_state"] = torch.load(
+        path / "train_state.pt", map_location="cpu", weights_only=True
+    )
     return state
 
 
@@ -84,6 +85,8 @@ def verify(control, resumed, control_trace, resumed_trace, updates):
             raise AssertionError(f"missing checkpoint family {required}")
     if int(state["committed_updates"]) != updates or state["iteration"] != updates:
         raise AssertionError("incorrect committed update count")
+    if int(state["train_state"]["consumed_train_samples"]) != len(windows):
+        raise AssertionError("checkpoint sample counter differs from the actual window trace")
     errors = {}
     compare(state, replay, "checkpoint", errors)
     return {
