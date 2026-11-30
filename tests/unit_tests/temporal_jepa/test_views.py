@@ -86,6 +86,20 @@ def test_deterministic_view_policies(mode):
         )
 
 
+def test_overlapping_family_cells_do_not_expand_the_query_grid():
+    ticks = np.repeat(np.arange(40), 3)
+    batch, channels, _ = timeline(ticks, np.tile([1, 2, 3], 40))
+    widths = {1: 6, 2: 10, 3: 4}
+    policy = ViewPolicy(PatchPolicy(widths, 16, 64), mode="block", block_us=1)
+    for seed in range(32):
+        plan = make_views(batch, channels, policy, seed=seed)
+        assert len(set(plan.queries[:, 0])) == 1
+        for start, cid, _ in plan.queries:
+            for other, sibling, _ in plan.context.keys:
+                if channels[cid].family == channels[sibling].family:
+                    assert start + widths[cid] <= other or other + widths[sibling] <= start
+
+
 def test_only_admissible_evidence_reaches_student():
     prefix = [0, 4, 8, 10, 20, 30]
     p = ViewPolicy(

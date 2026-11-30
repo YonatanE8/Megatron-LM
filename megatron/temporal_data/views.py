@@ -160,6 +160,7 @@ def make_views(batch: TemporalBatch, channels, policy: ViewPolicy, *, seed: int)
     groups = [(int(start), channels[cid].family) for start, cid, _ in index.keys]
     candidates = sorted({group for group, valid in zip(groups, observed) if valid})
     hidden = np.zeros(len(groups), dtype=bool)
+    selected = np.zeros(len(groups), dtype=bool)
     if len(candidates) >= 2:
         if policy.mode == "independent":
             n = max(1, min(len(candidates) - 1, int(len(candidates) * policy.fraction)))
@@ -181,7 +182,8 @@ def make_views(batch: TemporalBatch, channels, policy: ViewPolicy, *, seed: int)
                 families = {c.family for c in channels.values() if c.modality_id == mod}
             else:
                 families = {families[rng.integers(len(families))]}
-            chosen = {g for g in candidates if g[1] in families}
+            chosen = {g for g in groups if g[1] in families}
+        selected = np.asarray([group in chosen for group in groups], dtype=bool)
         # Expand overlap in physical time across every channel in the selected derivation family,
         # including siblings with a different grid width or an all-missing patch.
         intervals = {}
@@ -199,7 +201,9 @@ def make_views(batch: TemporalBatch, channels, policy: ViewPolicy, *, seed: int)
                 for start, cid, _ in index.keys
             ]
         )
-    eligible = hidden & observed
+    # Overlapping sibling cells can extend beyond the selected interval. They are
+    # excluded from context but must not introduce new queries outside that interval.
+    eligible = selected & observed
     reason = ""
     if not eligible.any() or not (observed & ~hidden).any():
         reason = "insufficient target or context"
