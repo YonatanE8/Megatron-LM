@@ -450,7 +450,7 @@ def launch(recipe, data, options, rest, *, callbacks):
     if encoder_options(tc) != encoder_options(encoder_config(feat, descriptor)):
         descriptor["encoder_options"] = encoder_options(tc)
     if args.load:
-        complete_iteration(args.load)
+        complete_iteration(args.load, require_teacher=recipe.metric == "latent_mae")
         expected = json_bytes(descriptor)
         if (Path(args.load) / "temporal.json").read_bytes() != expected:
             raise ValueError("incompatible data, schedule or topology for strict resume")

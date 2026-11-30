@@ -93,7 +93,7 @@ def publish_descriptor(root, descriptor):
         _fsync_dir(root)
 
 
-def complete_iteration(root):
+def complete_iteration(root, *, require_teacher=False):
     """Reject a torn tracker or truncated DCP file before Megatron attempts a resume."""
     root = Path(root)
     text = (root / "latest_checkpointed_iteration.txt").read_text().strip()
@@ -102,6 +102,20 @@ def complete_iteration(root):
     path = root / f"iter_{int(text):07d}"
     dist_checkpointing.validation.verify_checkpoint(str(path))
     metadata = FileSystemReader(path).read_metadata()
+    if require_teacher:
+        entries = metadata.state_dict_metadata
+        online = {
+            key.removeprefix("online."): getattr(value, "size", None)
+            for key, value in entries.items()
+            if key.startswith("online.")
+        }
+        teacher = {
+            key.removeprefix("target_ema."): getattr(value, "size", None)
+            for key, value in entries.items()
+            if key.startswith("target_ema.")
+        }
+        if not online or online != teacher:
+            raise ValueError(f"incomplete online/teacher state at iteration {text}")
     lengths = {}
     for loc in metadata.storage_data.values():
         name = loc.relative_path

@@ -31,12 +31,15 @@ def test_durable_tracker_rejects_partial_generation(tmp_path_dist_ckpt, run_conf
         shard = ShardedTensor.from_rank_offsets("online.weight", tensor, replica_id=dist.get_rank())
         dist_checkpointing.save({"online.weight": shard, "iteration": 3}, str(generation))
         assert complete_iteration(root) == generation
-        dist.barrier()
-        if dist.get_rank() == 0:
-            tracker.write_text("incomplete")
-        dist.barrier()
-        with pytest.raises(ValueError, match="invalid checkpoint iteration"):
-            complete_iteration(root)
+        with pytest.raises(ValueError, match="incomplete online/teacher state at iteration 3"):
+            complete_iteration(root, require_teacher=True)
+        for invalid in ("", "incomplete"):
+            dist.barrier()
+            if dist.get_rank() == 0:
+                tracker.write_text(invalid)
+            dist.barrier()
+            with pytest.raises(ValueError, match="invalid checkpoint iteration"):
+                complete_iteration(root)
         dist.barrier()
         if dist.get_rank() == 0:
             tracker.write_text("3")
