@@ -1,0 +1,151 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Finite deterministic external iteration and smoke-recipe configuration."""
+
+import hashlib
+from dataclasses import asdict, dataclass
+
+import numpy as np
+import yaml
+
+from examples.timeseries.data import TemporalDataset, digest, json_bytes
+from megatron.temporal_data.features import coordinates, materialize
+from megatron.temporal_data.patches import PatchPolicy
+from megatron.temporal_data.schema import SchemaError, TemporalBatch
+from megatron.temporal_data.views import ViewPolicy, make_views
+
+
+@dataclass(frozen=True)
+class SmokeConfig:
+    """Physical-time geometry, encoder and optimizer-update profile for the UCI fixture."""
+
+    version: int
+    cell_minutes: int
+    slots: int
+    max_tokens: int
+    period_minutes: list[int]
+    layers: int
+    width: int
+    heads: int
+    predictor_width: int
+    predictor_heads: int
+    predictor_layers: int
+    momentum: float
+    mask_fraction: float
+    seed: int
+    global_batch_size: int
+    train_iters: int
+
+    @classmethod
+    def read(cls, path):
+        with open(path, encoding="utf8") as stream:
+            cfg = cls(**yaml.safe_load(stream))
+        if (
+            cfg.version != 1
+            or min(
+                cfg.cell_minutes,
+                cfg.max_tokens,
+                cfg.slots,
+                cfg.layers,
+                cfg.heads,
+                cfg.width,
+                cfg.predictor_width,
+                cfg.predictor_heads,
+                cfg.predictor_layers,
+                cfg.global_batch_size,
+                cfg.train_iters,
+                *cfg.period_minutes,
+            )
+            <= 0
+        ):
+            raise ValueError("invalid temporal recipe version or dimensions")
+        if cfg.global_batch_size * cfg.max_tokens >= 2**31:
+            raise ValueError("configured global supervision count exceeds int32")
+        return cfg
+
+
+class WindowSchedule:
+    """Reconstruct the next real IDs from the trainer's committed count after prefetch or replay."""
+
+    def __init__(self, indices, *, rank, size, global_batch, committed=None, eval_batches=None):
+        self.indices = tuple(indices)
+        self.rank, self.size = rank, size
+        if not 0 <= rank < size or global_batch % size:
+            raise ValueError("incompatible data lane and global batch")
+        self.microbatches = global_batch // size
+        self.eval_batches = eval_batches
+        self.committed = committed
+        self.last_commit = None
+        self.micro = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.committed is not None:
+            start = self.committed()
+            if start != self.last_commit:
+                self.last_commit, self.micro = start, 0
+            if start >= len(self.indices):
+                raise StopIteration
+            if self.micro >= self.microbatches:
+                raise RuntimeError("external iterator advanced beyond uncommitted batch")
+            position = start + self.rank + self.micro * self.size
+            self.micro += 1
+        else:
+            position = self.micro * self.size + self.rank
+            self.micro = (self.micro + 1) % (self.eval_batches * self.microbatches)
+        return self.indices[position] if position < len(self.indices) else None
+
+
+class RecipeData:
+    """Open and validate a dataset once and derive an immutable schedule from histories."""
+
+    def __init__(self, manifest, cfg, *, supervised=False):
+        self.ds = TemporalDataset(manifest)
+        self.cfg = cfg
+        self.patches = PatchPolicy(
+            {c: cfg.cell_minutes * 60_000_000 for c in self.ds.channels}, cfg.slots, cfg.max_tokens
+        )
+        self.periods = [p * 60_000_000 for p in cfg.period_minutes]
+        self.policy = ViewPolicy(self.patches, fraction=cfg.mask_fraction)
+        self.indices = {key: [] for key in ("train", "validation", "test")}
+        for i, w in enumerate(self.ds.windows):
+            if w.split == "train" and not supervised:
+                # Admission for this retrospective recipe depends on history only.
+                if make_views(self.ds[i], self.ds.channels, self.policy, seed=cfg.seed).reason:
+                    continue
+            self.indices[w.split].append(i)
+        np.random.Generator(np.random.PCG64(cfg.seed)).shuffle(self.indices["train"])
+        self.eval_batches = max(
+            1,
+            max(
+                (len(self.indices[s]) + cfg.global_batch_size - 1) // cfg.global_batch_size
+                for s in ("validation", "test")
+            ),
+        )
+        self.contract = {
+            "format": 1,
+            "manifest": digest(manifest),
+            "registry": self.ds.registry,
+            "normalizer": self.ds.normalizer,
+            "geometry": asdict(cfg),
+            "schedule": hashlib.sha256(json_bytes(self.indices)).hexdigest(),
+        }
+        self.query_width = 2 * len(self.periods) + 2 + len(self.ds.channels)
+
+    def views(self, index):
+        batch = self.ds[0 if index is None else index]
+        if index is None:
+            batch = TemporalBatch(batch.window, batch.events.select(slice(0, 0)))
+        v = make_views(batch, self.ds.channels, self.policy, seed=self.cfg.seed)
+
+        def features(index):
+            return materialize(
+                batch, index, self.ds.channels, self.ds.normalizer, self.patches, self.periods
+            )
+
+        coords, channel, _ = coordinates(v.queries, self.ds.channels, self.periods)
+        query = np.column_stack(
+            (coords, np.log1p(v.queries[:, 2]), np.eye(len(self.ds.channels), dtype="<f4")[channel])
+        ).astype("<f4")
+        return features(v.context), query, features(v.teacher), v

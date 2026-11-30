@@ -1,0 +1,159 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Strict local checkpoint selection and explicit encoder-only export for dense temporal runs."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+
+import torch
+from torch.distributed.checkpoint import FileSystemReader
+
+from examples.timeseries.data import _fsync_dir, _link, digest, json_bytes
+from megatron.core import dist_checkpointing, parallel_state
+from megatron.core.models.bert.bert_layer_specs import get_bert_layer_with_transformer_engine_spec
+from megatron.core.models.timeseries.encoder import TemporalEncoder
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.transformer_config import TransformerConfig
+
+
+def publish_descriptor(root, descriptor):
+    """Bind the run directory to its one immutable input and model contract."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    payload = json_bytes(descriptor)
+    with NamedTemporaryFile(dir=root) as candidate:
+        candidate.write(payload)
+        candidate.flush()
+        os.fsync(candidate.fileno())
+        _link(Path(candidate.name), root / "temporal.json", hashlib.sha256(payload).hexdigest())
+        _fsync_dir(root)
+
+
+def complete_iteration(root):
+    """Reject a torn tracker or truncated DCP file before Megatron attempts a resume."""
+    root = Path(root)
+    text = (root / "latest_checkpointed_iteration.txt").read_text().strip()
+    if not text.isascii() or not text.isdecimal() or int(text) <= 0:
+        raise ValueError(f"invalid checkpoint iteration {text!r}")
+    path = root / f"iter_{int(text):07d}"
+    dist_checkpointing.validation.verify_checkpoint(str(path))
+    if not (path / "common.pt").stat().st_size:
+        raise ValueError(f"missing common checkpoint state at iteration {text}")
+    metadata = FileSystemReader(path).read_metadata()
+    lengths = {}
+    for loc in metadata.storage_data.values():
+        name = loc.relative_path
+        if Path(name).is_absolute() or ".." in Path(name).parts or loc.offset < 0 or loc.length < 0:
+            raise ValueError(f"invalid checkpoint region at iteration {text}")
+        lengths[name] = max(lengths.get(name, 0), loc.offset + loc.length)
+    if not lengths or any((path / name).stat().st_size < end for name, end in lengths.items()):
+        raise ValueError(f"truncated checkpoint at iteration {text}")
+    return path
+
+
+def load_encoder(artifact, model, *, feature_contract):
+    """Load exactly the exported frontend and backbone into a new model."""
+    payload = torch.load(artifact, map_location="cpu", weights_only=True)
+    if set(payload) != {"version", "source", "features", "encoder"} or payload["version"] != 1:
+        raise ValueError("unknown encoder artifact version or keys")
+    if payload["features"] != feature_contract or payload["source"] not in ("online", "ema"):
+        raise ValueError("incompatible encoder features")
+    model.load_state_dict(payload["encoder"], strict=True)
+
+
+def export_encoder(checkpoint, destination, *, source="online"):
+    """Rebuild an encoder for strict loading from the selected durable Megatron generation.
+
+    The standalone dense exporter uses one GPU and an isolated one-rank process group.
+    """
+    root = Path(checkpoint)
+    path = complete_iteration(root)
+    info = json.loads((root / "temporal.json").read_bytes())
+    if info["version"] != 1 or source not in ("online", "ema"):
+        raise ValueError("invalid temporal checkpoint version or encoder source")
+    if torch.distributed.is_initialized():
+        raise RuntimeError("run the standalone encoder exporter in a fresh process")
+    feat = info["features"]
+    cfg = feat["geometry"]
+    prefix = "online." if source == "online" else "target_ema."
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory() as rendezvous:
+        torch.distributed.init_process_group(
+            "nccl", init_method=f"file://{rendezvous}/world", rank=0, world_size=1
+        )
+        try:
+            parallel_state.initialize_model_parallel()
+            model_parallel_cuda_manual_seed(cfg["seed"])
+            pg = ProcessGroupCollection.use_mpu_process_groups()
+            tc = TransformerConfig(
+                num_layers=cfg["layers"],
+                hidden_size=cfg["width"],
+                num_attention_heads=cfg["heads"],
+                attention_dropout=0.0,
+                hidden_dropout=0.0,
+                layernorm_epsilon=info["layernorm_epsilon"],
+                add_bias_linear=info["add_bias_linear"],
+                normalization=info["normalization"],
+                gated_linear_unit=info["gated_linear_unit"],
+                ffn_hidden_size=info["ffn_hidden_size"],
+            )
+            registry = feat["registry"]
+            model = TemporalEncoder(
+                tc,
+                get_bert_layer_with_transformer_engine_spec(),
+                slot_dim=cfg["slots"] * (4 + 2 * len(registry["flags"])),
+                geometry_dim=2 * len(cfg["period_minutes"]) + 4,
+                channels=len(registry["channels"]),
+                modalities=len({c["modality_id"] for c in registry["channels"]}),
+                pg_collection=pg,
+            ).cuda()
+            meta = {
+                "dp_cp_group": pg.dp_cp,
+                "non_homogeneous_layers": info["non_homogeneous_layers"],
+            }
+            shards = model.sharded_state_dict(prefix=prefix, metadata=meta)
+            loaded = dist_checkpointing.load(
+                {"encoder": shards}, str(path), strict="raise_unexpected"
+            )
+            model.load_state_dict(
+                {key.removeprefix(prefix): value for key, value in loaded["encoder"].items()},
+                strict=True,
+            )
+            payload = {
+                "version": 1,
+                "source": source,
+                "features": feat,
+                "encoder": {
+                    k: (v.detach().cpu() if isinstance(v, torch.Tensor) else v)
+                    for k, v in model.state_dict().items()
+                },
+            }
+            with NamedTemporaryFile(dir=destination) as temp:
+                torch.save(payload, temp)
+                temp.flush()
+                os.fsync(temp.fileno())
+                _link(Path(temp.name), destination / "encoder.pt", digest(temp.name))
+                _fsync_dir(destination)
+        finally:
+            parallel_state.destroy_model_parallel()
+            torch.distributed.destroy_process_group()
+    return destination / "encoder.pt"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=["export-encoder"])
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--source", choices=["online", "ema"], default="online")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    print(export_encoder(args.checkpoint, args.output, source=args.source))
+
+
+if __name__ == "__main__":
+    main()

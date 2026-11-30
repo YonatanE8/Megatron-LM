@@ -1,0 +1,279 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Train the dense temporal JEPA under the normal Megatron pretrain entry point."""
+
+import argparse
+import hashlib
+import os
+import sys
+from dataclasses import replace
+from functools import partial
+from pathlib import Path
+
+import torch
+
+from examples.timeseries.callbacks import MomentumCallback
+from examples.timeseries.checkpoint import complete_iteration, publish_descriptor
+from examples.timeseries.data import json_bytes
+from examples.timeseries.runner import RecipeData, SmokeConfig, WindowSchedule
+from megatron.core import parallel_state
+from megatron.core.enums import ModelType
+from megatron.core.models.bert.bert_layer_specs import get_bert_layer_with_transformer_engine_spec
+from megatron.core.models.jepa.loss import Alignment, latent_loss_sum
+from megatron.core.models.jepa.model import JointEmbeddingModel, Predictor
+from megatron.core.models.timeseries.encoder import EncodedViewInput, TemporalEncoder
+from megatron.training import pretrain
+from megatron.training.argument_utils import gpt_config_from_args, pretrain_cfg_container_from_args
+from megatron.training.arguments import parse_and_validate_args
+from megatron.training.global_vars import get_train_state, set_run_config
+
+
+def make_encoder(data, config, pg):
+    cfg = data.cfg
+    return TemporalEncoder(
+        config,
+        get_bert_layer_with_transformer_engine_spec(),
+        slot_dim=cfg.slots * (4 + 2 * len(data.ds.registry["flags"])),
+        geometry_dim=2 * len(data.periods) + 4,
+        channels=len(data.ds.channels),
+        modalities=len({c.modality_id for c in data.ds.channels.values()}),
+        pg_collection=pg,
+    )
+
+
+def restore_contract(module, state_dict, prefix, *_):
+    stored = state_dict.get(prefix + "input_contract")
+    if stored is None or not torch.equal(stored.cpu(), module.input_contract.cpu()):
+        raise ValueError("checkpoint input, model, schedule or topology contract mismatch")
+
+
+class Pretraining:
+    """Own the example providers and keep checkpointed sample progress in TrainState."""
+
+    metric = "latent_mae"
+
+    def __init__(self, data):
+        self.data = data
+
+    def model_provider(
+        self, pre_process=True, post_process=True, vp_stage=None, config=None, pg_collection=None
+    ):
+        cfg = self.data.cfg
+        if not pre_process or not post_process or vp_stage is not None:
+            raise ValueError(
+                "dense temporal pretraining currently requires a single pipeline stage"
+            )
+        pc = replace(
+            config,
+            num_layers=cfg.predictor_layers,
+            hidden_size=cfg.predictor_width,
+            num_attention_heads=cfg.predictor_heads,
+            num_query_groups=cfg.predictor_heads,
+            kv_channels=cfg.predictor_width // cfg.predictor_heads,
+            ffn_hidden_size=4 * cfg.predictor_width,
+        )
+        predictor = Predictor(
+            pc,
+            get_bert_layer_with_transformer_engine_spec(),
+            encoder_width=cfg.width,
+            query_width=self.data.query_width,
+            pg_collection=pg_collection,
+        )
+        model = JointEmbeddingModel(
+            config,
+            partial(make_encoder, self.data, config, pg_collection),
+            predictor,
+            pg_collection=pg_collection,
+            momentum=cfg.momentum,
+        )
+        desc = {
+            **self.data.contract,
+            "dp": pg_collection.dp.size(),
+            "dtype": str(config.params_dtype),
+        }
+        model.register_buffer(
+            "input_contract",
+            torch.tensor(list(hashlib.sha256(json_bytes(desc)).digest()), dtype=torch.uint8),
+        )
+        model.register_load_state_dict_pre_hook(restore_contract)
+        return model
+
+    def datasets(self, _):
+        rank, size = (
+            parallel_state.get_data_parallel_rank(),
+            parallel_state.get_data_parallel_world_size(),
+        )
+        return tuple(
+            WindowSchedule(
+                self.data.indices[s],
+                rank=rank,
+                size=size,
+                global_batch=self.data.cfg.global_batch_size,
+                committed=(
+                    (lambda: get_train_state().consumed_train_samples) if s == "train" else None
+                ),
+                eval_batches=self.data.eval_batches,
+            )
+            for s in ("train", "validation", "test")
+        )
+
+    def forward_step(self, iterator, model):
+        i = next(iterator)
+        x, q, t, plan = self.data.views(i)
+        device = torch.device("cuda", torch.cuda.current_device())
+        a = Alignment.from_keys(
+            plan.queries, plan.teacher.keys, plan.prediction_rows, plan.teacher_rows
+        )
+        align = a.to(device)
+        pred, target = model(
+            EncodedViewInput.from_numpy(x, device),
+            torch.as_tensor(q, device=device),
+            EncodedViewInput.from_numpy(t, device),
+        )
+
+        def loss(output):
+            total, count, reports = latent_loss_sum(output, target, align)
+            if model.training:
+                reports["_samples_seen"] = torch.tensor(
+                    int(i is not None), device=device, dtype=torch.int64
+                )
+            return total, count, reports
+
+        return pred, loss
+
+
+def launch(recipe, data, options, rest, *, callbacks):
+    """Translate the versioned recipe to the normal Megatron configuration and trainer."""
+    cfg = data.cfg
+    if int(os.environ.get("WORLD_SIZE", 1)) > cfg.global_batch_size:
+        raise ValueError("global batch must accommodate all data lanes")
+    # Ordinary Megatron arguments can override the stop iteration and checkpoint paths.
+    sys.argv = [
+        sys.argv[0],
+        "--num-layers",
+        str(cfg.layers),
+        "--hidden-size",
+        str(cfg.width),
+        "--num-attention-heads",
+        str(cfg.heads),
+        "--seq-length",
+        str(cfg.max_tokens * 2),
+        "--max-position-embeddings",
+        str(cfg.max_tokens * 2),
+        "--micro-batch-size",
+        "1",
+        "--global-batch-size",
+        str(cfg.global_batch_size),
+        "--train-iters",
+        str(cfg.train_iters),
+        "--lr",
+        "0.0003",
+        "--min-lr",
+        "0.0003",
+        "--lr-decay-style",
+        "constant",
+        "--weight-decay",
+        "0.01",
+        "--seed",
+        str(cfg.seed),
+        "--attention-dropout",
+        "0",
+        "--hidden-dropout",
+        "0",
+        "--clip-grad",
+        "0",
+        "--dataloader-type",
+        "external",
+        "--log-interval",
+        "1",
+        "--eval-interval",
+        str(cfg.train_iters),
+        "--eval-iters",
+        str(data.eval_batches),
+        "--save-interval",
+        str(cfg.train_iters),
+        "--ckpt-format",
+        "torch_dist",
+        *rest,
+    ]
+    args = parse_and_validate_args(
+        args_defaults={"tokenizer_type": "NullTokenizer", "vocab_size": 1}
+    )
+    if (
+        args.tensor_model_parallel_size,
+        args.pipeline_model_parallel_size,
+        args.context_parallel_size,
+        args.micro_batch_size,
+        args.global_batch_size,
+    ) != (1, 1, 1, 1, cfg.global_batch_size):
+        raise ValueError("dense temporal recipe requires TP1/PP1/CP1 and the configured batch")
+    if any(
+        getattr(args, n, False)
+        for n in (
+            "sequence_parallel",
+            "overlap_param_gather",
+            "use_torch_fsdp2",
+            "use_megatron_fsdp",
+            "override_opt_param_scheduler",
+            "no_load_optim",
+            "no_load_rng",
+            "finetune",
+        )
+    ):
+        raise ValueError("requested combination is unsupported for strict temporal pretraining")
+    args.calculate_per_token_loss = True
+    args.ddp_average_in_collective = False
+    full = pretrain_cfg_container_from_args(args, gpt_config_from_args(args))
+    full.train.supervision_metric = recipe.metric
+    feat = {k: data.contract[k] for k in ("registry", "normalizer", "geometry")}
+    tc = full.model.transformer
+    descriptor = {
+        "version": 1,
+        "features": feat,
+        "input": data.contract,
+        "dtype": str(tc.params_dtype),
+        "dp": int(os.environ.get("WORLD_SIZE", 1)),
+        "layernorm_epsilon": tc.layernorm_epsilon,
+        "add_bias_linear": tc.add_bias_linear,
+        "normalization": tc.normalization,
+        "gated_linear_unit": tc.gated_linear_unit,
+        "ffn_hidden_size": tc.ffn_hidden_size,
+        "non_homogeneous_layers": tc.hetereogenous_dist_checkpoint,
+    }
+    if args.load:
+        complete_iteration(args.load)
+        expected = json_bytes(descriptor)
+        if (Path(args.load) / "temporal.json").read_bytes() != expected:
+            raise ValueError("incompatible data, schedule or topology for strict resume")
+    if args.save:
+        publish_descriptor(args.save, descriptor)
+    set_run_config(full)
+    provider = recipe.datasets
+
+    # Trainer checks this attribute on the provider function before rank-local construction.
+    def datasets(counts):
+        return provider(counts)
+
+    datasets.is_distributed = True
+    pretrain(
+        full,
+        datasets,
+        ModelType.encoder_or_decoder,
+        recipe.forward_step,
+        model_provider=recipe.model_provider,
+        callbacks=callbacks,
+        build_tokenizer=False,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--run-config", type=Path, required=True)
+    parser.add_argument("--data-manifest", type=Path, required=True)
+    options, rest = parser.parse_known_args()
+    data = RecipeData(options.data_manifest, SmokeConfig.read(options.run_config))
+    recipe = Pretraining(data)
+    launch(recipe, data, options, rest, callbacks=[MomentumCallback()])
+
+
+if __name__ == "__main__":
+    main()
