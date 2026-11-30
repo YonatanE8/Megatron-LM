@@ -400,12 +400,19 @@ def launch(recipe, data, options, rest, *, callbacks):
         return provider(counts)
 
     datasets.is_distributed = True
+
+    # Continuous input embeddings live only on the first stage, including forecast channels.
+    def input_stage(ranks):
+        return ranks[:1]
+
     pretrain(
         full,
         datasets,
         ModelType.encoder_or_decoder,
         recipe.forward_step,
         model_provider=recipe.model_provider,
+        get_embedding_ranks=input_stage,
+        get_position_embedding_ranks=input_stage,
         callbacks=callbacks,
         build_tokenizer=False,
     )
