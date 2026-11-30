@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from torch.func import functional_call
 
+from megatron.core.models.jepa.packing import SegmentedTokens
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.transformer_block import TransformerBlock
 
@@ -22,6 +23,16 @@ class Predictor(MegatronModule):
         self.output = nn.Linear(config.hidden_size, encoder_width)
 
     def forward(self, context, queries):
+        if isinstance(context, SegmentedTokens):
+            if not isinstance(queries, SegmentedTokens) or context.layout != queries.layout:
+                raise ValueError("context and queries require matching attention layouts")
+            ctx = self.context(context.values).split(context.lengths)
+            qry = self.query(queries.values.to(self.query.weight.dtype)).split(queries.lengths)
+            windows = [torch.cat((c, q)) for c, q in zip(ctx, qry, strict=True)]
+            lengths = tuple(len(window) for window in windows)
+            combined = SegmentedTokens(torch.cat(windows), lengths, context.layout)
+            encoded = combined.transform(self.block).split(lengths)
+            return self.output(torch.cat([h[n:] for h, n in zip(encoded, context.lengths)]))
         q = self.query(queries.to(self.query.weight.dtype))
         h = torch.cat((self.context(context), q))
         if len(h) == 0:
@@ -109,4 +120,6 @@ class JointEmbeddingModel(MegatronModule):
         return functional_call(self.target_ema, weights, (view,))
 
     def forward(self, context, queries, teacher):
-        return self.predict(self.encode(context), queries), self.target(teacher)
+        pred = self.predict(self.encode(context), queries)
+        target = self.target(teacher)
+        return pred, target.values if isinstance(target, SegmentedTokens) else target

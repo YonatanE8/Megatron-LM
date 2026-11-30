@@ -66,12 +66,15 @@ class SmokeConfig:
 class WindowSchedule:
     """Reconstruct the next real IDs from the trainer's committed count after prefetch or replay."""
 
-    def __init__(self, indices, *, rank, size, global_batch, committed=None, eval_batches=None):
+    def __init__(
+        self, indices, *, rank, size, global_batch, committed=None, eval_batches=None, micro_batch=1
+    ):
         self.indices = tuple(indices)
         self.rank, self.size = rank, size
-        if not 0 <= rank < size or global_batch % size:
+        if micro_batch <= 0 or not 0 <= rank < size or global_batch % (size * micro_batch):
             raise ValueError("incompatible data lane and global batch")
-        self.microbatches = global_batch // size
+        self.micro_batch = micro_batch
+        self.microbatches = global_batch // (size * micro_batch)
         self.eval_batches = eval_batches
         self.committed = committed
         self.last_commit = None
@@ -89,12 +92,14 @@ class WindowSchedule:
                 raise StopIteration
             if self.micro >= self.microbatches:
                 raise RuntimeError("external iterator advanced beyond uncommitted batch")
-            position = start + self.rank + self.micro * self.size
+            position = start + self.rank + self.micro * self.size * self.micro_batch
             self.micro += 1
         else:
-            position = self.micro * self.size + self.rank
+            position = self.micro * self.size * self.micro_batch + self.rank
             self.micro = (self.micro + 1) % (self.eval_batches * self.microbatches)
-        return self.indices[position] if position < len(self.indices) else None
+        positions = range(position, position + self.micro_batch * self.size, self.size)
+        windows = tuple(self.indices[i] if i < len(self.indices) else None for i in positions)
+        return windows[0] if self.micro_batch == 1 else windows
 
 
 class RecipeData:

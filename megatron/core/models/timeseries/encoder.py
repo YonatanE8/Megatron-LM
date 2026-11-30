@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+from megatron.core.models.jepa.packing import SegmentedTokens
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_block import TransformerBlock
 
@@ -18,6 +19,8 @@ class EncodedViewInput:
     geometry: torch.Tensor
     channel: torch.Tensor
     modality: torch.Tensor
+    lengths: tuple[int, ...] | None = None
+    layout: str = "padded"
 
     @classmethod
     def from_numpy(cls, features, device):
@@ -27,6 +30,16 @@ class EncodedViewInput:
                 torch.as_tensor(x, device=device)
                 for x in (features.slots, features.geometry, features.channel, features.modality)
             )
+        )
+
+    @classmethod
+    def concatenate(cls, views, layout):
+        """Combine already-admissible single-window inputs in their scheduled order."""
+        fields = ("slots", "geometry", "channel", "modality")
+        return cls(
+            *(torch.cat([getattr(view, name) for view in views]) for name in fields),
+            lengths=tuple(len(view.channel) for view in views),
+            layout=layout,
         )
 
 
@@ -70,6 +83,9 @@ class TemporalEncoder(MegatronModule):
 
     def forward(self, view):
         x = self.embedding(view)
+        if view.lengths is not None:
+            stream = SegmentedTokens(x, view.lengths, view.layout)
+            return SegmentedTokens(stream.transform(self.block), stream.lengths, stream.layout)
         length = len(x)
         if length == 0:
             x = torch.cat((x, x.new_zeros((1, x.size(-1)))), dim=0)

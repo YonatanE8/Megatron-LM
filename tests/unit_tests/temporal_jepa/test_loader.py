@@ -34,3 +34,14 @@ def test_logical_cursor_and_finite_evaluation():
     evaluation = lanes(None)
     for _ in range(2):
         assert [next(evaluation[r]) for r in (0, 1) * 6] == [*range(9), None, None, None]
+
+
+def test_grouped_microbatches_preserve_each_data_lanes_window_order():
+    for rank in (0, 1):
+        common = dict(rank=rank, size=2, global_batch=8, eval_batches=2)
+        single = WindowSchedule(range(13), **common)
+        grouped = WindowSchedule(range(13), **common, micro_batch=2)
+        for _ in range(2):
+            assert [next(single) for _ in range(8)] == [
+                window for _ in range(4) for window in next(grouped)
+            ]

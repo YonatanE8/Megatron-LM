@@ -10,6 +10,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from examples.timeseries.callbacks import MomentumCallback
@@ -21,6 +22,7 @@ from megatron.core.enums import ModelType
 from megatron.core.models.bert.bert_layer_specs import get_bert_layer_with_transformer_engine_spec
 from megatron.core.models.jepa.loss import Alignment, latent_loss_sum
 from megatron.core.models.jepa.model import JointEmbeddingModel, Predictor
+from megatron.core.models.jepa.packing import SegmentedTokens
 from megatron.core.models.timeseries.encoder import EncodedViewInput, TemporalEncoder
 from megatron.training import pretrain
 from megatron.training.argument_utils import gpt_config_from_args, pretrain_cfg_container_from_args
@@ -109,6 +111,7 @@ class Pretraining:
                 rank=rank,
                 size=size,
                 global_batch=self.data.cfg.global_batch_size,
+                micro_batch=self.micro_batch,
                 committed=(
                     (lambda: get_train_state().consumed_train_samples) if s == "train" else None
                 ),
@@ -118,55 +121,81 @@ class Pretraining:
         )
 
     def forward_step(self, iterator, model):
-        i = next(iterator)
-        x, q, t, plan = self.data.views(i)
-        if getattr(self, "audit_dir", None):
-            phase = "train" if model.training else "eval"
-            rank = torch.distributed.get_rank()
-            view_hash = hashlib.sha256()
-            for keys in (
-                plan.context.keys,
-                plan.teacher.keys,
-                plan.queries,
-                plan.prediction_rows,
-                plan.teacher_rows,
-            ):
-                view_hash.update(json_bytes(list(keys.shape)))
-                view_hash.update(keys.tobytes())
-            with (self.audit_dir / f"{phase}-rank-{rank}.jsonl").open(
-                "a", encoding="utf8"
-            ) as stream:
-                stream.write(
-                    json.dumps(
-                        {
-                            "window": self.data.ds.windows[i].window_id if i is not None else None,
-                            "view": view_hash.hexdigest(),
-                            "support": len(plan.prediction_rows),
-                            "cursor": get_train_state().consumed_train_samples,
-                        }
-                    )
-                    + "\n"
-                )
+        ids = next(iterator)
+        windows = ids if isinstance(ids, tuple) else (ids,)
         device = torch.device("cuda", torch.cuda.current_device())
-        a = Alignment.from_keys(
-            plan.queries, plan.teacher.keys, plan.prediction_rows, plan.teacher_rows
-        )
-        align = a.to(device)
-        pred, target = model(
-            EncodedViewInput.from_numpy(x, device),
-            torch.as_tensor(q, device=device),
-            EncodedViewInput.from_numpy(t, device),
-        )
+        xs, qs, ts, alignments = [], [], [], []
+        for i in windows:
+            x, q, t, plan = self.data.views(i)
+            xs.append(EncodedViewInput.from_numpy(x, device))
+            qs.append(torch.as_tensor(q, device=device))
+            ts.append(EncodedViewInput.from_numpy(t, device))
+            alignments.append(
+                Alignment.from_keys(
+                    plan.queries,
+                    plan.teacher.keys,
+                    plan.prediction_rows,
+                    plan.teacher_rows,
+                    pool_cells=self.data.policy.mode == "future",
+                )
+            )
+            if self.audit_dir:
+                self.record_view(i, plan, model.training)
+        if self.layout == "dense":
+            context, queries, teacher = xs[0], qs[0], ts[0]
+        else:
+            context = EncodedViewInput.concatenate(xs, self.layout)
+            queries = SegmentedTokens(torch.cat(qs), tuple(map(len, qs)), self.layout)
+            teacher = EncodedViewInput.concatenate(ts, self.layout)
+        # Individual window identities were validated before translating local rows to batch rows.
+        selections = ([], [], [])
+        p_offset = t_offset = eligible_offset = 0
+        for a, q, t in zip(alignments, qs, ts):
+            selections[0].append(a.predictions + p_offset)
+            selections[1].append(a.teachers + t_offset)
+            selections[2].append(a.inverse + eligible_offset)
+            p_offset += len(q)
+            t_offset += len(t.channel)
+            eligible_offset += len(a.predictions)
+        align = tuple(torch.as_tensor(np.concatenate(s), device=device) for s in selections)
+        pred, target = model(context, queries, teacher)
 
         def loss(output):
             total, count, reports = latent_loss_sum(output, target, align)
             if model.training:
                 reports["_samples_seen"] = torch.tensor(
-                    int(i is not None), device=device, dtype=torch.int64
+                    sum(i is not None for i in windows), device=device, dtype=torch.int64
                 )
             return total, count, reports
 
         return pred, loss
+
+    def record_view(self, i, plan, training):
+        """Record only stable source identities and indices for exact restart validation."""
+        phase = "train" if training else "eval"
+        rank = torch.distributed.get_rank()
+        view_hash = hashlib.sha256()
+        for keys in (
+            plan.context.keys,
+            plan.teacher.keys,
+            plan.queries,
+            plan.prediction_rows,
+            plan.teacher_rows,
+        ):
+            view_hash.update(json_bytes(list(keys.shape)))
+            view_hash.update(keys.tobytes())
+        with (self.audit_dir / f"{phase}-rank-{rank}.jsonl").open("a", encoding="utf8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "window": self.data.ds.windows[i].window_id if i is not None else None,
+                        "view": view_hash.hexdigest(),
+                        "support": len(plan.prediction_rows),
+                        "cursor": get_train_state().consumed_train_samples,
+                    }
+                )
+                + "\n"
+            )
 
 
 def launch(recipe, data, options, rest, *, callbacks):
@@ -229,13 +258,21 @@ def launch(recipe, data, options, rest, *, callbacks):
     args = parse_and_validate_args(
         args_defaults={"tokenizer_type": "NullTokenizer", "vocab_size": 1}
     )
+    recipe.layout = getattr(options, "layout", "dense")
+    recipe.micro_batch = args.micro_batch_size
+    if recipe.layout == "dense" and recipe.micro_batch != 1:
+        raise ValueError("dense single-window mode requires micro batch size one")
+    if recipe.layout != "dense":
+        data.contract["layout"] = {
+            "attention": recipe.layout,
+            "micro_batch_size": recipe.micro_batch,
+        }
     if (
         args.tensor_model_parallel_size,
         args.pipeline_model_parallel_size,
         args.context_parallel_size,
-        args.micro_batch_size,
         args.global_batch_size,
-    ) != (1, 1, 1, 1, cfg.global_batch_size):
+    ) != (1, 1, 1, cfg.global_batch_size):
         raise ValueError("dense temporal recipe requires TP1/PP1/CP1 and the configured batch")
     if any(
         getattr(args, n, False)
@@ -302,6 +339,7 @@ def launch(recipe, data, options, rest, *, callbacks):
 def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--audit-dir", type=Path)
+    parser.add_argument("--layout", choices=("dense", "padded", "thd", "auto"), default="dense")
     parser.add_argument("--run-config", type=Path, required=True)
     parser.add_argument("--data-manifest", type=Path, required=True)
     options, rest = parser.parse_known_args()
