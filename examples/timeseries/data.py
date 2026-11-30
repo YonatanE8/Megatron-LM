@@ -250,9 +250,10 @@ class TemporalDataset:
         self.channels = validate_registry(self.registry)
         self.normalizer = load("normalizer")
         self.splits = load("splits")
-        self.windows = [Window(**w) for w in load("windows")]
+        self.windows = [Window.from_mapping(w) for w in load("windows")]
         owners = _check_windows(self.windows, self.splits)
-        self.availability = _availability(load("availability"), owners, self.channels)
+        rows = load("availability") if "availability" in m else ()
+        self.availability = _availability(rows, owners, self.channels)
         self.records = {}
         offsets = [0]
         for rec in m["records"]:
