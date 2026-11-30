@@ -67,6 +67,13 @@ The neutral CSV importer currently holds the unsorted input in memory during can
 
 Run the offline tests with the real ZIP provisioned locally.
 
+A native waveform reader can supply one `WaveformBlock` per contiguous clock interval.
+Give each block its channel ID, first acquisition tick, integer period, first source sequence
+number and typed value, timing and flag arrays. NumPy memory maps are supported. Construct a
+`WaveformRecording((dataset_id, record_id), blocks, channels, nflags)` and call
+`recording.read(window, max_events=capacity)` to obtain the same `TemporalBatch` accepted
+by the view and patch functions. A gap between two blocks contributes no sample rows.
+
 ```sh
 MEGATRON_UCI_HOUSEHOLD_ZIP=/path/to/household.zip python -m pytest \
   --confcutdir=tests/unit_tests/temporal_jepa tests/unit_tests/temporal_jepa/test_data.py
