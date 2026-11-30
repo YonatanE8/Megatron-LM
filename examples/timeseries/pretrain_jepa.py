@@ -57,6 +57,7 @@ class Pretraining:
     """Own the example providers and keep checkpointed sample progress in TrainState."""
 
     metric = "latent_mae"
+    transfer_fields = staticmethod(share_fields)
     _features = ((torch.float32, 3), (torch.float32, 2), (torch.int64, 1), (torch.int64, 1))
     _wire = _features + ((torch.float32, 2),) + _features + ((torch.int64, 1),) * 3
 
@@ -183,7 +184,7 @@ class Pretraining:
                 )
                 if self.audit_dir and parallel_state.get_pipeline_model_parallel_rank() == 0:
                     self.record_view(i, plan, model.training)
-            fields = share_fields(fields, self._wire, group, device)
+            fields = self.transfer_fields(fields, self._wire, group, device)
             xs.append(EncodedViewInput(*fields[:4]))
             qs.append(fields[4])
             ts.append(EncodedViewInput(*fields[5:9]))

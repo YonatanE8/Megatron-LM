@@ -168,6 +168,10 @@ class RecipeData:
         batch = self.ds.read_window(index_or_first, evidence_end_us=end)
         if index is None:
             batch = TemporalBatch(batch.window, batch.events.select(slice(0, 0)))
+        return self.views_for_batch(batch)
+
+    def views_for_batch(self, batch):
+        """Construct identical features and alignment for any reader satisfying TemporalBatch."""
         v = make_views(batch, self.ds.channels, self.policy, seed=self.cfg.seed)
 
         def features(index):

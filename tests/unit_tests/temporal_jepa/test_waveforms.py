@@ -1,11 +1,16 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Independent per-sample oracle for block-native waveform reads."""
 
+import os
 from dataclasses import fields, replace
+from pathlib import Path
 
 import numpy as np
 import pytest
 
+from examples.timeseries.prepare import prepare_uci
+from examples.timeseries.runner import RecipeData, SmokeConfig
+from examples.timeseries.waveform_fixture import open_native, write_native
 from megatron.temporal_data.patches import PatchPolicy, index_patches
 from megatron.temporal_data.schema import COLUMN_TYPES, ChannelSpec, EventBatch, SchemaError, Window
 from megatron.temporal_data.waveforms import WaveformBlock, WaveformRecording
@@ -87,3 +92,20 @@ def test_bounded_waveform_matches_event_oracle(tmp_path):
     assert len(index.read(gap, max_events=0).events.value) == 0
     with pytest.raises(SchemaError, match="overlapping"):
         WaveformRecording(("fixture", "r"), [blocks[0], blocks[0]], channels, 1)
+
+
+def test_decimated_waveform_retains_source_sequence_steps(tmp_path):
+    archive = os.environ.get("MEGATRON_UCI_HOUSEHOLD_ZIP")
+    if not archive:
+        pytest.skip("provision the public UCI ZIP for the native reader round trip")
+    manifest = prepare_uci(Path(archive), tmp_path / "data", irregular=True)
+    native_dir = tmp_path / "native"
+    write_native(manifest, native_dir)
+    config = Path(__file__).resolve().parents[3] / "examples/timeseries/configs/smoke.yaml"
+    data = RecipeData(manifest, SmokeConfig.read(config))
+    native = open_native(native_dir, data)
+    for i, window in enumerate(data.ds.windows):
+        expected = data.ds[i].events
+        actual = native.read(window, max_events=65536).events
+        for f in fields(EventBatch):
+            np.testing.assert_array_equal(getattr(actual, f.name), getattr(expected, f.name))

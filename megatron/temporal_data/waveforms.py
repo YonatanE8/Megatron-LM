@@ -23,6 +23,7 @@ class WaveformBlock:
     available_time_known: np.ndarray
     flag_known: np.ndarray
     flag_value: np.ndarray
+    source_seq_step: int = 1
 
     def validate(self, nflags):
         n = len(self.value)
@@ -41,10 +42,13 @@ class WaveformBlock:
         start = int64(self.start_us, "start_us")
         period = int64(self.period_us, "period_us")
         first = int64(self.first_source_seq, "first_source_seq")
+        seq_step = int64(self.source_seq_step, "source_seq_step")
+        if seq_step <= 0:
+            raise SchemaError("waveform source sequence step must be positive")
         if period <= 0 or n == 0:
             raise SchemaError("waveform blocks require a positive period and at least one sample")
         int64(start + (n - 1) * period, "last acquisition")
-        int64(first + n - 1, "last source sequence")
+        int64(first + (n - 1) * seq_step, "last source sequence")
 
     @property
     def last_us(self):
@@ -99,7 +103,9 @@ class WaveformRecording:
             # Relative ticks span at most the checked window width, even for huge source epochs.
             step = np.arange(n, dtype=np.int64)
             arrays["event_time_us"][dst] = step * b.period_us + (b.start_us + lo * b.period_us)
-            arrays["source_seq"][dst] = step + (b.first_source_seq + lo)
+            arrays["source_seq"][dst] = step * b.source_seq_step + (
+                b.first_source_seq + lo * b.source_seq_step
+            )
             arrays["channel_id"][dst] = b.channel_id
             for name in (
                 "value",
