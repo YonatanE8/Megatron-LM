@@ -7,6 +7,7 @@ import torch.distributed as dist
 from torch.distributed.checkpoint import FileSystemReader
 
 from examples.timeseries.checkpoint import (
+    _validate_source_layout,
     complete_iteration,
     encoder_config,
     encoder_options,
@@ -72,3 +73,31 @@ def test_strict_backbone_options_reject_shape_compatible_mismatch(tmp_path):
     torch.save(payload, artifact)
     with pytest.raises(ValueError, match="version or keys"):
         load_encoder(artifact, model, feature_contract=features)
+
+
+def test_source_shards_must_cover_global_tensor_exactly_once():
+    weights = {"weight": torch.zeros(4, 2)}
+    spec = {
+        "shape": [4, 2],
+        "dtype": "torch.float32",
+        "chunks": [[[0, 0], [2, 2]], [[2, 0], [2, 2]]],
+    }
+    layout = {
+        "topology": {"dp": 1, "tensor_parallel": 2, "context_parallel": 1, "pipeline_parallel": 1},
+        "bindings": {
+            "weight": {
+                "key": "online.weight",
+                "offset": [0, 0],
+                "shape": [4, 2],
+                "dtype": "torch.float32",
+            }
+        },
+        "tensors": {"online.weight": spec},
+    }
+    _validate_source_layout(layout, weights, "online")
+    spec["chunks"][1][0][0] = 1
+    with pytest.raises(ValueError, match="overlapping"):
+        _validate_source_layout(layout, weights, "online")
+    spec["chunks"].pop()
+    with pytest.raises(ValueError, match="coverage"):
+        _validate_source_layout(layout, weights, "online")

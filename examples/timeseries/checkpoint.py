@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+from math import prod
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
@@ -130,25 +131,130 @@ def complete_iteration(root, *, require_teacher=False):
     return path
 
 
+def _source_layout(path, prefix, shards, weights, descriptor):
+    metadata = FileSystemReader(path).read_metadata().state_dict_metadata
+    inventory = {
+        name: {
+            "shape": list(entry.size),
+            "dtype": str(entry.properties.dtype),
+            "chunks": [[list(chunk.offsets), list(chunk.sizes)] for chunk in entry.chunks],
+        }
+        for name, entry in metadata.items()
+        if name.startswith(prefix) and hasattr(entry, "chunks")
+    }
+    bindings = {}
+    for name, value in weights.items():
+        if not isinstance(value, torch.Tensor):
+            continue
+        shard = shards.get(prefix + name)
+        if getattr(shard, "key", None) not in inventory:
+            # Transformer Engine serializes its non-parameter extra state as an object.
+            if name.endswith("_extra_state"):
+                continue
+            raise ValueError(f"missing DCP tensor metadata for {name}")
+        bindings[name] = {
+            "key": shard.key,
+            "shape": list(value.shape),
+            "dtype": str(value.dtype),
+            "offset": list(getattr(shard, "global_offset", ())),
+        }
+    topology = {
+        "dp": descriptor["dp"],
+        **{
+            k: descriptor["input"].get(k, 1)
+            for k in ("tensor_parallel", "pipeline_parallel", "context_parallel")
+        },
+    }
+    return {"topology": topology, "tensors": inventory, "bindings": bindings}
+
+
+def _validate_source_layout(layout, weights, source):
+    if (
+        set(layout) != {"topology", "tensors", "bindings"}
+        or set(layout["topology"])
+        != {"dp", "tensor_parallel", "pipeline_parallel", "context_parallel"}
+        or any(type(n) is not int or n < 1 for n in layout["topology"].values())
+    ):
+        raise ValueError("invalid encoder source topology")
+    bindings, tensors = layout["bindings"], layout["tensors"]
+    required = {
+        k
+        for k, v in weights.items()
+        if isinstance(v, torch.Tensor) and not k.endswith("_extra_state")
+    }
+    if not required <= bindings.keys() or set(bindings) - weights.keys() or not tensors:
+        raise ValueError("incomplete encoder shard bindings")
+    prefix = "online." if source == "online" else "target_ema."
+    for name, spec in tensors.items():
+        if not name.startswith(prefix):
+            raise ValueError("foreign tensor in encoder shard metadata")
+        shape, chunks = spec["shape"], spec["chunks"]
+        volume = 0
+        if any(type(n) is not int or n < 0 for n in shape) or not chunks:
+            raise ValueError("invalid encoder global shape")
+        for i, (offset, size) in enumerate(chunks):
+            if (
+                len(offset) != len(shape)
+                or len(size) != len(shape)
+                or any(
+                    type(o) is not int or type(n) is not int or o < 0 or n < 0 or o + n > g
+                    for o, n, g in zip(offset, size, shape)
+                )
+            ):
+                raise ValueError("encoder shard lies outside its global tensor")
+            if prod(size) and any(
+                prod(other_size)
+                and all(
+                    a < b + m and b < a + n for a, n, b, m in zip(offset, size, other, other_size)
+                )
+                for other, other_size in chunks[:i]
+            ):
+                raise ValueError("overlapping encoder shards")
+            volume += prod(size)
+        if volume != prod(shape):
+            raise ValueError("incomplete encoder shard coverage")
+    for name, binding in bindings.items():
+        value = weights[name]
+        spec = tensors.get(binding["key"])
+        if (
+            spec is None
+            or binding["shape"] != list(value.shape)
+            or binding["dtype"] != str(value.dtype)
+        ):
+            raise ValueError("incompatible encoder shard binding")
+        offset = binding["offset"]
+        if offset and (
+            len(offset) != len(spec["shape"])
+            or any(
+                type(o) is not int or o < 0 or o >= max(1, n) for o, n in zip(offset, spec["shape"])
+            )
+        ):
+            raise ValueError("invalid encoder shard binding offset")
+
+
 def load_encoder(artifact, model, *, feature_contract):
     """Load exactly the exported frontend and backbone into a new model."""
     payload = torch.load(artifact, map_location="cpu", weights_only=True)
     version = payload.get("version")
     expected = {"version", "source", "features", "encoder"}
-    if version == 2:
+    if version in (2, 3):
         expected.add("encoder_options")
-    if version not in (1, 2) or set(payload) != expected:
+    if version == 3:
+        expected.add("source_layout")
+    if version not in (1, 2, 3) or set(payload) != expected:
         raise ValueError("unknown encoder artifact version or keys")
     if payload["features"] != feature_contract or payload["source"] not in ("online", "ema"):
         raise ValueError("incompatible encoder features")
     options = (
         payload.get("encoder_options")
-        if version == 2
+        if version in (2, 3)
         else encoder_options(encoder_config(feature_contract))
     )
     if options != encoder_options(model.config):
         raise ValueError("incompatible encoder backbone options")
     weights = payload["encoder"]
+    if version == 3:
+        _validate_source_layout(payload["source_layout"], weights, payload["source"])
     if model.config.pipeline_model_parallel_size > 1:
         local_keys = {}
         for name in model.state_dict():
@@ -209,6 +315,7 @@ def export_encoder(checkpoint, destination, *, source="online"):
                 "non_homogeneous_layers": info["non_homogeneous_layers"],
             }
             shards = model.sharded_state_dict(prefix=prefix, metadata=meta)
+            layout = _source_layout(path, prefix, shards, model.state_dict(), info)
             loaded = dist_checkpointing.load(
                 {"encoder": shards}, str(path), strict="raise_unexpected"
             )
@@ -217,7 +324,8 @@ def export_encoder(checkpoint, destination, *, source="online"):
                 strict=True,
             )
             payload = {
-                "version": 2,
+                "version": 3,
+                "source_layout": layout,
                 "encoder_options": encoder_options(tc),
                 "source": source,
                 "features": feat,
@@ -226,6 +334,7 @@ def export_encoder(checkpoint, destination, *, source="online"):
                     for k, v in model.state_dict().items()
                 },
             }
+            _validate_source_layout(layout, payload["encoder"], source)
             with NamedTemporaryFile(dir=destination) as temp:
                 torch.save(payload, temp)
                 temp.flush()

@@ -41,6 +41,7 @@ def verify(checkpoint, manifest, online, ema):
     cfg = SmokeConfig(
         **features["geometry"],
         view=descriptor["input"].get("view_policy"),
+        attention_budget=descriptor["input"].get("attention_budget"),
         bucket_windows=descriptor["input"].get("bucket_windows", 1),
     )
     data = RecipeData(manifest, cfg)
