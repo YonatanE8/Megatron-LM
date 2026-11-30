@@ -134,3 +134,119 @@ test split for the final forecast metric. For a multirate replay, prepare the ir
 fixture and start a separate run with its manifest. FLOP estimates in the shared trainer
 use its language-model formula. Compare temporal workloads by measured observations and
 eligible queries per second.
+
+## Availability, split ownership and forecasting
+
+A version-one reader accepts additive window annotations. An omitted encounter ID is the
+empty string. Without an availability table, channel status is unknown. Two conflicting
+status intervals for the same issue time and source sequence are invalid wherever they
+overlap. For an entity split, a source can supply an `entity_groups` array in `splits.json`.
+Each entry gives `dataset_id`, `entity_id` and an opaque `group_id`. Windows in a supplied
+group must all belong to one split. The data owner supplies the groups.
+
+The default smoke configuration uses retrospective masking. To run prospective
+pretraining, add a `view` mapping to a copy of the smoke YAML. The following offsets
+are relative to the prediction origin, in integer microseconds. Both name channel 0
+and align with its four-minute cells.
+
+```yaml
+view:
+  mode: future
+  future_cells: [[0, 0], [240000000, 0]]
+  teacher_subpatch_cap: 1
+```
+
+A scheduled future cell reaches the predictor even when its eventual value is missing.
+Only observations and revisions available at the origin can enter the student. The
+teacher reads the scheduled evidence horizon within the split. Patches in an overlapping
+derivation family are withheld together. To prepare views on separate CPU processes,
+pass `--view-workers 2` to pretraining. The default is synchronous. Prefetch operates
+on immutable window indices and recovery uses the committed real-window count.
+
+The `momentum` field accepts a constant or
+`{version: 1, start: 0.99, end: 0.999, updates: 1000}`. The linear schedule starts at
+successful update zero, reaches its endpoint after the specified number of updates and
+then holds it. Globally empty or overflowed steps preserve the EMA update counter.
+
+## Execution profiles
+
+| Mode | Pretraining options and constraints |
+| --- | --- |
+| Dense | `--layout dense` is the single-window reference. The global batch must divide evenly across the data lanes and microbatches. |
+| Padded or packed | Use `--layout padded` or `--layout thd` with `--micro-batch-size 2 --bf16 --attention-backend fused`. Context, teacher and predictor have separate document boundaries. `thd` requires a supported native half-precision kernel. |
+| Tensor and sequence parallel | Add `--tensor-model-parallel-size 2` and optionally `--sequence-parallel`. Features and indices retain their separate wire types. |
+| Distributed optimizer | Add `--use-distributed-optimizer --bf16`. Use synchronous parameter gathering for this example. `--dist-ckpt-optim-fully-reshardable` records parameter-addressable moments for topology comparisons. |
+| Fixed pipeline | Use `--pipeline-model-parallel-size 2`, TP1, CP1, noninterleaved dense windows and an even encoder depth. The predictor and supervised head are last-stage modules. |
+| Fixed context | Use `--context-parallel-size 2 --bf16 --attention-backend fused`, TP1, PP1 and dense single-window input. Teacher evidence and query ownership are resolved separately. CP rank zero owns each sequence-level label. |
+| Supervised fitting | Single-window sequence, token and forecast heads accept a fresh output dimension. The public example fits its five-minute forecast. Standalone supervised encoder imports use TP1. CP token-local heads require an explicit owner map and are outside this example. |
+
+Keep the checkpoint topology when doing an exact restart. The exporter reconstructs full
+encoder weights in an isolated, one-rank process group. A version-two artifact binds its
+feature and normalization metadata to backbone options including activation, normalization
+and attention dimensions. The loader also reads original v1 smoke artifacts with the
+original default backbone settings. Compare both exports with the distributed checkpoint
+on all validation windows as follows.
+
+```bash
+python -m examples.timeseries.checkpoint export-encoder --checkpoint "$run_dir/control" \
+  --source ema --output "$run_dir/ema"
+python -m examples.timeseries.verify_embeddings --checkpoint "$run_dir/control" \
+  --manifest "$data/manifest.json" --online "$run_dir/encoder" --ema "$run_dir/ema" \
+  --output "$run_dir/validation-latents.json"
+```
+
+The report includes checkpoint-to-artifact embedding errors, validation MAE for both the
+predictor and a training-target median baseline, feature variance and covariance
+participation ratio. For a supported asynchronous `torch_dist` save use
+`--async-save --use-persistent-ckpt-worker`, wait for the writer to finish and verify the
+durable generation before loading it in a new process.
+
+## Reproduce performance and functional checks
+
+Start from one pinned device for a layout pair. Each command uses the normal Megatron
+optimizer. Use fresh output filenames. Run five matched pairs for `high` and `low`,
+alternating the layout order for each pair and keeping its device and seed fixed.
+
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node=1 \
+  -m examples.timeseries.benchmark --profile high --layout padded \
+  --output "$run_dir/high-pair-0-padded.json"
+python -m torch.distributed.run --standalone --nproc-per-node=1 \
+  -m examples.timeseries.benchmark --profile high --layout thd \
+  --output "$run_dir/high-pair-0-thd.json"
+python -m examples.timeseries.compare_benchmarks "$run_dir" --profile high
+```
+
+Each repeat defaults to 20 warmup updates and 100 measured updates. The summaries verify
+matching capture hashes and eligible counts before reporting throughput and peak memory.
+The storage profile runs separately. Prepare the irregular public fixture and its native
+representation, then run both readers through the same optimizer.
+
+```bash
+irregular=/tmp/power-multirate
+python -m examples.timeseries.waveform_fixture --manifest "$irregular/manifest.json" \
+  --output "$run_dir/native"
+for reader in events waveform; do
+  python -m torch.distributed.run --standalone --nproc-per-node=2 \
+    -m examples.timeseries.profile_source --source-profile "$reader" \
+    --run-config examples/timeseries/configs/smoke.yaml --data-manifest "$irregular/manifest.json" \
+    --native-dir "$run_dir/native" --output-dir "$run_dir/profile-$reader" --train-iters 4
+done
+```
+
+Each rank records source and feature hashes, transfer time, process peak RSS and logical
+payload bytes. On Linux the kernel's process block-read counter includes page-cache
+effects. The reader verifies the backing files when it opens the recording. Compare
+window IDs and both hashes before interpreting timing differences.
+
+The four-GPU functional case lives in
+`tests/functional_tests/test_cases/temporal_jepa/pretrain_dense/`. Its GB300 recipe runs
+the standard functional shell harness and checks all eight integer supervision counts.
+Provide the original ZIP as `uci-household.zip` in `MEGATRON_UCI_CACHE` (default
+`/opt/data`). The empty-update, replay and parallel-parity cases in the same directory
+exercise the optimizer, rerun state machine and distributed checkpoint readers directly.
+
+For rollback, retain each immutable input and complete checkpoint directory. Use the
+corresponding earlier code revision and run directory together. For a layout regression,
+start a separate dense run. Loading an incompatible data contract or changing the
+checkpoint tracker to point at an unfinished generation fails strict recovery.
