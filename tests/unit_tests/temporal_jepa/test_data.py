@@ -235,3 +235,25 @@ def test_additive_minor_fields_and_optional_availability(tmp_path):
     np.testing.assert_array_equal(data[0].events.value, [2.5, 0, 0])
     with pytest.raises(SchemaError, match="missing window field origin_us"):
         Window.from_mapping({k: v for k, v in windows[0].items() if k != "origin_us"})
+
+
+def test_supplied_split_groups_and_ambiguous_availability(tmp_path):
+    src = source_dir(tmp_path / "src")
+    (src / "splits.json").write_text(
+        json.dumps(
+            {
+                "mode": "entity",
+                "entity_groups": [
+                    {"dataset_id": "d", "entity_id": name, "group_id": "public-group"}
+                    for name in ("a", "b")
+                ],
+            }
+        )
+    )
+    with pytest.raises(SchemaError, match="entity crosses splits"):
+        prepare_events(src, tmp_path / "alias")
+    (src / "splits.json").write_text('{"mode":"entity"}')
+    with (src / "availability.csv").open("a") as f:
+        f.write("d,r,2,5,15,unavailable,110,0\n")
+    with pytest.raises(SchemaError, match="overlapping availability"):
+        prepare_events(src, tmp_path / "ambiguous")
