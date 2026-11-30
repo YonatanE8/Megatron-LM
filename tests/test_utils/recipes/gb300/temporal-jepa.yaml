@@ -1,0 +1,33 @@
+type: basic
+format_version: 1
+maintainers: [YonatanE8]
+loggers: [stdout]
+spec:
+  name: "{test_case}_{environment}_{platforms}"
+  model: temporal_jepa
+  build: mcore-pyt-{environment}
+  nodes: 1
+  gpus: 4
+  n_repeat: 1
+  platforms: dgx_gb300
+  time_limit: 1200
+  script: |-
+    set -euo pipefail
+    cd /opt/megatron-lm
+    export GPUS_PER_NODE={gpus}
+    export PYTHONPATH="$(pwd):${{PYTHONPATH:-}}"
+    case_dir="tests/functional_tests/test_cases/{model}/{test_case}"
+    bash tests/functional_tests/shell_test_utils/run_ci_test.sh \
+      "TRAINING_SCRIPT_PATH=examples/timeseries/pretrain_jepa.py" \
+      "TRAINING_PARAMS_PATH=$case_dir/model_config.yaml" \
+      "GOLDEN_VALUES_PATH=$case_dir/golden_values_{environment}_{platforms}.json" \
+      "DATA_PATH=${{MEGATRON_UCI_CACHE:-/opt/data}}" "DATA_CACHE_PATH={assets_dir}/cache" \
+      "OUTPUT_PATH={assets_dir}" "TENSORBOARD_PATH={assets_dir}/tensorboard" \
+      "CHECKPOINT_SAVE_PATH={artifacts_dir}/checkpoints" "CHECKPOINT_LOAD_PATH={assets_dir}/empty" \
+      "N_REPEAT={n_repeat}" "ENABLE_LIGHTWEIGHT_MODE=false"
+products:
+  - test_case: [pretrain_dense]
+    products:
+      - environment: [dev]
+        scope: [mr-github]
+        platforms: [dgx_gb300]

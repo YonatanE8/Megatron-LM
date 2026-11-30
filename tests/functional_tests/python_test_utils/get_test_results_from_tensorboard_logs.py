@@ -48,6 +48,7 @@ def collect_train_test_metrics(
             "mem-allocated-bytes",
             "mem-max-allocated-bytes",
             "lm loss",
+            "latent_mae-count",
             "num-zeros",
             "mtp_1 loss",
             "mtp_2 loss",

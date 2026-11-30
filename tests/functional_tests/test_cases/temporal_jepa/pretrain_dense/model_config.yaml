@@ -1,0 +1,20 @@
+TEST_TYPE: regular
+LAUNCHER: torchrun
+ENV_VARS:
+  CUDA_DEVICE_MAX_CONNECTIONS: 1
+  NVTE_ALLOW_NONDETERMINISTIC_ALGO: 0
+  NVIDIA_TF32_OVERRIDE: 0
+  NCCL_ALGO: Ring
+  CUBLAS_WORKSPACE_CONFIG: :4096:8
+BEFORE_SCRIPT: >-
+  python -m examples.timeseries.prepare --source-format uci-household
+  --source "$DATA_PATH/uci-household.zip" --output "$DATA_CACHE_PATH/power"
+MODEL_ARGS:
+  --run-config: examples/timeseries/configs/smoke.yaml
+  --data-manifest: ${DATA_CACHE_PATH}/power/manifest.json
+  --train-iters: 8
+  --save: ${CHECKPOINT_SAVE_PATH}
+  --tensorboard-dir: ${TENSORBOARD_PATH}
+  --tensorboard-log-interval: 1
+METRICS:
+  - latent_mae-count
