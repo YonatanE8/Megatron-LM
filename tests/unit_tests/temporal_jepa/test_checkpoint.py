@@ -6,7 +6,12 @@ import torch
 import torch.distributed as dist
 from torch.distributed.checkpoint import FileSystemReader
 
-from examples.timeseries.checkpoint import complete_iteration
+from examples.timeseries.checkpoint import (
+    complete_iteration,
+    encoder_config,
+    encoder_options,
+    load_encoder,
+)
 from megatron.core import dist_checkpointing
 from megatron.core.dist_checkpointing import ShardedTensor
 from tests.unit_tests.test_utilities import Utils
@@ -44,3 +49,23 @@ def test_durable_tracker_rejects_partial_generation(tmp_path_dist_ckpt, run_conf
             complete_iteration(root)
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_strict_backbone_options_reject_shape_compatible_mismatch(tmp_path):
+    features = {"geometry": {"layers": 1, "width": 4, "heads": 1}}
+    model = torch.nn.Linear(4, 4)
+    model.config = encoder_config(features)
+    artifact = tmp_path / "encoder.pt"
+    payload = {"version": 1, "features": features, "encoder": model.state_dict(), "source": "ema"}
+    torch.save(payload, artifact)
+    load_encoder(artifact, model, feature_contract=features)
+    payload.update(version=2, encoder_options=encoder_options(model.config))
+    torch.save(payload, artifact)
+    load_encoder(artifact, model, feature_contract=features)
+    model.config.layernorm_epsilon *= 2
+    with pytest.raises(ValueError, match="backbone options"):
+        load_encoder(artifact, model, feature_contract=features)
+    payload["predictor"] = model.state_dict()
+    torch.save(payload, artifact)
+    with pytest.raises(ValueError, match="version or keys"):
+        load_encoder(artifact, model, feature_contract=features)

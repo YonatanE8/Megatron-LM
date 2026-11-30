@@ -20,6 +20,66 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 
+def encoder_options(config):
+    """Serialize forward semantics that cannot all be inferred from tensor shapes."""
+    options = {
+        k: getattr(config, k)
+        for k in (
+            "num_layers",
+            "hidden_size",
+            "num_attention_heads",
+            "num_query_groups",
+            "kv_channels",
+            "ffn_hidden_size",
+            "layernorm_epsilon",
+            "add_bias_linear",
+            "normalization",
+            "gated_linear_unit",
+            "qk_layernorm",
+            "qk_l2_norm",
+            "add_qkv_bias",
+            "layernorm_zero_centered_gamma",
+            "apply_residual_connection_post_layernorm",
+            "softmax_type",
+        )
+    }
+    options["activation"] = config.activation_func.__name__
+    if options["activation"] not in ("gelu", "silu", "relu"):
+        raise ValueError("unsupported activation for portable encoder export")
+    return options
+
+
+def encoder_config(features, descriptor=None):
+    """Rebuild canonical dense topology and upgrade the original v1 smoke descriptor."""
+    cfg = features["geometry"]
+    info = descriptor or {}
+    options = dict(info.get("encoder_options", {}))
+    if not options:
+        options.update(
+            num_layers=cfg["layers"], hidden_size=cfg["width"], num_attention_heads=cfg["heads"]
+        )
+        for key in (
+            "ffn_hidden_size",
+            "layernorm_epsilon",
+            "add_bias_linear",
+            "normalization",
+            "gated_linear_unit",
+        ):
+            if key in info:
+                options[key] = info[key]
+    activation = options.pop("activation", "gelu")
+    funcs = {
+        "gelu": torch.nn.functional.gelu,
+        "silu": torch.nn.functional.silu,
+        "relu": torch.nn.functional.relu,
+    }
+    if activation not in funcs:
+        raise ValueError("unsupported encoder activation in checkpoint")
+    return TransformerConfig(
+        **options, activation_func=funcs[activation], attention_dropout=0.0, hidden_dropout=0.0
+    )
+
+
 def publish_descriptor(root, descriptor):
     """Bind the run directory to its one immutable input and model contract."""
     root = Path(root)
@@ -59,10 +119,21 @@ def complete_iteration(root):
 def load_encoder(artifact, model, *, feature_contract):
     """Load exactly the exported frontend and backbone into a new model."""
     payload = torch.load(artifact, map_location="cpu", weights_only=True)
-    if set(payload) != {"version", "source", "features", "encoder"} or payload["version"] != 1:
+    version = payload.get("version")
+    expected = {"version", "source", "features", "encoder"}
+    if version == 2:
+        expected.add("encoder_options")
+    if version not in (1, 2) or set(payload) != expected:
         raise ValueError("unknown encoder artifact version or keys")
     if payload["features"] != feature_contract or payload["source"] not in ("online", "ema"):
         raise ValueError("incompatible encoder features")
+    options = (
+        payload.get("encoder_options")
+        if version == 2
+        else encoder_options(encoder_config(feature_contract))
+    )
+    if options != encoder_options(model.config):
+        raise ValueError("incompatible encoder backbone options")
     weights = payload["encoder"]
     if model.config.pipeline_model_parallel_size > 1:
         local_keys = {}
@@ -106,18 +177,7 @@ def export_encoder(checkpoint, destination, *, source="online"):
             parallel_state.initialize_model_parallel()
             model_parallel_cuda_manual_seed(cfg["seed"])
             pg = ProcessGroupCollection.use_mpu_process_groups()
-            tc = TransformerConfig(
-                num_layers=cfg["layers"],
-                hidden_size=cfg["width"],
-                num_attention_heads=cfg["heads"],
-                attention_dropout=0.0,
-                hidden_dropout=0.0,
-                layernorm_epsilon=info["layernorm_epsilon"],
-                add_bias_linear=info["add_bias_linear"],
-                normalization=info["normalization"],
-                gated_linear_unit=info["gated_linear_unit"],
-                ffn_hidden_size=info["ffn_hidden_size"],
-            )
+            tc = encoder_config(feat, info)
             registry = feat["registry"]
             model = TemporalEncoder(
                 tc,
@@ -141,7 +201,8 @@ def export_encoder(checkpoint, destination, *, source="online"):
                 strict=True,
             )
             payload = {
-                "version": 1,
+                "version": 2,
+                "encoder_options": encoder_options(tc),
                 "source": source,
                 "features": feat,
                 "encoder": {

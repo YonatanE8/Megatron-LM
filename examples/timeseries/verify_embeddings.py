@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from examples.timeseries.checkpoint import complete_iteration, load_encoder
+from examples.timeseries.checkpoint import complete_iteration, encoder_config, load_encoder
 from examples.timeseries.pretrain_jepa import Pretraining, make_encoder
 from examples.timeseries.runner import RecipeData, SmokeConfig
 from megatron.core import dist_checkpointing, parallel_state
@@ -18,7 +18,6 @@ from megatron.core.models.jepa.loss import Alignment, latent_loss_sum, represent
 from megatron.core.models.timeseries.encoder import EncodedViewInput
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.transformer_config import TransformerConfig
 
 
 def dispersion(rows):
@@ -46,23 +45,7 @@ def verify(checkpoint, manifest, online, ema):
     ):
         raise ValueError("data or feature contract differs from the checkpoint")
     pg = ProcessGroupCollection.use_mpu_process_groups()
-    config = TransformerConfig(
-        num_layers=cfg.layers,
-        hidden_size=cfg.width,
-        num_attention_heads=cfg.heads,
-        hidden_dropout=0.0,
-        attention_dropout=0.0,
-        **{
-            k: descriptor[k]
-            for k in (
-                "normalization",
-                "layernorm_epsilon",
-                "add_bias_linear",
-                "gated_linear_unit",
-                "ffn_hidden_size",
-            )
-        },
-    )
+    config = encoder_config(features, descriptor)
     original = Pretraining(data).model_provider(config=config, pg_collection=pg).cuda().eval()
     # Load the three pretraining modules directly from the distributed checkpoint.
     metadata = {

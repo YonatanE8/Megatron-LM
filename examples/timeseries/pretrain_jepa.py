@@ -13,7 +13,12 @@ from pathlib import Path
 import torch
 
 from examples.timeseries.callbacks import MomentumCallback
-from examples.timeseries.checkpoint import complete_iteration, publish_descriptor
+from examples.timeseries.checkpoint import (
+    complete_iteration,
+    encoder_config,
+    encoder_options,
+    publish_descriptor,
+)
 from examples.timeseries.data import json_bytes
 from examples.timeseries.runner import RecipeData, SmokeConfig, WindowSchedule
 from examples.timeseries.transport import share_fields
@@ -386,6 +391,8 @@ def launch(recipe, data, options, rest, *, callbacks):
         "ffn_hidden_size": tc.ffn_hidden_size,
         "non_homogeneous_layers": tc.hetereogenous_dist_checkpoint,
     }
+    if encoder_options(tc) != encoder_options(encoder_config(feat, descriptor)):
+        descriptor["encoder_options"] = encoder_options(tc)
     if args.load:
         complete_iteration(args.load)
         expected = json_bytes(descriptor)
