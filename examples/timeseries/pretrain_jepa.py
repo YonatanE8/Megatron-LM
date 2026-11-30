@@ -20,6 +20,7 @@ from examples.timeseries.transport import share_fields
 from megatron.core import parallel_state
 from megatron.core.enums import ModelType
 from megatron.core.models.bert.bert_layer_specs import get_bert_layer_with_transformer_engine_spec
+from megatron.core.models.jepa.context import ContextJointEmbeddingModel, align_context_targets
 from megatron.core.models.jepa.loss import Alignment, latent_loss_sum
 from megatron.core.models.jepa.model import JointEmbeddingModel, Predictor
 from megatron.core.models.jepa.packing import SegmentedTokens
@@ -98,6 +99,8 @@ class Pretraining:
             if pipelined
             else JointEmbeddingModel
         )
+        if pg_collection.cp.size() > 1:
+            factory = ContextJointEmbeddingModel
         model = factory(
             config,
             partial(
@@ -150,6 +153,9 @@ class Pretraining:
         device = torch.device("cuda", torch.cuda.current_device())
         xs, qs, ts, alignments = [], [], [], []
         group = parallel_state.get_tensor_model_parallel_group()
+        cp = parallel_state.get_context_parallel_group()
+        if cp.size() > 1:
+            group = cp
         for i in windows:
             fields = None
             if group.rank() == 0:
@@ -200,6 +206,10 @@ class Pretraining:
             eligible_offset += len(predictions)
         align = tuple(torch.cat(s) for s in selections)
         pred, target = model(context, queries, teacher)
+        if cp.size() > 1:
+            target, align = align_context_targets(
+                target, align, len(context.channel), len(queries), len(teacher.channel), cp
+            )
 
         def loss(output):
             total, count, reports = latent_loss_sum(output, target, align)
@@ -306,8 +316,21 @@ def launch(recipe, data, options, rest, *, callbacks):
             "attention": recipe.layout,
             "micro_batch_size": recipe.micro_batch,
         }
-    if args.context_parallel_size != 1 or args.global_batch_size != cfg.global_batch_size:
-        raise ValueError("temporal pretraining requires CP1 and the configured global batch")
+    if args.global_batch_size != cfg.global_batch_size:
+        raise ValueError("temporal training requires the configured global batch")
+    if args.context_parallel_size > 1:
+        if (
+            args.context_parallel_size != 2
+            or args.pipeline_model_parallel_size != 1
+            or args.tensor_model_parallel_size != 1
+            or recipe.layout != "dense"
+            or not args.bf16
+            or getattr(args.attention_backend, "name", args.attention_backend) != "fused"
+        ):
+            raise ValueError(
+                "fixed CP2 requires TP1/PP1, BF16 fused attention and one window per microbatch"
+            )
+        data.contract["context_parallel"] = 2
     if args.pipeline_model_parallel_size != 1:
         if (
             args.pipeline_model_parallel_size != 2

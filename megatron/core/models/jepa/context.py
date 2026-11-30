@@ -1,0 +1,149 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Fixed context-parallel layouts and sparse transport for one independent temporal window."""
+
+from dataclasses import replace
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+from megatron.core.models.jepa.model import JointEmbeddingModel
+from megatron.core.models.multimodal.context_parallel import gather_from_context_parallel_ranks
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.tensor_parallel.mappings import all_to_all
+from megatron.core.utils import tex
+
+
+class ContextLayout:
+    """TE's two-chunk zigzag partition with separate logical/physical lengths and row owners."""
+
+    def __init__(self, rows, group, device):
+        self.rows, self.group, self.device = rows, group, device
+        size = group.size()
+        effective = max(1, rows)
+        chunk = (effective + 2 * size - 1) // (2 * size)
+        self.physical = chunk * 2 * size
+        if rows < 0 or self.physical >= 2**31:
+            raise ValueError("context-parallel stream exceeds int32 boundaries")
+        logical = torch.tensor([0, effective], dtype=torch.int32, device=device)
+        physical = torch.tensor([0, self.physical], dtype=torch.int32, device=device)
+        self.params = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=logical,
+            cu_seqlens_kv=logical,
+            cu_seqlens_q_padded=physical,
+            cu_seqlens_kv_padded=physical,
+            max_seqlen_q=self.physical,
+            max_seqlen_kv=self.physical,
+            pad_between_seqs=self.physical != effective,
+        )
+        self.indices = tex.thd_get_partitioned_indices(physical, self.physical, size, group.rank())
+        # Metadata for sparse exchanges is known before attention and has no hidden dimension.
+        indices = np.arange(rows, dtype=np.int64)
+        chunks = indices // chunk
+        self.owner = np.minimum(chunks, 2 * size - 1 - chunks)
+        self.local = indices % chunk + (chunks >= size) * chunk
+        self.local_capacity = 2 * chunk
+
+    def index(self, values):
+        """Gather raw features using the same TE partition indices consumed by attention."""
+        shape = (self.physical - self.rows, *values.shape[1:])
+        return torch.cat((values, values.new_zeros(shape)), dim=0).index_select(0, self.indices)
+
+    def view(self, features):
+        return replace(
+            features,
+            **{
+                name: self.index(getattr(features, name))
+                for name in ("slots", "geometry", "channel", "modality")
+            },
+            context_layout=self,
+        )
+
+    def run(self, block, local):
+        return block(
+            local[:, None, :].contiguous(), attention_mask=None, packed_seq_params=self.params
+        )[:, 0]
+
+    def long(self, rows):
+        return torch.as_tensor(rows, device=self.device, dtype=torch.long)
+
+
+def route_rows(values, source, source_rows, destination, destination_rows):
+    """Exchange only requested rows. Backward sums all uses of a repeated source index."""
+    src, dst = np.asarray(source_rows, dtype=np.int64), np.asarray(destination_rows, dtype=np.int64)
+    if (
+        src.ndim != 1
+        or src.shape != dst.shape
+        or np.any(src < 0)
+        or np.any(src >= source.rows)
+        or np.any(dst < 0)
+        or np.any(dst >= destination.rows)
+    ):
+        raise ValueError("invalid sparse context-parallel row correspondence")
+    group = source.group
+    if destination.group is not group:
+        raise ValueError("sparse row layouts must use the same context-parallel group")
+    rank, size = group.rank(), group.size()
+    send = [
+        np.flatnonzero((source.owner[src] == rank) & (destination.owner[dst] == p))
+        for p in range(size)
+    ]
+    receive = [
+        np.flatnonzero((source.owner[src] == p) & (destination.owner[dst] == rank))
+        for p in range(size)
+    ]
+    outgoing = values.index_select(0, source.long(source.local[src[np.concatenate(send)]]))
+    incoming = all_to_all(group, outgoing, list(map(len, receive)), list(map(len, send)))
+    return incoming.index_select(0, source.long(np.argsort(np.concatenate(receive))))
+
+
+def pool_context(rows, layout):
+    """Pool only semantic rows in FP32 and return gradients from the unique sequence-label owner."""
+    local = layout.local[layout.owner == layout.group.rank()]
+    selected = rows.index_select(0, layout.long(local))
+    sums = selected.float().sum(0)[None, None, :]
+    combined = gather_from_context_parallel_ranks(sums, 0, cp_group=layout.group).sum(dim=1)
+    count = torch.tensor(len(local), dtype=torch.int64, device=rows.device)
+    dist.all_reduce(count, group=layout.group)
+    return combined / count.clamp_min(1)
+
+
+class ContextJointEmbeddingModel(JointEmbeddingModel):
+    """Predict on query owners after moving student rows to the independently partitioned predictor."""
+
+    def forward(self, context, queries, teacher):
+        group, device = self.pg_collection.cp, queries.device
+        c = ContextLayout(len(context.channel), group, device)
+        t = ContextLayout(len(teacher.channel), group, device)
+        p = ContextLayout(c.rows + len(queries), group, device)
+        student = self.online(c.view(context))
+        shadow = self.target(t.view(teacher))
+        ctx_rows = np.arange(c.rows)
+        routed = route_rows(self.predictor.context(student), c, ctx_rows, p, ctx_rows)
+        c_local = p.local[: c.rows][p.owner[: c.rows] == group.rank()]
+        q_ids = np.flatnonzero(p.owner[c.rows :] == group.rank())
+        q_local = p.local[c.rows + q_ids]
+        q = self.predictor.query(
+            queries.index_select(0, p.long(q_ids)).to(self.predictor.query.weight.dtype)
+        )
+        stream = q.new_zeros(p.local_capacity, q.shape[-1]).index_copy(0, p.long(c_local), routed)
+        stream = stream.index_copy(0, p.long(q_local), q)
+        output = p.run(self.predictor.block, stream)
+        return self.predictor.output(output.index_select(0, p.long(q_local))), shadow
+
+
+def align_context_targets(teacher, alignment, context_count, query_count, teacher_count, group):
+    """Join eligible teacher rows to prediction owners after all scheduled queries have run."""
+    p = ContextLayout(context_count + query_count, group, teacher.device)
+    t = ContextLayout(teacher_count, group, teacher.device)
+    predictions, teachers, owners = (v.detach().cpu().numpy() for v in alignment)
+    scheduled = context_count + predictions
+    destinations = scheduled[owners]
+    matched = route_rows(teacher.detach(), t, teachers, p, destinations)
+    owned = p.owner[scheduled] == group.rank()
+    local_q = np.flatnonzero(p.owner[context_count:] == group.rank())
+    p_idx = np.searchsorted(local_q, predictions[owned])
+    inverse = np.searchsorted(np.flatnonzero(owned), owners[p.owner[destinations] == group.rank()])
+    indices = p.long(p_idx), p.long(np.arange(len(inverse))), p.long(inverse)
+    return matched, indices

@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from megatron.core.models.jepa.context import ContextLayout, pool_context
 from megatron.core.models.jepa.pipeline import envelope, received
 from megatron.core.transformer.module import MegatronModule
 
@@ -43,6 +44,13 @@ class TemporalHead(MegatronModule):
             raise ValueError("dense supervised head expects PP1")
 
     def forward(self, prefix, query_channels=None, horizons=None, token_rows=None):
+        cp = getattr(self.pg_collection, "cp", None)
+        layout = None
+        if cp is not None and cp.size() > 1:
+            if self.granularity == "token":
+                raise ValueError("time-local CP heads require an explicit query owner map")
+            layout = ContextLayout(len(prefix.channel), cp, prefix.channel.device)
+            prefix = layout.view(prefix)
         with torch.set_grad_enabled(torch.is_grad_enabled() and not self.frozen):
             h = self.encoder(prefix)
             channel = (
@@ -50,7 +58,11 @@ class TemporalHead(MegatronModule):
                 if self.granularity == "forecast"
                 else None
             )
-        pooled = h.float().sum(0, keepdim=True) / max(1, len(h))
+        pooled = (
+            pool_context(h, layout)
+            if layout is not None
+            else h.float().sum(0, keepdim=True) / max(1, len(h))
+        )
         if self.granularity == "forecast":
             x = torch.cat((pooled.expand(len(channel), -1), channel, horizons), dim=-1)
         elif self.granularity == "token":

@@ -21,6 +21,7 @@ class EncodedViewInput:
     modality: torch.Tensor
     lengths: tuple[int, ...] | None = None
     layout: str = "padded"
+    context_layout: object = None
 
     @classmethod
     def from_numpy(cls, features, device):
@@ -97,6 +98,8 @@ class TemporalEncoder(MegatronModule):
 
     def forward(self, view):
         x = self.embedding(view) if self.embedding is not None else view
+        if isinstance(view, EncodedViewInput) and view.context_layout is not None:
+            return view.context_layout.run(self.block, x)
         if isinstance(view, EncodedViewInput) and view.lengths is not None:
             stream = SegmentedTokens(x, view.lengths, view.layout)
             return SegmentedTokens(stream.transform(self.block), stream.lengths, stream.layout)

@@ -14,6 +14,7 @@ from examples.timeseries.checkpoint import load_encoder
 from examples.timeseries.data import digest
 from examples.timeseries.pretrain_jepa import Pretraining, launch, make_encoder
 from examples.timeseries.runner import RecipeData, SmokeConfig
+from megatron.core import parallel_state
 from megatron.core.models.timeseries.encoder import EncodedViewInput
 from megatron.core.models.timeseries.heads import (
     PipelineTemporalHead,
@@ -148,7 +149,12 @@ class Fitting(Pretraining):
             ):
                 raise ValueError(f"incorrect forecast label join for {w.window_id}")
             valid = torch.tensor(
-                [i is not None and len(idx.keys) > 0 and label["label_valid"]],
+                [
+                    parallel_state.get_context_parallel_rank() == 0
+                    and i is not None
+                    and len(idx.keys) > 0
+                    and label["label_valid"]
+                ],
                 dtype=torch.bool,
                 device=device,
             )
