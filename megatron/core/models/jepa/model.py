@@ -25,6 +25,7 @@ class Predictor(MegatronModule):
         self.output = nn.Linear(config.hidden_size, encoder_width)
 
     def forward(self, context, queries):
+        """Predict a latent for every query alongside its own window context."""
         if isinstance(context, SegmentedTokens):
             if not isinstance(queries, SegmentedTokens) or context.layout != queries.layout:
                 raise ValueError("context and queries require matching attention layouts")
@@ -151,19 +152,23 @@ class JointEmbeddingModel(MegatronModule):
         self.committed_updates.add_(1)
 
     def encode(self, view):
+        """Encode admissible evidence with the trainable student."""
         return self.online(view)
 
     def predict(self, context, queries):
+        """Map encoded context and public query coordinates to latent predictions."""
         return self.predictor(context, queries)
 
     @torch.no_grad()
     def target(self, view):
+        """Evaluate the FP32 EMA teacher in the online encoder compute dtype."""
         # The registered target is the sole checkpoint copy. Cast only the forward values.
         named = dict(self.online.named_parameters())
         weights = {n: t.to(named[n].dtype) for n, t in self.target_ema.named_parameters()}
         return functional_call(self.target_ema, weights, (view,))
 
     def forward(self, context, queries, teacher):
+        """Return scheduled predictions and detached teacher rows to the sparse objective."""
         pred = self.predict(self.encode(context), queries)
         target = self.target(teacher)
         return pred, target.values if isinstance(target, SegmentedTokens) else target

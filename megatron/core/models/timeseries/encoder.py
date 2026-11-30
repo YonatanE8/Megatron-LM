@@ -58,6 +58,7 @@ class TemporalPatchEmbedding(nn.Module):
         self.norm = nn.LayerNorm(hidden)
 
     def forward(self, view):
+        """Project ordered observation slots, time geometry and channel identity."""
         dtype = self.geometry.weight.dtype
         return self.norm(
             self.slots(view.slots.flatten(1).to(dtype))
@@ -97,6 +98,7 @@ class TemporalEncoder(MegatronModule):
         )
 
     def forward(self, view):
+        """Encode a compact window or independently delimited window segments."""
         x = self.embedding(view) if self.embedding is not None else view
         if isinstance(view, EncodedViewInput) and view.context_layout is not None:
             return view.context_layout.run(self.block, x)

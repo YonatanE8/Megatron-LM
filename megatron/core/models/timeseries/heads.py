@@ -37,6 +37,7 @@ class TemporalHead(MegatronModule):
         return self
 
     def set_input_tensor(self, input_tensor):
+        """Accept the single-stage schedule input placeholder."""
         if any(
             t is not None
             for t in (input_tensor if isinstance(input_tensor, list) else [input_tensor])
@@ -44,6 +45,7 @@ class TemporalHead(MegatronModule):
             raise ValueError("dense supervised head expects PP1")
 
     def forward(self, prefix, query_channels=None, horizons=None, token_rows=None):
+        """Apply the fitted affine head to each owned label or forecast query."""
         cp = getattr(self.pg_collection, "cp", None)
         layout = None
         if cp is not None and cp.size() > 1:

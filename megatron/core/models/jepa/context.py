@@ -58,6 +58,7 @@ class ContextLayout:
         return positions, local
 
     def view(self, features):
+        """Partition all feature columns using the attention row ownership map."""
         return replace(
             features,
             **{
@@ -68,11 +69,13 @@ class ContextLayout:
         )
 
     def run(self, block, local):
+        """Apply the bidirectional block on the locally owned physical rows."""
         return block(
             local[:, None, :].contiguous(), attention_mask=None, packed_seq_params=self.params
         )[:, 0]
 
     def long(self, rows):
+        """Place integer row indices on the process-local device."""
         return torch.as_tensor(rows, device=self.device, dtype=torch.long)
 
 
@@ -117,7 +120,7 @@ def pool_context(rows, layout):
 
 
 class ContextJointEmbeddingModel(JointEmbeddingModel):
-    """Predict on query owners after moving student rows to the independently partitioned predictor."""
+    """Route student rows to the predictor layout and predict on query owners."""
 
     def forward(self, context, queries, teacher):
         group, device = self.pg_collection.cp, queries.device

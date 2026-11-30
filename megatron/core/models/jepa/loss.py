@@ -19,7 +19,7 @@ class Alignment:
     def from_keys(
         cls, query_keys, teacher_keys, prediction_rows, teacher_rows, *, pool_cells=False
     ):
-        """Validate segment-qualified identities before transfer or indexing, including empty rows."""
+        """Validate segment-qualified identities before transferring or indexing rows."""
         q = [tuple(k) for k in query_keys]
         t = [tuple(k) for k in teacher_keys]
         if len(set(q)) != len(q) or len(set(t)) != len(t):
