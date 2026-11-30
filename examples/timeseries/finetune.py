@@ -14,7 +14,7 @@ import torch
 from examples.timeseries.checkpoint import load_encoder
 from examples.timeseries.data import digest
 from examples.timeseries.pretrain_jepa import Pretraining, launch, make_encoder
-from examples.timeseries.runner import RecipeData, SmokeConfig
+from examples.timeseries.runner import RecipeData, SmokeConfig, hash_arrays
 from examples.timeseries.tasks import LabelTable, SupervisedTask
 from examples.timeseries.transport import PipelineMetadata, next_windows, share_fields
 from megatron.core import parallel_state
@@ -30,6 +30,7 @@ from megatron.temporal_data.features import coordinates, materialize
 from megatron.temporal_data.patches import index_patches
 from megatron.temporal_data.schema import TemporalBatch
 from megatron.training.callbacks import Callback
+from megatron.training.global_vars import get_train_state
 
 
 class FitAudit(Callback):
@@ -219,6 +220,21 @@ class Fitting(Pretraining):
                 torch.as_tensor(valid & eligible, device=device),
                 self.task.loss,
             )
+            if self.audit_dir and not model.training:
+                # Preserve the actual comparison inputs at each owned query without storing values.
+                prediction = output.detach().float().contiguous().cpu().numpy()
+                trace = {
+                    "iteration": get_train_state().iteration,
+                    "split": w.split if i is not None else None,
+                    "window": w.window_id if i is not None else None,
+                    "queries": len(owned),
+                    "eligible": int(count),
+                    "prediction_sha256": hash_arrays([prediction]),
+                    "label_sha256": hash_arrays([values, valid & eligible]),
+                }
+                rank = torch.distributed.get_rank()
+                with (self.audit_dir / f"fit-eval-rank-{rank}.jsonl").open("a") as stream:
+                    stream.write(json.dumps(trace, sort_keys=True) + "\n")
             if model.training:
                 reports["_samples_seen"] = torch.tensor(int(i is not None), device=device)
             return total, count, reports

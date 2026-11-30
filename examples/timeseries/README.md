@@ -129,7 +129,9 @@ done
 ```
 
 The fit audit records parameter and buffer hashes at training start and end, along with
-direct optimizer group membership. Use the validation split for model selection and the
+direct optimizer group membership. During evaluation it also fingerprints the actual predictions
+and labels and records support per owned window. The restart workflow compares these across
+fresh processes for both fit modes. Use the validation split for model selection and the
 test split for the final forecast metric. For a multirate replay, prepare the irregular
 fixture and start a separate run with its manifest. FLOP estimates in the shared trainer
 use its language-model formula. Compare temporal workloads by measured observations and
@@ -138,11 +140,11 @@ eligible queries per second.
 ### Define another supervised task
 
 Pass `--task-spec task.json` to the same fitting command. This example emits two
-forecast queries for each of channels 0 and 2, with scalar outputs:
+active-power forecasts for channel 0, each with a scalar output.
 
 ```json
 {"version": 1, "granularity": "forecast", "loss": "mae", "outputs": 1,
- "unit": "kW", "channels": [0, 2], "horizons_us": [60000000, 300000000]}
+ "unit": "kW", "channels": [0], "horizons_us": [60000000, 300000000]}
 ```
 
 Use `sequence` for one pooled prediction per window, or `token` for visible patch rows

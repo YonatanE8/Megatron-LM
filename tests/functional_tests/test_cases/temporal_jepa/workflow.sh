@@ -42,10 +42,10 @@ if [[ "$case_name" == restart_transfer ]]; then
     fit() {
         local mode=$1
         local args=(-m examples.timeseries.finetune "${common[@]}" --encoder "$out/online" --labels "$out/input/labels.json" --task forecast --encoder-mode "$mode")
-        "${two[@]}" "${args[@]}" --save "$out/$mode-control" >"$out/$mode-control.log" 2>&1
+        "${two[@]}" "${args[@]}" --save "$out/$mode-control" --audit-dir "$out/$mode-control-audit" >"$out/$mode-control.log" 2>&1
         "${two[@]}" "${args[@]}" --save "$out/$mode-split" --save-interval 3 --exit-interval 3 --audit-dir "$out/$mode-audit" >"$out/$mode-three.log" 2>&1
         "${two[@]}" "${args[@]}" --load "$out/$mode-split" --save "$out/$mode-split" --audit-dir "$out/$mode-audit" >"$out/$mode-five.log" 2>&1
-        python -m examples.timeseries.verify_fit --mode "$mode" --control "$out/$mode-control" --resumed "$out/$mode-split" --audit "$out/$mode-audit" >"$out/$mode-verify.log" 2>&1
+        python -m examples.timeseries.verify_fit --mode "$mode" --control "$out/$mode-control" --resumed "$out/$mode-split" --audit "$out/$mode-audit" --control-audit "$out/$mode-control-audit" >"$out/$mode-verify.log" 2>&1
     }
     CUDA_VISIBLE_DEVICES="$pair_a" fit frozen & a=$!
     CUDA_VISIBLE_DEVICES="$pair_b" fit full & b=$!
