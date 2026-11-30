@@ -162,3 +162,47 @@ def test_unseen_channel_requires_registered_scale_and_emits_indicator():
     feat = materialize(batch, index, channels, stats, policy, [10])
     np.testing.assert_array_equal(feat.geometry[:, -1], [0, 0])
     np.testing.assert_array_equal(feat.slots[1, :2, 0], [0.0, 1e6])
+
+
+def test_task_allowlist_hides_siblings_and_never_predicts_covariates():
+    batch, channels, _ = timeline(np.repeat(np.arange(0, 40, 5), 3), np.tile([1, 2, 3], 8))
+    channels[2] = replace(channels[2], role="past_only")
+    p = ViewPolicy(
+        PatchPolicy({1: 10, 2: 20, 3: 5}, 8, 64),
+        target_channels=(1, 2),
+        target_families=("pair",),
+        target_groups=2,
+        min_target_cells=2,
+    )
+    plan = make_views(batch, channels, p, seed=17)
+    assert plan.target_group_count == len(plan.queries) == 2
+    assert set(plan.queries[:, 1]) == {1}
+    for start, _, _ in plan.queries:
+        assert all(
+            other + 20 <= start or other >= start + 10
+            for other, cid, _ in plan.context.keys
+            if cid == 2
+        )
+    excluded = {i: replace(c, role="past_only") for i, c in channels.items()}
+    empty = make_views(batch, excluded, p, seed=17)
+    assert empty.reason == "insufficient_target_groups" and not len(empty.queries)
+    assert empty.attempts == 0
+
+
+def test_retrospective_retries_are_bounded_and_replayable():
+    batch, channels, _ = timeline([0, 0, 10, 20, 30], [1, 2, 3, 3, 3])
+    p = ViewPolicy(
+        PatchPolicy({1: 10, 2: 10, 3: 10}, 4, 8),
+        target_groups=1,
+        min_target_cells=2,
+        max_attempts=8,
+    )
+    plans = [make_views(batch, channels, p, seed=s) for s in range(32)]
+    seed, result = next((s, v) for s, v in enumerate(plans) if not v.reason and v.attempts > 1)
+    replay = make_views(batch, channels, p, seed=seed)
+    np.testing.assert_array_equal(result.queries, replay.queries)
+    assert replay.attempts == result.attempts
+    first = make_views(batch, channels, replace(p, max_attempts=1), seed=seed)
+    assert first.reason == "insufficient_target_cells" and first.attempts == 1
+    failed = make_views(batch, channels, replace(p, min_context_cells=99), seed=seed)
+    assert failed.reason and not len(failed.queries) and failed.attempts == 8

@@ -25,11 +25,43 @@ class ViewPolicy:
     future_cells: tuple[tuple[int, int], ...] = ()  # (offset from origin, channel)
     teacher_subpatch_cap: int = 1
 
+    target_channels: tuple[int, ...] | None = None
+    target_families: tuple[str, ...] | None = None
+    target_groups: int | None = None
+    min_context_cells: int = 1
+    min_target_cells: int = 1
+    max_attempts: int = 1
+
     def __post_init__(self):
         if self.mode not in ("independent", "block", "modality", "family", "future"):
             raise SchemaError(f"unknown view policy {self.mode}")
         if not 0 < self.fraction < 1 or (self.mode == "block" and self.block_us <= 0):
             raise SchemaError("invalid mask fraction or block duration")
+        for name, kind in (("target_channels", int), ("target_families", str)):
+            values = getattr(self, name)
+            if values is not None:
+                if not isinstance(values, (tuple, list)) or any(
+                    type(v) is not kind for v in values
+                ):
+                    raise SchemaError(f"invalid {name}")
+                object.__setattr__(self, name, tuple(values))
+        if self.target_groups is not None and (
+            self.mode != "independent"
+            or type(self.target_groups) is not int
+            or self.target_groups < 1
+        ):
+            raise SchemaError("target_groups must be positive and requires independent masking")
+        if any(
+            type(n) is not int or n < 1
+            for n in (self.max_attempts, self.min_context_cells, self.min_target_cells)
+        ):
+            raise SchemaError("invalid retrospective coverage or attempt limit")
+        if self.mode == "future" and (
+            self.target_channels is not None
+            or self.target_families is not None
+            or (self.max_attempts, self.min_context_cells, self.min_target_cells) != (1, 1, 1)
+        ):
+            raise SchemaError("future queries must be specified by the fixed schedule")
         if self.teacher_subpatch_cap <= 0:
             raise SchemaError("teacher_subpatch_cap must be positive")
 
@@ -45,6 +77,8 @@ class ViewPlan:
     teacher_rows: np.ndarray
     reason: str = ""
     omitted_teacher_rows: int = 0
+    attempts: int = 1
+    target_group_count: int = 0
 
 
 def selection_seed(seed, epoch, window_id, view_id, version):
@@ -160,56 +194,86 @@ def make_views(batch: TemporalBatch, channels, policy: ViewPolicy, *, seed: int)
         )
     )
     groups = [(int(start), channels[cid].family) for start, cid, _ in index.keys]
-    candidates = sorted({group for group, valid in zip(groups, observed) if valid})
-    hidden = np.zeros(len(groups), dtype=bool)
-    selected = np.zeros(len(groups), dtype=bool)
-    if len(candidates) >= 2:
-        if policy.mode == "independent":
-            n = max(1, min(len(candidates) - 1, int(len(candidates) * policy.fraction)))
-            chosen = {candidates[i] for i in rng.choice(len(candidates), n, replace=False)}
-        elif policy.mode == "block":
-            t = candidates[rng.integers(len(candidates))][0]
-            chosen = {group for group in candidates if t <= group[0] < t + policy.block_us}
-        else:
-            families = sorted({f for _, f in candidates})
-            if policy.mode == "modality":
-                mods = sorted(
-                    {
-                        channels[cid].modality_id
-                        for (_, cid, _), ok in zip(index.keys, observed)
-                        if ok
-                    }
-                )
-                mod = mods[rng.integers(len(mods))]
-                families = {c.family for c in channels.values() if c.modality_id == mod}
-            else:
-                families = {families[rng.integers(len(families))]}
-            chosen = {g for g in groups if g[1] in families}
-        selected = np.asarray([group in chosen for group in groups], dtype=bool)
-        # Expand overlap in physical time across every channel in the selected derivation family,
-        # including siblings with a different grid width or an all-missing patch.
-        intervals = {}
-        for (start, cid, _), group in zip(index.keys, groups):
-            if group in chosen:
-                intervals.setdefault(group[1], []).append(
-                    (int(start), int(start) + policy.patches.widths_us[cid])
-                )
-        hidden = np.array(
+    if policy.target_channels is not None and set(policy.target_channels) - channels.keys():
+        raise SchemaError("unknown target channel")
+    if policy.target_families is not None and set(policy.target_families) - {
+        c.family for c in channels.values()
+    }:
+        raise SchemaError("unknown target family")
+    allowed = (
+        np.array(
             [
-                any(
-                    int(start) < hi and int(start) + policy.patches.widths_us[cid] > lo
-                    for lo, hi in intervals.get(channels[cid].family, ())
+                channels[cid].role == "target"
+                and (policy.target_channels is None or cid in policy.target_channels)
+                and (
+                    policy.target_families is None or channels[cid].family in policy.target_families
                 )
-                for start, cid, _ in index.keys
-            ]
+                for _, cid, _ in index.keys
+            ],
+            dtype=bool,
         )
-    # Overlapping sibling cells can extend beyond the selected interval. They are
-    # excluded from context but must not introduce new queries outside that interval.
-    eligible = selected & observed
-    reason = ""
-    if not eligible.any() or not (observed & ~hidden).any():
-        reason = "insufficient target or context"
+        & observed
+    )
+    candidates = sorted({group for group, ok in zip(groups, allowed) if ok})
+    hidden = np.zeros(len(groups), dtype=bool)
+    eligible = np.zeros(len(groups), dtype=bool)
+    attempts = group_count = 0
+    reason = "insufficient_target_groups"
+    if len(candidates) >= max(2, policy.target_groups or 0):
+        families = sorted({family for _, family in candidates})
+        mods = sorted(
+            {channels[cid].modality_id for (_, cid, _), ok in zip(index.keys, allowed) if ok}
+        )
+        for attempts in range(1, policy.max_attempts + 1):
+            if policy.mode == "independent":
+                n = policy.target_groups or max(
+                    1, min(len(candidates) - 1, int(len(candidates) * policy.fraction))
+                )
+                chosen = {candidates[i] for i in rng.choice(len(candidates), n, replace=False)}
+            elif policy.mode == "block":
+                t = candidates[rng.integers(len(candidates))][0]
+                chosen = {g for g in candidates if t <= g[0] < t + policy.block_us}
+            elif policy.mode == "modality":
+                mod = mods[rng.integers(len(mods))]
+                chosen = {
+                    g
+                    for g, (_, cid, _), ok in zip(groups, index.keys, allowed)
+                    if ok and channels[cid].modality_id == mod
+                }
+            else:
+                family = families[rng.integers(len(families))]
+                chosen = {g for g in candidates if g[1] == family}
+            eligible = allowed & np.array([group in chosen for group in groups])
+            intervals = {}
+            for (start, cid, _), group, selected in zip(index.keys, groups, eligible):
+                if selected:
+                    intervals.setdefault(group[1], set()).add(
+                        (int(start), int(start) + policy.patches.widths_us[cid])
+                    )
+            hidden = np.array(
+                [
+                    any(
+                        int(start) < hi and int(start) + policy.patches.widths_us[cid] > lo
+                        for lo, hi in intervals.get(channels[cid].family, ())
+                    )
+                    for start, cid, _ in index.keys
+                ],
+                dtype=bool,
+            )
+            group_count = len(chosen)
+            if len(set(map(tuple, index.keys[eligible, :2]))) < policy.min_target_cells:
+                reason = "insufficient_target_cells"
+            elif (
+                len(set(map(tuple, index.keys[observed & ~hidden, :2]))) < policy.min_context_cells
+            ):
+                reason = "insufficient_context_cells"
+            else:
+                reason = ""
+                break
+    if reason:
         eligible[:] = False
+        hidden[:] = False
+        group_count = 0
     context = _take(index, ~hidden)
     teacher = _take(index, slice(None) if policy.enclosing_teacher else eligible)
     queries = index.keys[eligible]
@@ -221,4 +285,6 @@ def make_views(batch: TemporalBatch, channels, policy: ViewPolicy, *, seed: int)
         np.arange(len(queries), dtype="<i4"),
         np.array([target_map[tuple(k)] for k in queries], dtype="<i4"),
         reason,
+        attempts=attempts,
+        target_group_count=group_count,
     )
