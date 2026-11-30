@@ -145,3 +145,20 @@ def test_ragged_invariants_and_rejections():
         ]
         assert [tuple(key) for key in index.keys] == [key for key, _ in expected]
         assert [row[row >= 0].tolist() for row in index.rows] == [rows for _, rows in expected]
+
+
+def test_unseen_channel_requires_registered_scale_and_emits_indicator():
+    batch, channels, stats = timeline([1, 2, 3], [1, 2, 2])
+    policy = PatchPolicy({1: 10, 2: 10}, 4, 8)
+    index = index_patches(batch.events, batch.window, policy)
+    stats["2"].update(count=0, scale=None)
+    with pytest.raises(SchemaError, match="unknown training statistics"):
+        materialize(batch, index, channels, stats, policy, [10])
+    stats["2"]["fallback_scale"] = 0.5
+    feat = materialize(batch, index, channels, stats, policy, [10])
+    np.testing.assert_array_equal(feat.geometry[:, -1], [0, 1])
+    np.testing.assert_array_equal(feat.slots[1, :2, 0], [2.0, 4.0])
+    stats["2"].update(count=1, mean=1, scale=1e-6)
+    feat = materialize(batch, index, channels, stats, policy, [10])
+    np.testing.assert_array_equal(feat.geometry[:, -1], [0, 0])
+    np.testing.assert_array_equal(feat.slots[1, :2, 0], [0.0, 1e6])

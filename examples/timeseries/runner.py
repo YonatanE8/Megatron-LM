@@ -38,6 +38,7 @@ class SmokeConfig:
     train_iters: int
     view: dict | None = None
     bucket_windows: int = 1
+    pool_weights: dict | None = None
 
     @classmethod
     def read(cls, path):
@@ -64,6 +65,16 @@ class SmokeConfig:
             <= 0
         ):
             raise ValueError("invalid temporal recipe version or dimensions")
+        if cfg.pool_weights is not None:
+            if (
+                not isinstance(cfg.pool_weights, dict)
+                or cfg.pool_weights.keys() - {"cell", "window"}
+                or any(
+                    type(w) not in (int, float) or not np.isfinite(w) or w < 0
+                    for w in cfg.pool_weights.values()
+                )
+            ):
+                raise ValueError("invalid cell/window pooled loss weights")
         if cfg.global_batch_size * cfg.max_tokens >= 2**31:
             raise ValueError("configured global supervision count exceeds int32")
         return cfg
@@ -207,10 +218,14 @@ class RecipeData(ViewReader):
             "registry": self.ds.registry,
             "normalizer": self.ds.normalizer,
             "geometry": {
-                k: v for k, v in asdict(cfg).items() if k not in ("view", "bucket_windows")
+                k: v
+                for k, v in asdict(cfg).items()
+                if k not in ("view", "bucket_windows", "pool_weights")
             },
             "schedule": hashlib.sha256(json_bytes(self.indices)).hexdigest(),
         }
+        if cfg.pool_weights and not supervised:
+            self.contract["pool_weights"] = cfg.pool_weights
         if cfg.bucket_windows > 1:
             self.contract["bucket_windows"] = cfg.bucket_windows
         if cfg.view is not None and not supervised:

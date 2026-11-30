@@ -67,6 +67,18 @@ def validate_registry(registry):
         ):
             raise SchemaError("missing channel identity")
         channels[channel.channel_id] = channel
+    scales = registry.get("unseen_channel_scales", {})
+    if not isinstance(scales, dict):
+        raise SchemaError("unseen channel scales must be a channel-to-scale mapping")
+    continuous = {str(i) for i, ch in channels.items() if ch.kind == "continuous"}
+    for key, scale in scales.items():
+        if (
+            key not in continuous
+            or type(scale) not in (int, float)
+            or not np.isfinite(scale)
+            or scale <= 0
+        ):
+            raise SchemaError("invalid canonical fallback scale for continuous channel")
     return channels
 
 

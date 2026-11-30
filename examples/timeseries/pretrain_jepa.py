@@ -10,6 +10,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from examples.timeseries.callbacks import MomentumCallback
@@ -43,7 +44,9 @@ def make_encoder(data, config, pg, *, pre_process=True, post_process=True):
         config,
         get_bert_layer_with_transformer_engine_spec(),
         slot_dim=cfg.slots * (4 + 2 * len(data.ds.registry["flags"])),
-        geometry_dim=2 * len(data.periods) + 4,
+        geometry_dim=2 * len(data.periods)
+        + 4
+        + int(bool(data.ds.registry.get("unseen_channel_scales"))),
         channels=len(data.ds.channels),
         modalities=len({c.modality_id for c in data.ds.channels.values()}),
         pg_collection=pg,
@@ -169,6 +172,7 @@ class Pretraining:
             pred, target = model(None, queries.to(device), None, stream_lengths=lengths.tolist())
             return pred, self.loss_function(target, align, windows, model.training, device)
         xs, qs, ts, alignments = [], [], [], []
+        grouped_terms = []
         group = parallel_state.get_tensor_model_parallel_group()
         cp = parallel_state.get_context_parallel_group()
         if cp.size() > 1:
@@ -188,6 +192,16 @@ class Pretraining:
                     plan.teacher_rows,
                     pool_cells=self.data.policy.mode == "future",
                 )
+                weights = self.data.cfg.pool_weights or {}
+                if weights.get("cell"):
+                    starts = plan.queries[mapping.predictions, 0]
+                    cells, groups = np.unique(starts, return_inverse=True)
+                    grouped_terms.append(
+                        (weights["cell"], torch.as_tensor(groups, device=device), len(cells))
+                    )
+                if weights.get("window"):
+                    groups = torch.zeros(len(mapping.predictions), dtype=torch.long, device=device)
+                    grouped_terms.append((weights["window"], groups, 1))
                 if self.pipeline_metadata:
                     self.pipeline_metadata.send(
                         i,
@@ -243,12 +257,16 @@ class Pretraining:
                 target, align, len(context.channel), len(queries), len(teacher.channel), cp
             )
 
-        return pred, self.loss_function(target, align, windows, model.training, device)
+        return pred, self.loss_function(
+            target, align, windows, model.training, device, grouped_terms
+        )
 
     @staticmethod
-    def loss_function(target, align, windows, training, device):
+    def loss_function(target, align, windows, training, device, grouped_terms=()):
         def loss(output):
-            total, count, reports = latent_loss_sum(output, target, align)
+            total, count, reports = latent_loss_sum(
+                output, target, align, grouped_terms=grouped_terms
+            )
             if training:
                 reports["_samples_seen"] = torch.tensor(
                     sum(i is not None for i in windows), device=device, dtype=torch.int64
@@ -345,6 +363,14 @@ def launch(recipe, data, options, rest, *, callbacks):
     )
     recipe.layout = getattr(options, "layout", "dense")
     recipe.micro_batch = args.micro_batch_size
+    if recipe.metric == "latent_mae" and cfg.pool_weights and any(cfg.pool_weights.values()):
+        if (
+            recipe.layout != "dense"
+            or args.tensor_model_parallel_size != 1
+            or args.pipeline_model_parallel_size != 1
+            or args.context_parallel_size != 1
+        ):
+            raise ValueError("pooled temporal loss requires a complete dense window on one owner")
     if recipe.layout == "dense" and recipe.micro_batch != 1:
         raise ValueError("dense single-window mode requires micro batch size one")
     if recipe.layout != "dense":

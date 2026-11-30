@@ -183,7 +183,9 @@ def export_encoder(checkpoint, destination, *, source="online"):
                 tc,
                 get_bert_layer_with_transformer_engine_spec(),
                 slot_dim=cfg["slots"] * (4 + 2 * len(registry["flags"])),
-                geometry_dim=2 * len(cfg["period_minutes"]) + 4,
+                geometry_dim=2 * len(cfg["period_minutes"])
+                + 4
+                + int(bool(registry.get("unseen_channel_scales"))),
                 channels=len(registry["channels"]),
                 modalities=len({c["modality_id"] for c in registry["channels"]}),
                 pg_collection=pg,

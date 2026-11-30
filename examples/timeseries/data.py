@@ -219,6 +219,8 @@ def publish(root, registry, windows, records, *, splits, availability=(), proven
             }
             for cid, (n, mean, m2) in totals.items()
         }
+        for cid, scale in registry.get("unseen_channel_scales", {}).items():
+            stats[cid]["fallback_scale"] = scale
         ordered = sorted(indexed)
         counts = [indexed[key]["value"]["shape"][0] for key in ordered]
         manifest = {
@@ -273,6 +275,11 @@ class TemporalDataset:
         self.registry = load("registry")
         self.channels = validate_registry(self.registry)
         self.normalizer = load("normalizer")
+        supplied = {
+            cid: v["fallback_scale"] for cid, v in self.normalizer.items() if "fallback_scale" in v
+        }
+        if supplied != self.registry.get("unseen_channel_scales", {}):
+            raise SchemaError("normalizer fallback scales disagree with the registry")
         self.splits = load("splits")
         self.windows = [Window.from_mapping(w) for w in load("windows")]
         owners = _check_windows(self.windows, self.splits)

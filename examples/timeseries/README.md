@@ -144,6 +144,11 @@ overlap. For an entity split, a source can supply an `entity_groups` array in `s
 Each entry gives `dataset_id`, `entity_id` and an opaque `group_id`. Windows in a supplied
 group must all belong to one split. The data owner supplies the groups.
 
+A registry can supply `unseen_channel_scales`, a map from decimal continuous channel IDs
+to positive scales in canonical units. An observed channel without training statistics then
+uses zero center and its declared scale. Enabling this feature adds a geometry indicator
+for channels with no training observations and binds the choice to the encoder artifact.
+
 The default smoke configuration uses retrospective masking. To run prospective
 pretraining, add a `view` mapping to a copy of the smoke YAML. The following offsets
 are relative to the prediction origin, in integer microseconds. Both name channel 0
@@ -165,6 +170,11 @@ on immutable window indices and recovery uses the committed real-window count.
 Set `bucket_windows` in the YAML to group nearby training windows by visible context
 length within each span of the seeded schedule. The default of one preserves the
 original order. Validation and test retain their chronological ordering.
+
+For a dense window owned by one rank, optional YAML `pool_weights: {cell: 0.25, window: 0.1}`
+adds absolute mean residuals pooled by physical cell start or by window. Each group
+contributes in proportion to its eligible query count. Data parallelism still normalizes
+the sum by the global eligible count. Both coefficients default to zero.
 
 The `momentum` field accepts a constant or
 `{version: 1, start: 0.99, end: 0.999, updates: 1000}`. The linear schedule starts at

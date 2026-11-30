@@ -276,3 +276,19 @@ def test_external_sort_crosses_batch_boundary_with_exact_retransmission(tmp_path
     np.testing.assert_array_equal(e.source_seq, np.arange(8201))
     np.testing.assert_array_equal(e.value, np.arange(8201, dtype=np.float32))
     assert e.flag_known.all() and not e.flag_value.any()
+
+
+def test_register_fallback_scale_in_immutable_normalizer(tmp_path):
+    source = source_dir(tmp_path / "source")
+    path = source / "registry.json"
+    registry = json.loads(path.read_text())
+    for invalid in ({"2": 1.0}, {"9": 1.0}, {"1": 0.0}):
+        registry["unseen_channel_scales"] = invalid
+        path.write_text(json.dumps(registry))
+        with pytest.raises(SchemaError, match="fallback scale"):
+            prepare_events(source, tmp_path / "rejected")
+    registry["unseen_channel_scales"] = {"1": 0.5}
+    path.write_text(json.dumps(registry))
+    dataset = TemporalDataset(prepare_events(source, tmp_path / "published"))
+    assert dataset.normalizer["1"]["fallback_scale"] == 0.5
+    assert "fallback_scale" not in dataset.normalizer["2"]

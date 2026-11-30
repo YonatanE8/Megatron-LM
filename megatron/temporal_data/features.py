@@ -66,16 +66,22 @@ def materialize(batch, index, channels, normalizer, policy, periods_us):
     known = events.flag_known[source]
     slots[token, slot, 4 : 4 + f] = known
     slots[token, slot, 4 + f :] = events.flag_value[source] & known
-    gap = np.zeros((n, 3), dtype="<f4")
+    indicator = any("fallback_scale" in stats for stats in normalizer.values())
+    gap = np.zeros((n, 3 + int(indicator)), dtype="<f4")
     gap[:, 2] = np.log1p(widths / 1e6)
     for c in np.unique(index.keys[:, 1]):
         take = (index.keys[token, 1] == c) & obs
         values = events.value[source[take]]
-        if channels[c].kind == "continuous" and len(values):
+        if channels[c].kind == "continuous":
             stats = normalizer[str(c)]
-            if not stats["count"] or stats["scale"] is None or stats["unit"] != channels[c].unit:
-                raise SchemaError(f"unknown training statistics for channel {c}")
-            values = (values.astype("float64") - stats["mean"]) / stats["scale"]
+            if indicator:
+                gap[index.keys[:, 1] == c, 3] = stats["count"] == 0
+            if len(values):
+                scale = stats["scale"] if stats["count"] else stats.get("fallback_scale")
+                if scale is None or stats["unit"] != channels[c].unit:
+                    raise SchemaError(f"unknown training statistics for channel {c}")
+                center = stats["mean"] if stats["count"] else 0.0
+                values = (values.astype("float64") - center) / scale
         slots[token[take], slot[take], 0] = values
         last = None
         for i in np.flatnonzero(index.keys[:, 1] == c):
