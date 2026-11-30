@@ -2,6 +2,7 @@
 """Fit an exported encoder and affine forecast head with Megatron."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -14,9 +15,42 @@ from examples.timeseries.pretrain_jepa import Pretraining, launch, make_encoder
 from examples.timeseries.runner import RecipeData, SmokeConfig
 from megatron.core.models.timeseries.encoder import EncodedViewInput
 from megatron.core.models.timeseries.heads import TemporalHead, supervised_loss_sum
+from megatron.core.utils import unwrap_model
 from megatron.temporal_data.features import coordinates, materialize
 from megatron.temporal_data.patches import index_patches
 from megatron.temporal_data.schema import TemporalBatch
+from megatron.training.callbacks import Callback
+
+
+class FitAudit(Callback):
+    """Record named parameter/buffer digests and optimizer membership at both ends of a fit."""
+
+    def __init__(self, directory):
+        self.directory = directory
+
+    def capture(self, context, phase):
+        (model,) = unwrap_model(context.model)
+        grouped = {id(p) for group in context.optimizer.param_groups for p in group["params"]}
+        direct = {n for n, p in model.named_parameters() if id(p) in grouped}
+        digests = {}
+        for name, tensor in (*model.named_parameters(), *model.named_buffers()):
+            raw = tensor.detach().contiguous().reshape(-1).view(torch.uint8).cpu().numpy()
+            digests[name] = hashlib.sha256(raw).hexdigest()
+        record = {
+            "step": context.train_state.iteration,
+            "phase": phase,
+            "encoder_training": model.encoder.training,
+            "direct_optimizer_members": sorted(direct),
+            "digests": digests,
+        }
+        with (self.directory / f"fit-rank-{torch.distributed.get_rank()}.jsonl").open("a") as f:
+            f.write(json.dumps(record, sort_keys=True) + "\n")
+
+    def on_train_start(self, context):
+        self.capture(context, "start")
+
+    def on_train_end(self, context):
+        self.capture(context, "end")
 
 
 class Fitting(Pretraining):
@@ -122,10 +156,17 @@ def main():
     parser.add_argument("--encoder", type=Path, required=True)
     parser.add_argument("--labels", type=Path, required=True)
     parser.add_argument("--encoder-mode", choices=["frozen", "full"], required=True)
+    parser.add_argument("--audit-dir", type=Path)
     parser.add_argument("--task", choices=["forecast"], required=True)
     opts, rest = parser.parse_known_args()
     data = RecipeData(opts.data_manifest, SmokeConfig.read(opts.run_config), supervised=True)
-    launch(Fitting(data, opts), data, opts, rest, callbacks=[])
+    launch(
+        Fitting(data, opts),
+        data,
+        opts,
+        rest,
+        callbacks=[FitAudit(opts.audit_dir)] if opts.audit_dir else [],
+    )
 
 
 if __name__ == "__main__":
