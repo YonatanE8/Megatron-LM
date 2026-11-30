@@ -87,7 +87,7 @@ class PipelineTemporalHead(TemporalHead):
             (input_tensor,) = input_tensor
         self.incoming = input_tensor
 
-    def forward(self, prefix, query_channels, horizons):
+    def forward(self, prefix, query_channels, horizons, *, prefix_length=None):
         if self.pg_collection.pp.rank() == 0:
             with torch.set_grad_enabled(torch.is_grad_enabled() and not self.frozen):
                 return envelope(
@@ -96,7 +96,9 @@ class PipelineTemporalHead(TemporalHead):
                     self.capacity,
                 )
         rx = self.incoming
-        ctx, channels = received(rx, self.capacity, len(prefix.channel), len(query_channels))
+        if prefix_length is None:
+            prefix_length = len(prefix.channel)
+        ctx, channels = received(rx, self.capacity, prefix_length, len(query_channels))
         with torch.set_grad_enabled(torch.is_grad_enabled() and not self.frozen):
             h = self.encoder(ctx)
             pooled = h.float().sum(0, keepdim=True) / max(1, len(h))

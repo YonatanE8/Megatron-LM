@@ -1,6 +1,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Transport one typed window from its data-lane reader to its tensor-parallel peers."""
 
+from collections import deque
+from datetime import timedelta
 from math import prod
 
 import torch
@@ -46,3 +48,65 @@ def share_fields(fields, schema, group, device):
         for i, field in zip(indices, packed.split(sizes)):
             result[i] = field.view(shapes[i])
     return result
+
+
+class PipelineMetadata:
+    """Carry CPU query and alignment metadata alongside the two-stage activation exchange.
+
+    Stage zero can have two forwards outstanding. A separate Gloo group lets its sends
+    complete when the last stage enters the corresponding forward, including 1F1B.
+    The Core scheduler retains ownership of activation and gradient communication.
+    """
+
+    def __init__(self, pipeline_group, schema):
+        ranks = dist.get_process_group_ranks(pipeline_group)
+        if len(ranks) != 2:
+            raise ValueError("temporal pipeline metadata requires two stages")
+        self.group = dist.new_group(
+            ranks, backend="gloo", use_local_synchronization=True, timeout=timedelta(minutes=2)
+        )
+        self.schema = schema
+        self.first, self.last = ranks
+        self.pending = deque()
+
+    def send(self, index, fields):
+        if len(self.pending) == 2:
+            self._finish_one()
+        values = [torch.as_tensor(v, device="cpu").contiguous() for v in fields]
+        header = [-1 if index is None else index]
+        for v, (dtype, ndim) in zip(values, self.schema, strict=True):
+            if v.dtype != dtype or v.ndim != ndim:
+                raise ValueError("unexpected pipeline metadata type or shape")
+            header.extend(v.shape)
+        buffers = [torch.tensor(header, dtype=torch.int64), *values]
+        self.pending.append(
+            [
+                (v, dist.isend(v, self.last, self.group, tag=k))
+                for k, v in enumerate(buffers)
+                if v.numel()
+            ]
+        )
+
+    def receive(self, index):
+        header = torch.empty(1 + sum(n for _, n in self.schema), dtype=torch.int64)
+        dist.recv(header, self.first, self.group, tag=0)
+        sample, *sizes = header.tolist()
+        if sample != (-1 if index is None else index):
+            raise ValueError("temporal pipeline stages selected different windows")
+        dims = iter(sizes)
+        values = []
+        for k, (dtype, ndim) in enumerate(self.schema, 1):
+            v = torch.empty(tuple(next(dims) for _ in range(ndim)), dtype=dtype)
+            if v.numel():
+                dist.recv(v, self.first, self.group, tag=k)
+            values.append(v)
+        return values
+
+    def _finish_one(self):
+        for _, work in self.pending.popleft():
+            work.wait()
+
+    def close(self):
+        while self.pending:
+            self._finish_one()
+        dist.destroy_process_group(self.group)

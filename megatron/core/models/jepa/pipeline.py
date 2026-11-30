@@ -58,13 +58,13 @@ class PipelineJointEmbeddingModel(JointEmbeddingModel):
                 shard.replica_id = (*replica, self.pg_collection.pp.rank())
         return shards
 
-    def forward(self, context, queries, teacher):
+    def forward(self, context, queries, teacher, *, stream_lengths=None):
         if self.pg_collection.pp.rank() == 0:
             student = self.online(context)
             target = self.target(teacher)
             return envelope(student, target.detach(), self.capacity), None
-        ctx, tgt = received(
-            self.incoming, self.capacity, len(context.channel), len(teacher.channel)
-        )
+        if stream_lengths is None:
+            stream_lengths = (len(context.channel), len(teacher.channel))
+        ctx, tgt = received(self.incoming, self.capacity, *stream_lengths)
         # Detach before the teacher stage. The predictor can only access student rows.
         return self.predict(self.online(ctx), queries), self.target(tgt.detach())

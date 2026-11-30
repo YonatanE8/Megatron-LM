@@ -21,7 +21,7 @@ from examples.timeseries.checkpoint import (
 )
 from examples.timeseries.data import json_bytes
 from examples.timeseries.runner import PrefetchedViews, RecipeData, SmokeConfig, WindowSchedule
-from examples.timeseries.transport import share_fields
+from examples.timeseries.transport import PipelineMetadata, share_fields
 from megatron.core import parallel_state
 from megatron.core.enums import ModelType
 from megatron.core.models.bert.bert_layer_specs import get_bert_layer_with_transformer_engine_spec
@@ -64,11 +64,13 @@ class Pretraining:
     metric = "latent_mae"
     transfer_fields = staticmethod(share_fields)
     _features = ((torch.float32, 3), (torch.float32, 2), (torch.int64, 1), (torch.int64, 1))
+    _pipeline_wire = ((torch.int64, 1), (torch.float32, 2)) + ((torch.int64, 1),) * 3
     _wire = _features + ((torch.float32, 2),) + _features + ((torch.int64, 1),) * 3
 
     def __init__(self, data):
         self.data = data
         self.prefetch = None
+        self.pipeline_metadata = None
 
     def model_provider(
         self, pre_process=True, post_process=True, vp_stage=None, config=None, pg_collection=None
@@ -77,6 +79,8 @@ class Pretraining:
         if vp_stage is not None:
             raise ValueError("temporal pretraining uses a non-interleaved pipeline")
         pipelined = pg_collection.pp.size() > 1
+        if pipelined:
+            self.pipeline_metadata = PipelineMetadata(pg_collection.pp, self._pipeline_wire)
         pc = replace(
             config,
             num_layers=cfg.predictor_layers,
@@ -158,6 +162,12 @@ class Pretraining:
         ids = next(iterator)
         windows = ids if isinstance(ids, tuple) else (ids,)
         device = torch.device("cuda", torch.cuda.current_device())
+        if self.pipeline_metadata and parallel_state.get_pipeline_model_parallel_rank() == 1:
+            (index,) = windows
+            lengths, queries, *maps = self.pipeline_metadata.receive(index)
+            align = tuple(v.to(device) for v in maps)
+            pred, target = model(None, queries.to(device), None, stream_lengths=lengths.tolist())
+            return pred, self.loss_function(target, align, windows, model.training, device)
         xs, qs, ts, alignments = [], [], [], []
         group = parallel_state.get_tensor_model_parallel_group()
         cp = parallel_state.get_context_parallel_group()
@@ -178,6 +188,17 @@ class Pretraining:
                     plan.teacher_rows,
                     pool_cells=self.data.policy.mode == "future",
                 )
+                if self.pipeline_metadata:
+                    self.pipeline_metadata.send(
+                        i,
+                        (
+                            [len(x.channel), len(t.channel)],
+                            q,
+                            mapping.predictions,
+                            mapping.teachers,
+                            mapping.inverse,
+                        ),
+                    )
                 fields = (
                     x.slots,
                     x.geometry,
@@ -222,15 +243,19 @@ class Pretraining:
                 target, align, len(context.channel), len(queries), len(teacher.channel), cp
             )
 
+        return pred, self.loss_function(target, align, windows, model.training, device)
+
+    @staticmethod
+    def loss_function(target, align, windows, training, device):
         def loss(output):
             total, count, reports = latent_loss_sum(output, target, align)
-            if model.training:
+            if training:
                 reports["_samples_seen"] = torch.tensor(
                     sum(i is not None for i in windows), device=device, dtype=torch.int64
                 )
             return total, count, reports
 
-        return pred, loss
+        return loss
 
     def record_view(self, i, plan, training):
         """Record only stable source identities and indices for exact restart validation."""
@@ -429,6 +454,8 @@ def launch(recipe, data, options, rest, *, callbacks):
         callbacks=callbacks,
         build_tokenizer=False,
     )
+    if recipe.pipeline_metadata is not None:
+        recipe.pipeline_metadata.close()
 
 
 def main():

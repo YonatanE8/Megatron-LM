@@ -14,6 +14,7 @@ from examples.timeseries.checkpoint import load_encoder
 from examples.timeseries.data import digest
 from examples.timeseries.pretrain_jepa import Pretraining, launch, make_encoder
 from examples.timeseries.runner import RecipeData, SmokeConfig
+from examples.timeseries.transport import PipelineMetadata, share_fields
 from megatron.core import parallel_state
 from megatron.core.models.timeseries.encoder import EncodedViewInput
 from megatron.core.models.timeseries.heads import (
@@ -42,12 +43,27 @@ class FitAudit(Callback):
         for name, tensor in (*model.named_parameters(), *model.named_buffers()):
             raw = tensor.detach().contiguous().reshape(-1).view(torch.uint8).cpu().numpy()
             digests[name] = hashlib.sha256(raw).hexdigest()
+        optimizer = context.optimizer.state_dict()
+        states = optimizer if isinstance(optimizer, list) else [optimizer]
         record = {
             "step": context.train_state.iteration,
             "phase": phase,
             "encoder_training": model.encoder.training,
             "direct_optimizer_members": sorted(direct),
             "digests": digests,
+            "encoder_gradient_bytes": sum(
+                g.numel() * g.element_size()
+                for p in model.encoder.parameters()
+                if (g := getattr(p, "main_grad", None)) is not None
+            ),
+            "optimizer_moment_bytes": sum(
+                value.numel() * value.element_size()
+                for part in states
+                for state in part.get("optimizer", part).get("state", {}).values()
+                if isinstance(state, dict)
+                for key, value in state.items()
+                if key in ("exp_avg", "exp_avg_sq") and isinstance(value, torch.Tensor)
+            ),
         }
         with (self.directory / f"fit-rank-{torch.distributed.get_rank()}.jsonl").open("a") as f:
             f.write(json.dumps(record, sort_keys=True) + "\n")
@@ -87,6 +103,8 @@ class Fitting(Pretraining):
     def model_provider(
         self, pre_process=True, post_process=True, vp_stage=None, config=None, pg_collection=None
     ):
+        if pg_collection.pp.size() > 1:
+            self.pipeline_metadata = PipelineMetadata(pg_collection.pp, ((torch.int64, 1),))
         encoder = make_encoder(
             self.data, config, pg_collection, pre_process=pre_process, post_process=post_process
         )
@@ -115,29 +133,44 @@ class Fitting(Pretraining):
     def forward_step(self, iterator, model):
         i = next(iterator)
         data = self.data
-        batch = data.ds[0 if i is None else i]
-        if i is None:
-            batch = TemporalBatch(batch.window, batch.events.select(slice(0, 0)))
-        w, e = batch.window, batch.events
-        # The UCI forward task registers active power (ID 0) at origin + five minutes.
-        # Label validity and label timing are consulted only by the loss closure.
-        keep = (
-            e.available_time_known
-            & (e.available_time_us <= w.origin_us)
-            & (e.event_time_us <= w.origin_us)
-        )
-        idx = index_patches(e, w, data.patches, include=keep)
-        x = materialize(
-            batch, idx, data.ds.channels, data.ds.normalizer, data.patches, data.periods
-        )
+        index = 0 if i is None else i
+        w = data.ds.windows[index]
         geom, channel, _ = coordinates(
             np.array([[5 * 60_000_000, 0, 0]], dtype="<i8"), data.ds.channels, data.periods
         )
         device = torch.device("cuda", torch.cuda.current_device())
+        cp = parallel_state.get_context_parallel_group()
+        prefix = None
+        if self.pipeline_metadata and parallel_state.get_pipeline_model_parallel_rank() == 1:
+            (length,) = self.pipeline_metadata.receive(i)
+            nctx = int(length.item())
+        else:
+            fields = None
+            if cp.rank() == 0:
+                batch = data.ds[index]
+                if i is None:
+                    batch = TemporalBatch(w, batch.events.select(slice(0, 0)))
+                e = batch.events
+                keep = (
+                    e.available_time_known
+                    & (e.available_time_us <= w.origin_us)
+                    & (e.event_time_us <= w.origin_us)
+                )
+                idx = index_patches(e, w, data.patches, include=keep)
+                x = materialize(
+                    batch, idx, data.ds.channels, data.ds.normalizer, data.patches, data.periods
+                )
+                fields = (x.slots, x.geometry, x.channel, x.modality)
+            prefix = EncodedViewInput(*share_fields(fields, self._features, cp, device))
+            nctx = len(prefix.channel)
+            if self.pipeline_metadata:
+                self.pipeline_metadata.send(i, ([nctx],))
+        opts = {"prefix_length": nctx} if self.pipeline_metadata else {}
         pred = model(
-            EncodedViewInput.from_numpy(x, device),
+            prefix,
             torch.as_tensor(channel, device=device),
             torch.as_tensor(geom, device=device),
+            **opts,
         )
 
         def loss(output):
@@ -152,7 +185,7 @@ class Fitting(Pretraining):
                 [
                     parallel_state.get_context_parallel_rank() == 0
                     and i is not None
-                    and len(idx.keys) > 0
+                    and nctx > 0
                     and label["label_valid"]
                 ],
                 dtype=torch.bool,

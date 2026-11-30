@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from examples.timeseries.transport import PipelineMetadata
 from megatron.core.models.jepa.pipeline import envelope
 from megatron.core.models.timeseries.encoder import EncodedViewInput
 from megatron.core.models.timeseries.heads import PipelineTemporalHead, supervised_loss_sum
@@ -84,5 +85,28 @@ def test_pipeline_returns_gradient_for_every_microbatch(mode):
                 assert int(count) == int(valid)
                 assert rx.grad is not None
                 dist.send(rx.grad.contiguous(), peer, group=pg.pp)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_pipeline_metadata_orders_empty_and_replayed_windows():
+    Utils.initialize_model_parallel(1, 2)
+    try:
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        pipe = PipelineMetadata(pg.pp, ((torch.int64, 1), (torch.float32, 2)))
+        for i in (2**53 + 7, None, 2**53 + 7, 13):
+            expected = torch.tensor([0 if i is None else i], dtype=torch.long)
+            q = (
+                torch.zeros((0, 3))
+                if i is None
+                else torch.arange(6, dtype=torch.float32).reshape(2, 3)
+            )
+            if pg.pp.rank() == 0:
+                pipe.send(i, (expected, q))
+            else:
+                identifier, query = pipe.receive(i)
+                torch.testing.assert_close(identifier, expected, rtol=0, atol=0)
+                torch.testing.assert_close(query, q, rtol=0, atol=0)
+        pipe.close()
     finally:
         Utils.destroy_model_parallel()
