@@ -2,12 +2,14 @@
 """Latent arithmetic, EMA and real bidirectional encoder tests."""
 
 from functools import partial
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 from torch import nn
 
+from examples.timeseries.callbacks import MomentumCallback
 from megatron.core.models.bert.bert_layer_specs import get_bert_layer_with_transformer_engine_spec
 from megatron.core.models.jepa.loss import Alignment, latent_loss_sum, representation_metrics
 from megatron.core.models.jepa.model import JointEmbeddingModel, Predictor
@@ -36,12 +38,14 @@ def test_masked_latent_sums_match_independent_reference():
         (idx[:1], idx[:2], torch.zeros(2, dtype=torch.long)),
     )
     assert float(pooled) == 1.0 and int(count) == 1
-    r = torch.tensor([[-3.0], [1.0], [2.0]])
+    r = torch.tensor([[-3.0], [1.0], [2.0]], requires_grad=True)
     groups = torch.tensor([0, 0, 1])
     total, count, _ = latent_loss_sum(
         r, torch.zeros_like(r), (idx[:3], idx[:3], idx[:3]), grouped_terms=[(0.5, groups, 2)]
     )
     assert total.item() == 8 and count.item() == 3
+    total.backward()
+    torch.testing.assert_close(r.grad, torch.tensor([[-1.5], [0.5], [1.5]]))
 
 
 def test_alignment_checks_segment_identity():
@@ -165,3 +169,28 @@ def test_linear_ema_on_tied_weights_and_persistent_buffers():
     assert int(model.committed_updates) == 2
     with pytest.raises(ValueError, match="independent"):
         JointEmbeddingModel(cfg, lambda: model.online, None, pg_collection=object())
+
+
+def test_teacher_bootstrap_uses_post_sync_online_parameters():
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        cfg = TransformerConfig(num_layers=1, hidden_size=4, num_attention_heads=1)
+        torch.manual_seed(43 + pg.dp.rank())
+        model = JointEmbeddingModel(cfg, lambda: nn.Linear(4, 4), None, pg_collection=pg).cuda()
+        target_before = model.target_ema.weight.clone()
+        with torch.no_grad():
+            for param in model.online.parameters():
+                torch.distributed.broadcast(
+                    param, torch.distributed.get_global_rank(pg.dp, 0), group=pg.dp
+                )
+            model.target_ema.weight.copy_(target_before).add_(7)
+        MomentumCallback().on_train_start(SimpleNamespace(model=[model]))
+        assert int(model.committed_updates) == 0
+        for (_, online), (_, target) in zip(
+            model.online.named_parameters(), model.target_ema.named_parameters(), strict=True
+        ):
+            torch.testing.assert_close(target, online, rtol=0, atol=0)
+        assert not model.target_ema.weight.requires_grad
+    finally:
+        Utils.destroy_model_parallel()

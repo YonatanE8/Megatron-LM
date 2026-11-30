@@ -1,6 +1,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Encoder-independent joint embedding prediction using bidirectional Core blocks."""
 
+from collections import defaultdict
+
 import torch
 from torch import nn
 from torch.func import functional_call
@@ -105,19 +107,31 @@ class JointEmbeddingModel(MegatronModule):
         targets = self._ema_state(self.target_ema)
         if online.keys() != targets.keys():
             raise ValueError("encoder and EMA state keys differ")
+        groups = defaultdict(list)
         for name, target in targets.items():
             src = online[name]
             if src.shape != target.shape:
                 raise ValueError(f"shard shape mismatch for {name}")
-            if target.is_floating_point():
-                if target.dtype != torch.float32:
-                    raise ValueError(f"EMA lost FP32 precision: {name}")
-                if momentum:
-                    target.lerp_(src.float(), 1 - momentum)
-                else:
-                    target.copy_(src)
-            else:
-                target.copy_(src)
+            if target.is_floating_point() and target.dtype != torch.float32:
+                raise ValueError(f"EMA lost FP32 precision: {name}")
+            groups[target.device, target.dtype, src.dtype].append((target, src))
+        for (_, dtype, src_dtype), pairs in groups.items():
+            if not dtype.is_floating_point or momentum == 0:
+                dst, src = zip(*pairs)
+                torch._foreach_copy_(dst, src)
+                continue
+            # Cast only local source shards. Bound temporary FP32 storage to 16 MiB
+            # per group or one larger parameter, including on the distributed optimizer.
+            dst, src, cast_bytes = [], [], 0
+            for target, online_value in pairs:
+                extra = 0 if src_dtype == dtype else target.nbytes
+                if dst and cast_bytes + extra > 16 * 1024**2:
+                    torch._foreach_lerp_(dst, src, 1 - momentum)
+                    dst, src, cast_bytes = [], [], 0
+                dst.append(target)
+                src.append(online_value.float())
+                cast_bytes += extra
+            torch._foreach_lerp_(dst, src, 1 - momentum)
 
     @torch.no_grad()
     def initialize_from_online(self):
