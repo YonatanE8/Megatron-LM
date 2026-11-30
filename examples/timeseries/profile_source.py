@@ -27,11 +27,12 @@ class SourceProfile(RecipeData):
         if index is None:
             raise AssertionError("source profile expects real training windows")
         t = time.perf_counter()
+        epoch, index = divmod(index, len(self.ds))
         w = self.ds.windows[index]
         batch = self.native.read(w, max_events=self.max_events) if self.native else self.ds[index]
         self.read_seconds += time.perf_counter() - t
         t = time.perf_counter()
-        x, q, teacher, plan = self.views_for_batch(batch)
+        x, q, teacher, plan = self.views_for_batch(batch, epoch=epoch)
         self.collate_seconds += time.perf_counter() - t
         arrays = [getattr(batch.events, f.name) for f in fields(EventBatch)]
         payload_bytes = sum(

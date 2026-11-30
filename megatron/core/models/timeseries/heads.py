@@ -6,7 +6,6 @@ from torch import nn
 from torch.nn import functional as F
 
 from megatron.core.models.jepa.context import ContextLayout, pool_context
-from megatron.core.models.jepa.pipeline import envelope, received
 from megatron.core.transformer.module import MegatronModule
 
 
@@ -91,22 +90,38 @@ class PipelineTemporalHead(TemporalHead):
             (input_tensor,) = input_tensor
         self.incoming = input_tensor
 
-    def forward(self, prefix, query_channels, horizons, *, prefix_length=None):
-        if self.pg_collection.pp.rank() == 0:
-            with torch.set_grad_enabled(torch.is_grad_enabled() and not self.frozen):
-                return envelope(
-                    self.encoder(prefix),
-                    self.encoder.embedding.channel(query_channels),
-                    self.capacity,
-                )
-        rx = self.incoming
+    def forward(
+        self, prefix, query_channels=None, horizons=None, token_rows=None, *, prefix_length=None
+    ):
         if prefix_length is None:
             prefix_length = len(prefix.channel)
-        ctx, channels = received(rx, self.capacity, prefix_length, len(query_channels))
+        forecast = self.granularity == "forecast"
+        distinct = inverse = None
+        if forecast:
+            distinct, inverse = torch.unique(query_channels, sorted=True, return_inverse=True)
+        used = prefix_length + (len(distinct) if forecast else 0)
+        if not 0 <= prefix_length <= used <= self.capacity:
+            raise ValueError("supervised prefix exceeds declared transport capacity")
+        if self.pg_collection.pp.rank() == 0:
+            with torch.set_grad_enabled(torch.is_grad_enabled() and not self.frozen):
+                h = self.encoder(prefix)
+                if forecast:
+                    h = torch.cat((h, self.encoder.embedding.channel(distinct)))
+                return F.pad(h.unsqueeze(1), (0, 0, 0, 0, 0, self.capacity - used)).contiguous()
+        rx = self.incoming
+        if rx is None or rx.ndim != 3 or rx.shape[:2] != (self.capacity, 1):
+            raise ValueError("invalid single-stream supervised pipeline envelope")
         with torch.set_grad_enabled(torch.is_grad_enabled() and not self.frozen):
-            h = self.encoder(ctx)
-            pooled = h.float().sum(0, keepdim=True) / max(1, len(h))
-            features = torch.cat((pooled.expand(len(channels), -1), channels, horizons), dim=-1)
+            h = self.encoder(rx[:prefix_length, 0])
+            if self.granularity == "token":
+                features = h.index_select(0, token_rows)
+            else:
+                features = h.float().sum(0, keepdim=True) / max(1, len(h))
+                if forecast:
+                    channel = rx[prefix_length:used, 0].index_select(0, inverse)
+                    features = torch.cat(
+                        (features.expand(len(channel), -1), channel, horizons), dim=-1
+                    )
         if self.frozen:
             # The first stage is waiting for a real gradient message on every microbatch.
             features = features.detach() + rx.narrow(0, 0, 0).sum()

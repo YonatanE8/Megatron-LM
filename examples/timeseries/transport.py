@@ -16,37 +16,59 @@ def share_fields(fields, schema, group, device):
     rank zero supplies fields. Shape metadata has fixed length even for a dummy window.
     """
     source = group.rank() == 0
+    error = None
+    values = []
     if source:
-        if len(fields) != len(schema):
-            raise ValueError("incorrect number of temporal fields")
-        values = [torch.as_tensor(x, device=device) for x in fields]
-        for t, (dtype, ndim) in zip(values, schema):
-            if t.dtype != dtype or t.ndim != ndim:
-                raise ValueError("temporal field differs from its declared wire schema")
-    if group.size() == 1:
-        return values
-    src = dist.get_global_rank(group, 0)
-    header = (
-        torch.tensor([size for t in values for size in t.shape], dtype=torch.int64, device=device)
-        if source
-        else torch.empty(sum(n for _, n in schema), dtype=torch.int64, device=device)
-    )
-    dist.broadcast(header, src, group=group)
-    dims = iter(header.tolist())
-    shapes = [tuple(next(dims) for _ in range(n)) for _, n in schema]
+        try:
+            if isinstance(fields, Exception):
+                raise fields
+            if len(fields) != len(schema):
+                raise ValueError("incorrect number of temporal fields")
+            values = [torch.as_tensor(x) for x in fields]
+            for t, (dtype, ndim) in zip(values, schema):
+                if t.dtype != dtype or t.ndim != ndim:
+                    raise ValueError("temporal field differs from its declared wire schema")
+        except Exception as exc:
+            error = exc
+    if group.size() > 1:
+        src = dist.get_global_rank(group, 0)
+        if source and error is None:
+            header = torch.tensor(
+                [size for t in values for size in t.shape], dtype=torch.int64, device=device
+            )
+        else:
+            header = torch.full((sum(n for _, n in schema),), -1, dtype=torch.int64, device=device)
+        dist.broadcast(header, src, group=group)
+        sizes = header.tolist()
+        if sizes[0] < 0:
+            msg = [f"{type(error).__name__}: {error}" if source else None]
+            dist.broadcast_object_list(msg, src=src, group=group, device=device)
+            raise RuntimeError(f"temporal reader failed: {msg[0]}") from error
+        dims = iter(sizes)
+        shapes = [tuple(next(dims) for _ in range(n)) for _, n in schema]
+    else:
+        if error is not None:
+            raise error
+        shapes = [t.shape for t in values]
     result = [None] * len(schema)
     for dtype in dict.fromkeys(dtype for dtype, _ in schema):
         indices = [i for i, (dt, _) in enumerate(schema) if dt == dtype]
         sizes = [prod(shapes[i]) for i in indices]
         total = sum(sizes)
         if not total:
-            # Preserve the collective schedule even when every field of this type is empty.
-            packed = torch.zeros(1, dtype=dtype, device=device)
+            packed = torch.empty(1, dtype=dtype, device=device)
         elif source:
-            packed = torch.cat([values[i].reshape(-1) for i in indices])
+            parts = [values[i].reshape(-1) for i in indices]
+            if all(t.device.type == "cpu" for t in parts) and device.type == "cuda":
+                host = torch.empty(total, dtype=dtype, pin_memory=True)
+                torch.cat(parts, out=host)
+                packed = host.to(device, non_blocking=True)
+            else:
+                packed = torch.cat(parts).to(device)
         else:
             packed = torch.empty(total, dtype=dtype, device=device)
-        dist.broadcast(packed, src, group=group)
+        if group.size() > 1:
+            dist.broadcast(packed, src, group=group)
         for i, field in zip(indices, packed[:total].split(sizes)):
             result[i] = field.view(shapes[i])
     return result

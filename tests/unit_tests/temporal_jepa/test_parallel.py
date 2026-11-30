@@ -60,6 +60,11 @@ def test_typed_transport_preserves_large_clocks_empty_rows_and_known_false(monke
         tail_fields = share_fields(tail, schema, group, torch.device("cuda"))
         assert [v.shape for v in tail_fields] == [(0,), (0, 2), (0, 7)]
         assert first == order == [torch.int64, torch.int64, torch.bool, torch.float32]
+        failure = EOFError("fixture truncated") if group.rank() == 0 else None
+        with pytest.raises(
+            RuntimeError, match="temporal reader failed: EOFError: fixture truncated"
+        ):
+            share_fields(failure, schema, group, torch.device("cuda"))
     finally:
         Utils.destroy_model_parallel()
 

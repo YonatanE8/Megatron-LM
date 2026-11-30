@@ -106,7 +106,8 @@ def _observed(index, events):
     return result.any(axis=1)
 
 
-def _future(batch, channels, policy):
+def scheduled_context(batch, channels, policy):
+    """Index only origin-admissible evidence and the issued prediction grid."""
     w, events, p = batch.window, batch.events, policy.patches
     requested = sorted(
         (int64(w.origin_us - w.a_us + int64(dt, "query offset"), "relative query time"), cid, 0)
@@ -145,8 +146,14 @@ def _future(batch, channels, policy):
         )
     end = max([w.b_us, *(w.a_us + start + p.widths_us[cid] for start, cid, _ in requested)])
     context = index_patches(events, replace(w, b_us=end), p, include=allowed)
+    return context, keys
+
+
+def _future(batch, channels, policy):
+    context, keys = scheduled_context(batch, channels, policy)
+    w, events, p = batch.window, batch.events, policy.patches
     rows, teacher_keys, prediction, omitted = [], [], [], 0
-    for q, (start, cid, _) in enumerate(requested):
+    for q, (start, cid, _) in enumerate(keys.tolist()):
         lo = int64(w.a_us + start, "cell start")
         hi = int64(lo + p.widths_us[cid], "cell end")
         left, right = np.searchsorted(events.event_time_us, [lo, hi])

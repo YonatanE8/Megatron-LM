@@ -163,7 +163,11 @@ class Pretraining:
                     (lambda: get_train_state().consumed_train_samples) if s == "train" else None
                 ),
                 eval_batches=self.data.eval_batches,
-                epoch_order=self.data.train_order if s == "train" else None,
+                epoch_order=(
+                    self.data.train_order
+                    if s == "train" and "epoch_schedule" in self.data.contract
+                    else None
+                ),
             )
             for s in ("train", "validation", "test")
         )
@@ -184,59 +188,68 @@ class Pretraining:
         cp = parallel_state.get_context_parallel_group()
         if cp.size() > 1:
             group = cp
-        for i in windows:
-            fields = None
-            if group.rank() == 0:
-                x, q, t, plan = (
-                    self.prefetch.get(i, parallel_state.get_data_parallel_world_size())
-                    if self.prefetch is not None
-                    else self.data.views(i)
-                )
-                mapping = Alignment.from_keys(
-                    plan.queries,
-                    plan.teacher.keys,
-                    plan.prediction_rows,
-                    plan.teacher_rows,
-                    pool_cells=self.data.policy.mode == "future",
-                )
-                weights = self.data.cfg.pool_weights or {}
-                if weights.get("cell"):
-                    starts = plan.queries[mapping.predictions, 0]
-                    cells, groups = np.unique(starts, return_inverse=True)
-                    grouped_terms.append(
-                        (weights["cell"], torch.as_tensor(groups, device=device), len(cells))
+        payload = None
+        if group.rank() == 0:
+            payload = []
+            try:
+                for i in windows:
+                    x, q, t, plan = (
+                        self.prefetch.get(i, parallel_state.get_data_parallel_world_size())
+                        if self.prefetch is not None
+                        else self.data.views(i)
                     )
-                if weights.get("window"):
-                    groups = torch.zeros(len(mapping.predictions), dtype=torch.long, device=device)
-                    grouped_terms.append((weights["window"], groups, 1))
-                if self.pipeline_metadata:
-                    self.pipeline_metadata.send(
-                        i,
-                        (
-                            [len(x.channel), len(t.channel)],
-                            q,
-                            mapping.predictions,
-                            mapping.teachers,
-                            mapping.inverse,
-                        ),
+                    mapping = Alignment.from_keys(
+                        plan.queries,
+                        plan.teacher.keys,
+                        plan.prediction_rows,
+                        plan.teacher_rows,
+                        pool_cells=self.data.policy.mode == "future",
                     )
-                fields = (
-                    x.slots,
-                    x.geometry,
-                    x.channel,
-                    x.modality,
-                    q,
-                    t.slots,
-                    t.geometry,
-                    t.channel,
-                    t.modality,
-                    mapping.predictions,
-                    mapping.teachers,
-                    mapping.inverse,
-                )
-                if self.audit_dir and parallel_state.get_pipeline_model_parallel_rank() == 0:
-                    self.record_view(i, plan, fields, model.training)
-            fields = self.transfer_fields(fields, self._wire, group, device)
+                    weights = self.data.cfg.pool_weights or {}
+                    if weights.get("cell"):
+                        starts = plan.queries[mapping.predictions, 0]
+                        cells, groups = np.unique(starts, return_inverse=True)
+                        grouped_terms.append(
+                            (weights["cell"], torch.as_tensor(groups, device=device), len(cells))
+                        )
+                    if weights.get("window"):
+                        groups = torch.zeros(
+                            len(mapping.predictions), dtype=torch.long, device=device
+                        )
+                        grouped_terms.append((weights["window"], groups, 1))
+                    if self.pipeline_metadata:
+                        self.pipeline_metadata.send(
+                            i,
+                            (
+                                [len(x.channel), len(t.channel)],
+                                q,
+                                mapping.predictions,
+                                mapping.teachers,
+                                mapping.inverse,
+                            ),
+                        )
+                    fields = (
+                        x.slots,
+                        x.geometry,
+                        x.channel,
+                        x.modality,
+                        q,
+                        t.slots,
+                        t.geometry,
+                        t.channel,
+                        t.modality,
+                        mapping.predictions,
+                        mapping.teachers,
+                        mapping.inverse,
+                    )
+                    if self.audit_dir and parallel_state.get_pipeline_model_parallel_rank() == 0:
+                        self.record_view(i, plan, fields, model.training)
+                    payload.extend(fields)
+            except Exception as exc:
+                payload = exc
+        batch_fields = self.transfer_fields(payload, self._wire * len(windows), group, device)
+        for start in range(0, len(batch_fields), len(self._wire)):
+            fields = batch_fields[start : start + len(self._wire)]
             xs.append(EncodedViewInput(*fields[:4]))
             qs.append(fields[4])
             ts.append(EncodedViewInput(*fields[5:9]))
@@ -336,9 +349,9 @@ def launch(recipe, data, options, rest, *, callbacks):
         "--num-attention-heads",
         str(cfg.heads),
         "--seq-length",
-        str(cfg.max_tokens * 2),
+        str(getattr(recipe, "transport_length", cfg.max_tokens * 2)),
         "--max-position-embeddings",
-        str(cfg.max_tokens * 2),
+        str(max(cfg.max_tokens * 2, getattr(recipe, "transport_length", 0))),
         "--micro-batch-size",
         "1",
         "--global-batch-size",
@@ -429,10 +442,13 @@ def launch(recipe, data, options, rest, *, callbacks):
         data.contract["sequence_parallel"] = args.sequence_parallel
     if args.data_parallel_size * recipe.micro_batch > cfg.global_batch_size:
         raise ValueError("global batch must accommodate all data lanes")
-    if any(
+    if args.cuda_graph_impl != "none" or any(
         getattr(args, n, False)
         for n in (
             "overlap_param_gather",
+            "fp8",
+            "fp4",
+            "dynamic_context_parallel",
             "use_torch_fsdp2",
             "use_megatron_fsdp",
             "override_opt_param_scheduler",
@@ -467,6 +483,10 @@ def launch(recipe, data, options, rest, *, callbacks):
     if encoder_options(tc) != encoder_options(encoder_config(feat, descriptor)):
         descriptor["encoder_options"] = encoder_options(tc)
     if args.load:
+        saved = json.loads((Path(args.load) / "temporal.json").read_bytes())
+        if "epoch_schedule" not in saved.get("input", {}) and "epoch_schedule" in data.contract:
+            # Original descriptors use the same first epoch and have a finite training cursor.
+            data.contract.pop("epoch_schedule")
         complete_iteration(args.load, require_teacher=recipe.metric == "latent_mae")
         expected = json_bytes(descriptor)
         if (Path(args.load) / "temporal.json").read_bytes() != expected:

@@ -19,7 +19,7 @@ from examples.timeseries.data import TemporalDataset, digest, json_bytes
 from megatron.temporal_data.features import coordinates, materialize
 from megatron.temporal_data.patches import PatchPolicy, index_patches
 from megatron.temporal_data.schema import SchemaError, TemporalBatch
-from megatron.temporal_data.views import ViewPolicy, make_views, selection_seed
+from megatron.temporal_data.views import ViewPolicy, make_views, scheduled_context, selection_seed
 
 
 def hash_arrays(arrays):
@@ -274,6 +274,11 @@ class RecipeData(ViewReader):
             },
             "schedule": hashlib.sha256(json_bytes(self.indices)).hexdigest(),
         }
+        self.contract["epoch_schedule"] = {
+            "version": 1,
+            "windows": len(self.indices["train"]),
+            "view_seed": "pcg64-length-prefixed-v1",
+        }
         if cfg.attention_budget is not None:
             self.contract["attention_budget"] = cfg.attention_budget
         if cfg.pool_weights and not supervised:
@@ -300,8 +305,15 @@ class RecipeData(ViewReader):
                 reason = "split_horizon"
             else:
                 try:
-                    batch = self.ds[i]
-                    if supervised:
+                    future = not supervised and self.policy.mode == "future"
+                    batch = self.ds.read_window(
+                        i, evidence_end_us=self.evidence_end(w) if future else None
+                    )
+                    if future:
+                        prefix, queries = scheduled_context(batch, self.ds.channels, self.policy)
+                        sc, sq = len(prefix.keys), len(queries)
+                        st = sq * self.policy.teacher_subpatch_cap
+                    elif supervised:
                         e = batch.events
                         idx = index_patches(
                             e,
@@ -319,9 +331,7 @@ class RecipeData(ViewReader):
                             len(plan.teacher.keys),
                             len(plan.queries),
                         )
-                        if self.policy.mode == "future":
-                            st = sq * self.policy.teacher_subpatch_cap
-                        elif w.split == "train":
+                        if w.split == "train":
                             reason = plan.reason
                     length = [sc, st, sq]
                     # For later retrospective epochs, each branch can span the entire unmasked window.

@@ -9,7 +9,6 @@ import torch.distributed as dist
 from torch import nn
 
 from examples.timeseries.transport import PipelineMetadata
-from megatron.core.models.jepa.pipeline import envelope
 from megatron.core.models.timeseries.encoder import EncodedViewInput
 from megatron.core.models.timeseries.heads import PipelineTemporalHead, supervised_loss_sum
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -55,7 +54,7 @@ def test_pipeline_returns_gradient_for_every_microbatch(mode):
                 head.head.bias.zero_()
         for valid in (False, True):
             if stage == 0:
-                values = envelope(ctx, query, 4)
+                values = torch.cat((ctx, query)).reshape(4, 1, 2).clone()
                 assert values._base is None
                 dist.send(values, peer, group=pg.pp)
                 grad = torch.empty_like(values)
@@ -63,10 +62,10 @@ def test_pipeline_returns_gradient_for_every_microbatch(mode):
                 expected = torch.zeros_like(values)
                 if valid and mode == "full":
                     expected[:3, 0] = w.sum(dim=0) / 3
-                    expected[4, 0] = 1
+                    expected[3, 0] = 1
                 torch.testing.assert_close(grad, expected)
             else:
-                rx = torch.empty((8, 1, 2), device=device)
+                rx = torch.empty((4, 1, 2), device=device)
                 dist.recv(rx, peer, group=pg.pp)
                 rx.requires_grad_()
                 head.set_input_tensor([rx])

@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 
@@ -14,8 +15,10 @@ from examples.timeseries.checkpoint import load_encoder
 from examples.timeseries.data import digest
 from examples.timeseries.pretrain_jepa import Pretraining, launch, make_encoder
 from examples.timeseries.runner import RecipeData, SmokeConfig
+from examples.timeseries.tasks import LabelTable, SupervisedTask
 from examples.timeseries.transport import PipelineMetadata, share_fields
 from megatron.core import parallel_state
+from megatron.core.models.jepa.context import ContextLayout
 from megatron.core.models.timeseries.encoder import EncodedViewInput
 from megatron.core.models.timeseries.heads import (
     PipelineTemporalHead,
@@ -84,27 +87,32 @@ class Fitting(Pretraining):
         super().__init__(data)
         self.options = options
         payload = json.loads(options.labels.read_bytes())
-        if payload["manifest_sha256"] != data.contract["manifest"] or payload["task"] != "forecast":
-            raise ValueError("label manifest is incompatible with the selected dataset")
-        self.labels = {v["window_id"]: v for v in payload["labels"]}
-        if len(self.labels) != len(payload["labels"]) or set(self.labels) != {
-            w.window_id for w in data.ds.windows
-        }:
-            raise ValueError("missing, extra or duplicate forecast label keys")
+        legacy = options.task_spec is None
+        self.task = (
+            SupervisedTask(1, "forecast", "mae", 1, data.ds.channels[0].unit, (0,), (300_000_000,))
+            if legacy
+            else SupervisedTask(**json.loads(options.task_spec.read_bytes()))
+        )
+        self.labels = LabelTable(
+            self.task, payload, data.ds, data.contract["manifest"], legacy=legacy
+        )
+        self.transport_length = data.cfg.max_tokens + (
+            len(self.task.channels) if self.task.granularity == "forecast" else 0
+        )
         artifact = options.encoder / "encoder.pt" if options.encoder.is_dir() else options.encoder
         self.artifact = artifact
         self.data.contract["fit"] = {
             "mode": options.encoder_mode,
             "artifact": digest(artifact),
             "labels": digest(options.labels),
-            "task": "forecast",
+            "task": "forecast" if legacy else asdict(self.task),
         }
 
     def model_provider(
         self, pre_process=True, post_process=True, vp_stage=None, config=None, pg_collection=None
     ):
         if pg_collection.pp.size() > 1:
-            self.pipeline_metadata = PipelineMetadata(pg_collection.pp, ((torch.int64, 1),))
+            self.pipeline_metadata = PipelineMetadata(pg_collection.pp, ((torch.int64, 2),))
         encoder = make_encoder(
             self.data, config, pg_collection, pre_process=pre_process, post_process=post_process
         )
@@ -116,34 +124,35 @@ class Fitting(Pretraining):
             },
         )
         factory = (
-            partial(PipelineTemporalHead, capacity=self.data.cfg.max_tokens)
+            partial(PipelineTemporalHead, capacity=self.transport_length)
             if pg_collection.pp.size() > 1
             else TemporalHead
         )
-        return factory(
-            config,
-            encoder,
-            mode=self.options.encoder_mode,
-            granularity="forecast",
-            outputs=1,
-            horizon_width=2 * len(self.data.periods) + 1,
-            pg_collection=pg_collection,
-        )
+        # Pipeline stages allocate different encoder layers before the new head.
+        # Initialize the affine head from the task seed on every topology.
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(self.data.cfg.seed)
+            return factory(
+                config,
+                encoder,
+                mode=self.options.encoder_mode,
+                granularity=self.task.granularity,
+                outputs=self.task.outputs,
+                horizon_width=2 * len(self.data.periods) + 1,
+                pg_collection=pg_collection,
+            )
 
     def forward_step(self, iterator, model):
         i = next(iterator)
         data = self.data
         index = 0 if i is None else i % len(data.ds)
         w = data.ds.windows[index]
-        geom, channel, _ = coordinates(
-            np.array([[5 * 60_000_000, 0, 0]], dtype="<i8"), data.ds.channels, data.periods
-        )
         device = torch.device("cuda", torch.cuda.current_device())
         cp = parallel_state.get_context_parallel_group()
         prefix = None
         if self.pipeline_metadata and parallel_state.get_pipeline_model_parallel_rank() == 1:
-            (length,) = self.pipeline_metadata.receive(i)
-            nctx = int(length.item())
+            (wire_keys,) = self.pipeline_metadata.receive(i)
+            keys = wire_keys.numpy()
         else:
             fields = None
             if cp.rank() == 0:
@@ -160,39 +169,42 @@ class Fitting(Pretraining):
                 x = materialize(
                     batch, idx, data.ds.channels, data.ds.normalizer, data.patches, data.periods
                 )
-                fields = (x.slots, x.geometry, x.channel, x.modality)
-            prefix = EncodedViewInput(*share_fields(fields, self._features, cp, device))
-            nctx = len(prefix.channel)
+                fields = (x.slots, x.geometry, x.channel, x.modality, idx.keys)
+            *features, wire_keys = share_fields(
+                fields, self._features + ((torch.int64, 2),), cp, device
+            )
+            prefix = EncodedViewInput(*features)
+            keys = wire_keys.cpu().numpy()
             if self.pipeline_metadata:
-                self.pipeline_metadata.send(i, ([nctx],))
+                self.pipeline_metadata.send(i, (keys,))
+        nctx = len(keys)
+        grid, rows = self.task.grid(keys)
+        row_tensor = None if rows is None else torch.as_tensor(rows, device=device)
+        channel = geom = None
+        if self.task.granularity == "forecast":
+            scheduled = np.array([(h, c, 0) for h, c in grid], dtype="<i8")
+            geom, channel, _ = coordinates(scheduled, data.ds.channels, data.periods)
+            channel = torch.as_tensor(channel, device=device)
+            geom = torch.as_tensor(geom, device=device)
         opts = {"prefix_length": nctx} if self.pipeline_metadata else {}
-        pred = model(
-            prefix,
-            torch.as_tensor(channel, device=device),
-            torch.as_tensor(geom, device=device),
-            **opts,
-        )
+        pred = model(prefix, channel, geom, token_rows=row_tensor, **opts)
 
         def loss(output):
-            label = self.labels[w.window_id]
-            if (label["origin_us"], label["target_id"], label["horizon_us"]) != (
-                w.origin_us,
-                0,
-                5 * 60_000_000,
-            ):
-                raise ValueError(f"incorrect forecast label join for {w.window_id}")
-            valid = torch.tensor(
-                [
-                    parallel_state.get_context_parallel_rank() == 0
-                    and i is not None
-                    and nctx > 0
-                    and label["label_valid"]
-                ],
-                dtype=torch.bool,
-                device=device,
+            owned = grid
+            eligible = i is not None and nctx > 0
+            if cp.size() > 1:
+                if row_tensor is not None:
+                    positions, _ = ContextLayout(nctx, cp, device).owned_token_rows(row_tensor)
+                    owned = [grid[pos] for pos in positions.tolist()]
+                else:
+                    eligible = eligible and cp.rank() == 0
+            values, valid = self.labels.join(w.window_id, owned)
+            total, count, reports = supervised_loss_sum(
+                output,
+                torch.as_tensor(values, device=device),
+                torch.as_tensor(valid & eligible, device=device),
+                self.task.loss,
             )
-            y = torch.tensor([label["value"]], device=device)
-            total, count, reports = supervised_loss_sum(output, y, valid, "forecast")
             if model.training:
                 reports["_samples_seen"] = torch.tensor(int(i is not None), device=device)
             return total, count, reports
@@ -208,7 +220,9 @@ def main():
     parser.add_argument("--labels", type=Path, required=True)
     parser.add_argument("--encoder-mode", choices=["frozen", "full"], required=True)
     parser.add_argument("--audit-dir", type=Path)
-    parser.add_argument("--task", choices=["forecast"], required=True)
+    tasks = parser.add_mutually_exclusive_group(required=True)
+    tasks.add_argument("--task", choices=["forecast"])
+    tasks.add_argument("--task-spec", type=Path)
     opts, rest = parser.parse_known_args()
     data = RecipeData(opts.data_manifest, SmokeConfig.read(opts.run_config), supervised=True)
     launch(

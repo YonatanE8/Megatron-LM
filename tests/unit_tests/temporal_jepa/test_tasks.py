@@ -1,0 +1,62 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Independent sparse task and label oracles for different supervised heads."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from examples.timeseries.tasks import LabelTable, SupervisedTask
+
+
+@pytest.mark.parametrize(
+    "kind,loss,outputs,unit",
+    [
+        ("sequence", "multiclass", 3, "class"),
+        ("token", "binary", 1, "bit"),
+        ("forecast", "mae", 2, "kW"),
+        ("forecast", "mse", 2, "kW"),
+    ],
+)
+def test_fixed_grid_is_independent_of_sparse_supervised_labels(kind, loss, outputs, unit):
+    w = SimpleNamespace(window_id="w", origin_us=80, b_us=80, a_us=0)
+    ds = SimpleNamespace(windows=[w], channels={3: None, 8: None})
+    prefix = np.array([[0, 3, 0], [10, 8, 0], [20, 3, 0]])
+    task = SupervisedTask(
+        1,
+        kind,
+        loss,
+        outputs,
+        unit,
+        () if kind == "sequence" else (3,),
+        (5, 10) if kind == "forecast" else (),
+    )
+    fields = {
+        "sequence": {},
+        "token": {"start_us": 20, "channel_id": 3, "ordinal": 0},
+        "forecast": {"horizon_us": 10, "target_id": 3},
+    }[kind]
+    value = {"sequence": 2, "token": 0, "forecast": [1.5, -3]}[kind]
+    payload = {
+        "version": 1,
+        "granularity": kind,
+        "unit": unit,
+        "manifest_sha256": "digest",
+        "labels": [],
+    }
+    grid, rows = task.grid(prefix)
+    empty = LabelTable(task, payload, ds, "digest")
+    assert not empty.join(w.window_id, grid)[1].any()
+    if kind == "token":
+        assert rows.tolist() == [0, 2] and grid == [(0, 3, 0), (20, 3, 0)]
+    if kind == "forecast":
+        assert grid == [(5, 3), (10, 3)]
+    payload["labels"].append(
+        {"window_id": "w", "origin_us": 80, "label_valid": True, "value": value, **fields}
+    )
+    y, valid = LabelTable(task, payload, ds, "digest").join("w", grid)
+    assert valid.tolist() == [False] * (len(grid) - 1) + [True]
+    np.testing.assert_array_equal(y[-1].reshape(-1), np.array(value).reshape(-1))
+    payload["labels"].append(payload["labels"][0].copy())
+    with pytest.raises(ValueError, match="duplicate"):
+        LabelTable(task, payload, ds, "digest")
