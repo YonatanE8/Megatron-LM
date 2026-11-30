@@ -257,3 +257,22 @@ def test_supplied_split_groups_and_ambiguous_availability(tmp_path):
         f.write("d,r,2,5,15,unavailable,110,0\n")
     with pytest.raises(SchemaError, match="overlapping availability"):
         prepare_events(src, tmp_path / "ambiguous")
+
+
+def test_external_sort_crosses_batch_boundary_with_exact_retransmission(tmp_path):
+    src = source_dir(tmp_path / "source")
+    csv = src / "events.csv"
+    header = csv.read_text().splitlines()[0]
+
+    def line(i):
+        return f"d,a,,r,1,0,1,0,{i},1,{i},1,0\n"
+
+    with csv.open("w") as stream:
+        stream.write(header + "\n")
+        stream.writelines(line(i) for i in reversed(range(8201)))
+        stream.write(line(8192))
+    ds = TemporalDataset(prepare_events(src, tmp_path / "out"))
+    e = ds[0].events
+    np.testing.assert_array_equal(e.source_seq, np.arange(8201))
+    np.testing.assert_array_equal(e.value, np.arange(8201, dtype=np.float32))
+    assert e.flag_known.all() and not e.flag_value.any()

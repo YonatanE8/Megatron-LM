@@ -96,6 +96,11 @@ class EventBatch:
             shape = (n, nflags) if name.startswith("flag_") else (n,)
             if col.dtype != dtype or col.shape != shape:
                 raise SchemaError(f"{name}: expected {shape}/{dtype}, got {col.shape}/{col.dtype}")
+        if n > 262144:
+            # One shared boundary row also validates ordering across adjacent batches.
+            for start in range(0, n, 262143):
+                self.select(slice(start, start + 262144)).validate(channels, nflags)
+            return
         if not np.isfinite(self.value).all() or np.any(self.value[~self.observed] != 0):
             raise SchemaError("nonfinite value or noncanonical missing value")
         if np.any(self.flag_value & ~self.flag_known) or np.any(

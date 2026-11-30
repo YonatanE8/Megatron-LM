@@ -190,24 +190,24 @@ def publish(root, registry, windows, records, *, splits, availability=(), proven
             indexed[key] = {
                 name: blob(name + ".npy", getattr(batch, name)) for name in COLUMN_TYPES
             }
+            start, stop = 0, len(batch.value)
             if splits["mode"] == "chronological":
-                lo, hi = splits["intervals"]["train"]
-                train = (batch.event_time_us >= lo) & (batch.event_time_us < hi)
-            else:
-                train = by_record[key][0].split == "train"
-            for cid in channels:
-                sample = batch.value[train & batch.observed & (batch.channel_id == cid)].astype(
-                    "float64"
-                )
-                if sample.size:
-                    n, avg, m2 = totals[cid]
-                    count = n + sample.size
-                    delta = sample.mean() - avg
-                    totals[cid] = (
-                        count,
-                        avg + delta * sample.size / count,
-                        m2 + sample.var() * sample.size + delta**2 * n * sample.size / count,
-                    )
+                start, stop = np.searchsorted(batch.event_time_us, splits["intervals"]["train"])
+            elif by_record[key][0].split != "train":
+                stop = 0
+            for j in range(start, stop, 262144):
+                part = batch.select(slice(j, min(j + 262144, stop)))
+                for cid in channels:
+                    sample = part.value[part.observed & (part.channel_id == cid)].astype("float64")
+                    if sample.size:
+                        n, avg, m2 = totals[cid]
+                        count = n + sample.size
+                        delta = sample.mean() - avg
+                        totals[cid] = (
+                            count,
+                            avg + delta * sample.size / count,
+                            m2 + sample.var() * sample.size + delta**2 * n * sample.size / count,
+                        )
         if set(owners) != set(indexed):
             raise SchemaError("missing indexed record, including an explicit empty recording")
         stats = {

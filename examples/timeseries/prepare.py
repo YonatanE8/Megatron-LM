@@ -7,11 +7,12 @@ import hashlib
 import json
 import math
 import os
-from collections import defaultdict
+import sqlite3
+from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from zipfile import ZipFile
 
 import numpy as np
@@ -44,11 +45,8 @@ def _number(raw, name):
     return int64(int(raw, 10), name)
 
 
-def event_records(source, registry, windows):
-    """Canonicalize per-record rows and coalesce only identical retransmissions."""
+def _wire_rows(source, registry, owners):
     channels = validate_registry(registry)
-    owners = {w.record_key: (w.entity_id, w.encounter_id) for w in windows}
-    rows = defaultdict(dict)
     with (source / "events.csv").open(newline="", encoding="utf8") as stream:
         for line, row in enumerate(csv.DictReader(stream), 2):
             key = (row["dataset_id"], row["record_id"])
@@ -75,20 +73,62 @@ def event_records(source, registry, windows):
             ):
                 raise SchemaError(f"events.csv:{line}: invalid observed value")
             flags = registry["flags"]
-            fk = tuple(bit(row[f"flag_known.{f}"]) for f in flags)
-            fv = tuple(bit(row[f"flag_value.{f}"]) and k for f, k in zip(flags, fk))
-            payload = (tick, known, obs, value, fk, fv)
-            if rows[key].setdefault(identity, payload) != payload:
-                raise SchemaError(f"events.csv:{line}: conflicting event {key}, {identity}")
-    for key in sorted(owners):
-        ordered = [(*ident, *p) for ident, p in sorted(rows.pop(key, {}).items())]
-        columns = {}
-        for i, (name, dtype) in enumerate(COLUMN_TYPES.items()):
-            col = np.array([r[i] for r in ordered], dtype=dtype)
-            if name.startswith("flag_"):
-                col = col.reshape(len(ordered), len(registry["flags"]))
-            columns[name] = col
-        yield key, EventBatch(**columns)
+            fk = bytes(bit(row[f"flag_known.{f}"]) for f in flags)
+            fv = bytes(bit(row[f"flag_value.{f}"]) and k for f, k in zip(flags, fk))
+            yield line, (*key, *identity), (tick, known, obs, value, fk, fv)
+
+
+def event_records(source, registry, windows):
+    """Externally order unsorted CSV records and coalesce identical retransmissions."""
+    owners = {w.record_key: (w.entity_id, w.encounter_id) for w in windows}
+    flag_count = len(registry["flags"])
+    with TemporaryDirectory() as tmp, closing(sqlite3.connect(Path(tmp) / "rows.sqlite")) as db:
+        db.execute("""CREATE TABLE events (
+            dataset TEXT, recording TEXT, tick INTEGER, channel INTEGER, seq INTEGER,
+            available INTEGER, known INTEGER, observed INTEGER, val REAL, flags BLOB, bits BLOB,
+            PRIMARY KEY(dataset,recording,tick,channel,seq)
+        ) WITHOUT ROWID""")
+        for line, identity, payload in _wire_rows(source, registry, owners):
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?)", (*identity, *payload)
+            )
+            if not inserted.rowcount:
+                stored = db.execute(
+                    """SELECT available,known,observed,val,flags,bits FROM events
+                                      WHERE (dataset,recording,tick,channel,seq)=(?,?,?,?,?)""",
+                    identity,
+                ).fetchone()
+                if stored != payload:
+                    raise SchemaError(f"events.csv:{line}: conflicting event {identity}")
+        db.commit()
+        for key in sorted(owners):
+            size = db.execute(
+                "SELECT count(*) FROM events WHERE dataset=? AND recording=?", key
+            ).fetchone()[0]
+            with TemporaryDirectory(dir=tmp) as shard:
+                cols = {}
+                for name, dtype in COLUMN_TYPES.items():
+                    shape = (size, flag_count) if name.startswith("flag_") else (size,)
+                    cols[name] = np.lib.format.open_memmap(
+                        Path(shard) / f"{name}.npy", mode="w+", dtype=dtype, shape=shape
+                    )
+                rows = db.execute(
+                    """SELECT tick,channel,seq,available,known,observed,val,flags,bits
+                                    FROM events WHERE dataset=? AND recording=? ORDER BY tick,channel,seq""",
+                    key,
+                )
+                start = 0
+                while batch := rows.fetchmany(8192):
+                    end = start + len(batch)
+                    for (name, col), values in zip(cols.items(), zip(*batch), strict=True):
+                        if name.startswith("flag_"):
+                            col[start:end] = np.frombuffer(b"".join(values), dtype=bool).reshape(
+                                len(batch), flag_count
+                            )
+                        else:
+                            col[start:end] = values
+                    start = end
+                yield key, EventBatch(**cols)
 
 
 def prepare_events(source, output):
