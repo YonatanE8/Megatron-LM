@@ -55,6 +55,7 @@ def test_pipeline_returns_gradient_for_every_microbatch(mode):
         for valid in (False, True):
             if stage == 0:
                 values = envelope(ctx, query, 4)
+                assert values._base is None
                 dist.send(values, peer, group=pg.pp)
                 grad = torch.empty_like(values)
                 dist.recv(grad, peer, group=pg.pp)
