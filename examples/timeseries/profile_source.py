@@ -2,33 +2,22 @@
 """Profile bounded waveform and event reads through identical measured-data optimizer steps."""
 
 import argparse
-import hashlib
 import json
 import resource
 import time
 from dataclasses import fields
 from pathlib import Path
 
-import numpy as np
 import torch
 import torch.distributed as dist
 
 from examples.timeseries.callbacks import MomentumCallback
 from examples.timeseries.pretrain_jepa import Pretraining, launch
-from examples.timeseries.runner import RecipeData, SmokeConfig
+from examples.timeseries.runner import RecipeData, SmokeConfig, hash_arrays
 from examples.timeseries.transport import share_fields
 from examples.timeseries.waveform_fixture import ARRAYS, open_native
 from megatron.temporal_data.schema import EventBatch
 from megatron.training.callbacks import Callback
-
-
-def hash_arrays(arrays):
-    h = hashlib.sha256()
-    for value in arrays:
-        h.update(value.dtype.str.encode())
-        h.update(np.asarray(value.shape, dtype="<i8").tobytes())
-        h.update(value.tobytes())
-    return h.hexdigest()
 
 
 class SourceProfile(RecipeData):

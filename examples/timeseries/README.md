@@ -166,7 +166,9 @@ Only observations and revisions available at the origin can enter the student. T
 teacher reads the scheduled evidence horizon within the split. Patches in an overlapping
 derivation family are withheld together. To prepare views on separate CPU processes,
 pass `--view-workers 2` to pretraining. The default is synchronous. Prefetch operates
-on immutable window indices and recovery uses the committed real-window count.
+on immutable window indices and recovery uses the committed real-window count. Training
+and evaluation audit traces include a digest of the typed inputs and target alignment
+alongside the window and view identities.
 Set `bucket_windows` in the YAML to group nearby training windows by visible context
 length within each span of the seeded schedule. The default of one preserves the
 original order. Validation and test retain their chronological ordering.

@@ -21,7 +21,13 @@ from examples.timeseries.checkpoint import (
     publish_descriptor,
 )
 from examples.timeseries.data import json_bytes
-from examples.timeseries.runner import PrefetchedViews, RecipeData, SmokeConfig, WindowSchedule
+from examples.timeseries.runner import (
+    PrefetchedViews,
+    RecipeData,
+    SmokeConfig,
+    WindowSchedule,
+    hash_arrays,
+)
 from examples.timeseries.transport import PipelineMetadata, share_fields
 from megatron.core import parallel_state
 from megatron.core.enums import ModelType
@@ -228,7 +234,7 @@ class Pretraining:
                     mapping.inverse,
                 )
                 if self.audit_dir and parallel_state.get_pipeline_model_parallel_rank() == 0:
-                    self.record_view(i, plan, model.training)
+                    self.record_view(i, plan, fields, model.training)
             fields = self.transfer_fields(fields, self._wire, group, device)
             xs.append(EncodedViewInput(*fields[:4]))
             qs.append(fields[4])
@@ -275,8 +281,8 @@ class Pretraining:
 
         return loss
 
-    def record_view(self, i, plan, training):
-        """Record only stable source identities and indices for exact restart validation."""
+    def record_view(self, i, plan, fields, training):
+        """Record stable view identities and the exact input and alignment bytes for replay."""
         phase = "train" if training else "eval"
         rank = parallel_state.get_data_parallel_rank()
         view_hash = hashlib.sha256()
@@ -295,6 +301,7 @@ class Pretraining:
                     {
                         "window": self.data.ds.windows[i].window_id if i is not None else None,
                         "view": view_hash.hexdigest(),
+                        "input_sha256": hash_arrays(fields),
                         "support": len(plan.prediction_rows),
                         "cursor": get_train_state().consumed_train_samples,
                     }

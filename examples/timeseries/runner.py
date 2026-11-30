@@ -16,6 +16,16 @@ from megatron.temporal_data.schema import TemporalBatch
 from megatron.temporal_data.views import ViewPolicy, make_views
 
 
+def hash_arrays(arrays):
+    """Fingerprint the dtype, shape and ordered bytes of each CPU field."""
+    h = hashlib.sha256()
+    for value in arrays:
+        h.update(value.dtype.str.encode())
+        h.update(np.asarray(value.shape, dtype="<i8").tobytes())
+        h.update(value.tobytes())
+    return h.hexdigest()
+
+
 @dataclass(frozen=True)
 class SmokeConfig:
     """Physical-time geometry, encoder and optimizer-update profile for the UCI fixture."""

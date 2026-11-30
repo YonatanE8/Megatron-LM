@@ -5,14 +5,31 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from examples.timeseries.runner import hash_arrays
 from examples.timeseries.transport import share_fields
 from megatron.core import dist_checkpointing
 from megatron.core.models.bert.bert_layer_specs import get_bert_layer_with_transformer_engine_spec
 from megatron.core.models.timeseries.encoder import EncodedViewInput, TemporalEncoder
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.rerun_state_machine import RerunDataIterator, RerunMode, get_rerun_state_machine
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
+
+
+def test_replay_digest_detects_mutated_buffered_tensor(monkeypatch):
+    state = get_rerun_state_machine()
+    monkeypatch.setattr(state, "mode", RerunMode.VALIDATE_RESULTS)
+    # The trainer snapshots a batch mapping shallowly. Mutation through a tensor
+    # alias preserves its row identity and must still invalidate the replay trace.
+    batch = RerunDataIterator(iter([{"rows": torch.tensor([2]), "slots": torch.zeros(1)}]))
+    first = next(batch)
+    digest = hash_arrays([first["rows"].numpy(), first["slots"].numpy()])
+    first["slots"].fill_(3)
+    batch.rewind()
+    replay = next(batch)
+    assert replay["rows"].tolist() == [2]
+    assert hash_arrays([replay["rows"].numpy(), replay["slots"].numpy()]) != digest
 
 
 def test_typed_transport_preserves_large_clocks_empty_rows_and_known_false(monkeypatch):
