@@ -49,4 +49,4 @@ encoder.
 The worked example prepares both timelines of the public UCI household-power fixture.
 It includes runnable commands for eight-update training, a three-plus-five restart,
 encoder export, both forecast fit modes, layout selection and rollback.
-[Public-data example and commands](https://github.com/YonatanE8/Megatron-LM/blob/98a5afa81bc8f537695e2f55e8c8e2b51875b060/examples/timeseries/README.md)
+[Public-data example and commands](https://github.com/YonatanE8/Megatron-LM/blob/ye_temporal_release/examples/timeseries/README.md)

@@ -135,6 +135,28 @@ fixture and start a separate run with its manifest. FLOP estimates in the shared
 use its language-model formula. Compare temporal workloads by measured observations and
 eligible queries per second.
 
+### Define another supervised task
+
+Pass `--task-spec task.json` to the same fitting command. This example emits two
+forecast queries for each of channels 0 and 2, with scalar outputs:
+
+```json
+{"version": 1, "granularity": "forecast", "loss": "mae", "outputs": 1,
+ "unit": "kW", "channels": [0, 2], "horizons_us": [60000000, 300000000]}
+```
+
+Use `sequence` for one pooled prediction per window, or `token` for visible patch rows
+with optional channel filtering. Use `binary` for one logit, `multiclass` for class
+logits, or `mae`/`mse` for continuous output vectors in the declared unit. The label
+JSON contains `version: 1`, the manifest SHA-256 in `manifest_sha256`, matching
+`granularity` and `unit`, and a `labels` array. Each entry names `window_id`,
+`origin_us`, `label_valid` and `value`. Forecast rows additionally name `target_id`
+and `horizon_us`. Token rows name `channel_id`, `start_us` relative to the window
+start, and `ordinal`. A missing or invalid label contributes zero support. The trainer
+generates the task grid from the visible input before joining labels. The task and
+label digest participate in strict restart checks. The prepared UCI label file uses
+the original `--task forecast` contract.
+
 ## Availability, split ownership and forecasting
 
 A version-one reader accepts additive window annotations. An omitted encounter ID is the
@@ -187,6 +209,21 @@ For a token-level head under fixed CP2, pass the globally scheduled token rows t
 head and index labels with the positions returned by `ContextLayout.owned_token_rows`.
 The local predictions and labels preserve their relative order, including on an empty owner.
 
+Set `view.target_channels` and/or `view.target_families` to restrict retrospective
+prediction to registered target channels. For independent masking, `target_groups`
+selects a fixed number of time/family groups. The positive integer
+`min_target_cells`, `min_context_cells` and `max_attempts` default to one. Coverage
+counts distinct channel/time cells. The audit records the number of attempts,
+target groups, omitted teacher rows and the reason for an empty selection.
+
+The training schedule pads the tail of each epoch and advances by real windows.
+The next epoch deterministically reshuffles training IDs and reseeds views. Evaluation
+keeps chronological order. Set `MEGATRON_TEMPORAL_INDEX_DIR` to a shared writable cache
+for distributed launches. One process builds each immutable admission index under a
+file lock. Other processes read the compact index and open recording payloads on
+demand. The optional `attention_budget` bounds context, teacher and predictor attention
+work per window. A prospective teacher uses its scheduled capacity during admission.
+
 ## Execution profiles
 
 | Mode | Pretraining options and constraints |
@@ -195,14 +232,14 @@ The local predictions and labels preserve their relative order, including on an 
 | Padded or packed | Use `--layout padded` or `--layout thd` with `--micro-batch-size 2 --bf16 --attention-backend fused`. Context, teacher and predictor have separate document boundaries. `thd` requires a supported native half-precision kernel. |
 | Tensor and sequence parallel | Add `--tensor-model-parallel-size 2` and optionally `--sequence-parallel`. Features and indices retain their separate wire types. |
 | Distributed optimizer | Add `--use-distributed-optimizer --bf16`. Use synchronous parameter gathering for this example. `--dist-ckpt-optim-fully-reshardable` records parameter-addressable moments for topology comparisons. |
-| Fixed pipeline | Use `--pipeline-model-parallel-size 2`, TP1, CP1, noninterleaved dense windows and an even encoder depth. The predictor and supervised head are last-stage modules. |
+| Fixed pipeline | Use `--pipeline-model-parallel-size 2`, TP1, CP1, noninterleaved dense windows and an even encoder depth. The predictor and supervised head are last-stage modules. Supervised fitting sends one activation buffer with a bounded prefix and one lookup row per distinct forecast channel. Only prefix rows enter the next encoder stage. |
 | Fixed context | Use `--context-parallel-size 2 --bf16 --attention-backend fused`, TP1, PP1 and dense single-window input. Teacher evidence and query ownership are resolved separately. CP rank zero owns each sequence-level label. |
-| Supervised fitting | Single-window sequence, token and forecast heads accept a fresh output dimension. The public example fits its five-minute forecast. Standalone supervised encoder imports use TP1. CP token-local heads require an explicit owner map and are outside this example. |
+| Supervised fitting | Single-window sequence, token and forecast heads accept a fresh output dimension. The public example fits its five-minute forecast. Standalone supervised encoder imports use TP1. The fitter assigns each token label to its unique CP owner. |
 
 Keep the checkpoint topology when doing an exact restart. The exporter reconstructs full
-encoder weights in an isolated, one-rank process group. A version-two artifact binds its
+encoder weights in an isolated, one-rank process group. A version-three artifact records source topology, global tensor sizes, chunk offsets and sizes, and dense tensor bindings. It binds its
 feature and normalization metadata to backbone options including activation, normalization
-and attention dimensions. The loader also reads original v1 smoke artifacts with the
+and attention dimensions. The loader also reads v2 artifacts and v1 smoke artifacts with the
 original default backbone settings. Compare both exports with the distributed checkpoint
 on all validation windows as follows.
 
@@ -262,7 +299,7 @@ The four-GPU functional case lives in
 `tests/functional_tests/test_cases/temporal_jepa/pretrain_dense/`. Its GB300 recipe runs
 the standard functional shell harness and checks all eight integer supervision counts.
 Provide the original ZIP as `uci-household.zip` in `MEGATRON_UCI_CACHE` (default
-`/opt/data`). The empty-update, replay and parallel-parity cases in the same directory
+`/opt/data`). The GB300 recipe also registers `restart_transfer` and `parallel_parity`. Replay either locally with `bash tests/functional_tests/test_cases/temporal_jepa/workflow.sh CASE /path/to/uci-household.zip /fresh/output` on four GPUs. The restart product measures identical post-checkpoint iterations and verifies both fit modes. The empty-update and replay cases in the same directory
 exercise the optimizer, rerun state machine and distributed checkpoint readers directly.
 
 For rollback, retain each immutable input and complete checkpoint directory. Use the
