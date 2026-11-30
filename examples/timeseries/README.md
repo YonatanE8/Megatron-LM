@@ -63,7 +63,7 @@ filesystem. Each output directory identifies one immutable version. Repeating a 
 publication with identical inputs converges on the same manifest. Choose a new output
 directory for changed data. The reader verifies every referenced digest on open. Forecast
 labels are written separately to `labels.json`, bound to the published manifest digest.
-The neutral CSV importer currently holds the unsorted input in memory during canonicalization.
+The CSV importer uses a temporary on-disk index to order rows and detect conflicting retransmissions. Set `TMPDIR` to a location with space for the input index and one recording.
 
 Run the offline tests with the real ZIP provisioned locally.
 
