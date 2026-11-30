@@ -22,6 +22,7 @@ Guides for Megatron Core training and inference features.
 - [MoE Paged Stash](paged_stash.md)
 - [Tokenizers](tokenizers.md)
 - [Megatron Energon](megatron_energon.md)
+- [Temporal JEPA](temporal_jepa.md)
 - [Megatron RL](megatron_rl.md)
 - [Offline Logits Knowledge Distillation](offline_logits_distillation.md)
 - [Inference User Guide](../../mcore-inference-user-guide.md)

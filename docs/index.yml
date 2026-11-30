@@ -112,6 +112,9 @@ navigation:
       - page: "Megatron RL"
         path: ./user-guide/features/megatron_rl.md
         slug: megatron-rl
+      - page: "Temporal JEPA"
+        path: ./user-guide/features/temporal_jepa.md
+        slug: temporal-jepa
       - page: "Tokenizers"
         path: ./user-guide/features/tokenizers.md
         slug: tokenizers
