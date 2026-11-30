@@ -47,8 +47,6 @@ class TemporalHead(MegatronModule):
         cp = getattr(self.pg_collection, "cp", None)
         layout = None
         if cp is not None and cp.size() > 1:
-            if self.granularity == "token":
-                raise ValueError("time-local CP heads require an explicit query owner map")
             layout = ContextLayout(len(prefix.channel), cp, prefix.channel.device)
             prefix = layout.view(prefix)
         with torch.set_grad_enabled(torch.is_grad_enabled() and not self.frozen):
@@ -58,6 +56,12 @@ class TemporalHead(MegatronModule):
                 if self.granularity == "forecast"
                 else None
             )
+        if self.granularity == "token":
+            if token_rows is None:
+                raise ValueError("a token head requires explicit logical row indices")
+            if layout is not None:
+                _, token_rows = layout.owned_token_rows(token_rows)
+            return self.head(h.index_select(0, token_rows).to(self.head.weight.dtype))
         pooled = (
             pool_context(h, layout)
             if layout is not None
@@ -65,8 +69,6 @@ class TemporalHead(MegatronModule):
         )
         if self.granularity == "forecast":
             x = torch.cat((pooled.expand(len(channel), -1), channel, horizons), dim=-1)
-        elif self.granularity == "token":
-            x = h.index_select(0, token_rows)
         else:
             x = pooled
         return self.head(x.to(self.head.weight.dtype))

@@ -50,6 +50,13 @@ class ContextLayout:
         shape = (self.physical - self.rows, *values.shape[1:])
         return torch.cat((values, values.new_zeros(shape)), dim=0).index_select(0, self.indices)
 
+    def owned_token_rows(self, token_rows):
+        """Return label positions owned here and the corresponding local hidden rows."""
+        owner = self.long(self.owner).index_select(0, token_rows)
+        positions = torch.nonzero(owner == self.group.rank(), as_tuple=True)[0]
+        local = self.long(self.local).index_select(0, token_rows.index_select(0, positions))
+        return positions, local
+
     def view(self, features):
         return replace(
             features,

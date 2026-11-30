@@ -10,7 +10,10 @@ from megatron.core.models.jepa.context import (
     pool_context,
     route_rows,
 )
+from megatron.core.models.timeseries.encoder import EncodedViewInput
+from megatron.core.models.timeseries.heads import TemporalHead
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -53,5 +56,52 @@ def test_cp_query_routing_counts_and_pooling():
         else:
             assert len(target) == len(pred) == len(owners) == 0
         assert rows.tolist() == list(range(len(target)))
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_cp_token_head_owns_each_requested_label_once():
+    Utils.initialize_model_parallel(1, 1, context_parallel_size=2)
+    try:
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        device = torch.device("cuda", torch.cuda.current_device())
+        config = TransformerConfig(num_layers=1, hidden_size=2, num_attention_heads=1)
+
+        class Slots(torch.nn.Module):
+            def forward(self, view):
+                return view.slots
+
+        head = TemporalHead(
+            config,
+            Slots(),
+            mode="full",
+            granularity="token",
+            outputs=1,
+            horizon_width=0,
+            pg_collection=pg,
+        ).to(device)
+        with torch.no_grad():
+            head.head.weight.copy_(torch.tensor([[2.0, -1.0]], device=device))
+            head.head.bias.fill_(3.0)
+        values = torch.arange(14, dtype=torch.float32, device=device).reshape(7, 2).requires_grad_()
+        ids = torch.arange(7, device=device)
+        prefix = EncodedViewInput(values, values, ids, ids)
+        for queries in ([0, 3, 6, 3], [0, 6]):
+            values.grad = None
+            rows = torch.tensor(queries, device=device)
+            positions, _ = ContextLayout(7, pg.cp, device).owned_token_rows(rows)
+            result = head(prefix, token_rows=rows)
+            # In a 7-of-8 zigzag partition rank zero owns 0,1,6 and rank one 2..5.
+            owned = [i for i, r in enumerate(queries) if (r in (0, 1, 6)) == (pg.cp.rank() == 0)]
+            assert positions.tolist() == owned
+            expect = [queries[i] for i in owned]
+            torch.testing.assert_close(
+                result.flatten(), (2 * values[:, 0] - values[:, 1] + 3)[expect]
+            )
+            result.sum().backward()
+            grad = torch.zeros_like(values)
+            for r in expect:
+                grad[r] += grad.new_tensor([2, -1])
+            torch.testing.assert_close(values.grad, grad)
     finally:
         Utils.destroy_model_parallel()

@@ -162,11 +162,18 @@ teacher reads the scheduled evidence horizon within the split. Patches in an ove
 derivation family are withheld together. To prepare views on separate CPU processes,
 pass `--view-workers 2` to pretraining. The default is synchronous. Prefetch operates
 on immutable window indices and recovery uses the committed real-window count.
+Set `bucket_windows` in the YAML to group nearby training windows by visible context
+length within each span of the seeded schedule. The default of one preserves the
+original order. Validation and test retain their chronological ordering.
 
 The `momentum` field accepts a constant or
 `{version: 1, start: 0.99, end: 0.999, updates: 1000}`. The linear schedule starts at
 successful update zero, reaches its endpoint after the specified number of updates and
 then holds it. Globally empty or overflowed steps preserve the EMA update counter.
+
+For a token-level head under fixed CP2, pass the globally scheduled token rows to the
+head and index labels with the positions returned by `ContextLayout.owned_token_rows`.
+The local predictions and labels preserve their relative order, including on an empty owner.
 
 ## Execution profiles
 
