@@ -74,8 +74,9 @@ elif [[ "$case_name" == supervised_tasks ]]; then
             for lane in 0 1; do
                 modes=(frozen full); pairs=("$pair_a" "$pair_b")
                 name="$kind-$topology-${modes[lane]}"
-                CUDA_VISIBLE_DEVICES="${pairs[lane]}" "${two[@]}" -m examples.timeseries.finetune "${common[@]}"                     --encoder "$out/online" --encoder-mode "${modes[lane]}" \
-                    --task-spec "$out/tasks/$kind-task.json"                     \
+                CUDA_VISIBLE_DEVICES="${pairs[lane]}" "${two[@]}" -m examples.timeseries.finetune "${common[@]}" \
+                    --encoder "$out/online" --encoder-mode "${modes[lane]}" \
+                    --task-spec "$out/tasks/$kind-task.json" \
                     --labels "$out/tasks/$kind-labels.json" \
                     --audit-dir "$out/$name" --train-iters 2 "${flags[@]}" >"$out/$name.log" 2>&1 & pids[lane]=$!
             done
@@ -90,7 +91,7 @@ elif [[ "$case_name" == parallel_parity ]]; then
         shift 2
         local dest="$out/$name"
         mkdir -p "$dest"
-        python -m torch.distributed.run --standalone --nproc-per-node="$ranks" "$root/parallel_parity/train.py" "${common[@]}"             \
+        python -m torch.distributed.run --standalone --nproc-per-node="$ranks" "$root/parallel_parity/train.py" "${common[@]}" \
             --source-weights "$out/source" --train-iters 2 --save-interval 1 \
             --audit-dir "$dest/trace" --save "$dest/save" "$@" >"$dest/train.log" 2>&1
     }

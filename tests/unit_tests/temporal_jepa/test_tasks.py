@@ -20,7 +20,7 @@ from examples.timeseries.tasks import LabelTable, SupervisedTask
 )
 def test_fixed_grid_is_independent_of_sparse_supervised_labels(kind, loss, outputs, unit):
     w = SimpleNamespace(window_id="w", origin_us=80, b_us=80, a_us=0)
-    ds = SimpleNamespace(windows=[w], channels={3: None, 8: None})
+    ds = SimpleNamespace(windows=[w], channels={3: None, 8: None}, splits={"mode": "entity"})
     prefix = np.array([[0, 3, 0], [10, 8, 0], [20, 3, 0]])
     task = SupervisedTask(
         1,
@@ -60,3 +60,38 @@ def test_fixed_grid_is_independent_of_sparse_supervised_labels(kind, loss, outpu
     payload["labels"].append(payload["labels"][0].copy())
     with pytest.raises(ValueError, match="duplicate"):
         LabelTable(task, payload, ds, "digest")
+
+
+def test_forecast_labels_respect_half_open_split_without_removing_queries():
+    window = SimpleNamespace(window_id="history", origin_us=80, split="train")
+    dataset = SimpleNamespace(
+        windows=[window],
+        channels={3: None},
+        splits={"mode": "chronological", "intervals": {"train": [0, 90]}},
+    )
+    task = SupervisedTask(1, "forecast", "mae", 1, "kW", (3,), (9, 10, 20))
+    grid, _ = task.grid(None)
+    rows = [
+        {
+            "window_id": "history",
+            "origin_us": 80,
+            "horizon_us": h,
+            "target_id": 3,
+            "label_valid": h == 9,
+            "value": 0.0,
+        }
+        for h in (9, 10)
+    ]
+    payload = {
+        "manifest_sha256": "digest",
+        "version": 1,
+        "unit": "kW",
+        "granularity": "forecast",
+        "labels": rows,
+    }
+    labels = LabelTable(task, payload, dataset, "digest")
+    assert grid == [(9, 3), (10, 3), (20, 3)]
+    assert labels.join("history", grid)[1].tolist() == [True, False, False]
+    rows[1]["label_valid"] = True
+    with pytest.raises(ValueError, match="crosses its chronological split"):
+        LabelTable(task, payload, dataset, "digest")

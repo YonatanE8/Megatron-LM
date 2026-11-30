@@ -152,7 +152,7 @@ JSON contains `version: 1`, the manifest SHA-256 in `manifest_sha256`, matching
 `granularity` and `unit`, and a `labels` array. Each entry names `window_id`,
 `origin_us`, `label_valid` and `value`. Forecast rows additionally name `target_id`
 and `horizon_us`. Token rows name `channel_id`, `start_us` relative to the window
-start, and `ordinal`. A missing or invalid label contributes zero support. The trainer
+start, and `ordinal`. A missing or invalid label contributes zero support. An observed forecast outcome must lie within its window’s chronological split. The trainer
 generates the task grid from the visible input before joining labels. The task and
 label digest participate in strict restart checks. The prepared UCI label file uses
 the original `--task forecast` contract.

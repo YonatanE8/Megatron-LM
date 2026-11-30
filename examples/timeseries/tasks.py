@@ -110,6 +110,11 @@ class LabelTable:
                 raise ValueError("invalid or duplicate supervised label key")
             value = None
             if row["label_valid"]:
+                if task.granularity == "forecast" and dataset.splits["mode"] == "chronological":
+                    window = windows[wid]
+                    _, end = dataset.splits["intervals"][window.split]
+                    if window.origin_us + key[0] >= end:
+                        raise ValueError("forecast label crosses its chronological split")
                 raw = row["value"]
                 if task.loss == "multiclass":
                     if type(raw) is not int or not 0 <= raw < task.outputs:
