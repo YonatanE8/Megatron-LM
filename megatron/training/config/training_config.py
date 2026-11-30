@@ -9,6 +9,11 @@ from typing import List, Literal, Optional
 class TrainingConfig:
     """Configuration settings related to the training loop."""
 
+    supervision_metric: str | None = None
+    """Opt in to an FP64 loss numerator and integer supervision count under this report key.
+    Globally empty batches consume their samples and skip the optimizer and scheduler.
+    """
+
     check_optimizer_step_success: bool = True
     """Synchronize optimizer-step success across model-parallel ranks before advancing the scheduler.
     Disabling this uses each rank's local result and requires consistent results across ranks.

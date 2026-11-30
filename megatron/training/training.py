@@ -3041,6 +3041,34 @@ def _get_model_pg_collection(
     return pg_collection
 
 
+def _supervision_totals(reports, metric, pg, device):
+    """Reduce detached loss sums and unique counts across the same owners as the gradients."""
+    numerator = torch.zeros((), dtype=torch.float64, device=device)
+    count = torch.zeros((), dtype=torch.int64, device=device)
+    if is_pp_last_stage(pg.pp):
+        for report in reports:
+            value, support = report[metric]
+            if support.dtype not in (torch.int32, torch.int64):
+                raise ValueError(f"{metric} requires an integral supervision count")
+            numerator.add_(value.detach().double().reshape(()))
+            count.add_(support.detach().reshape(()))
+    if get_pg_size(pg.pp) > 1:
+        for value in (numerator, count):
+            torch.distributed.broadcast(value, src=get_pp_last_rank(pg.pp), group=pg.pp)
+    for value in (numerator, count):
+        torch.distributed.all_reduce(value, group=pg.dp_cp)
+    return numerator, count
+
+
+def _supervision_report(metric, numerator, count):
+    """Display a finite ratio and retain the raw denominator and support status."""
+    return {
+        metric: numerator / count.clamp_min(1),
+        f"{metric}-count": count,
+        f"{metric}-has-support": (count > 0).long(),
+    }
+
+
 def _reduce_microbatch_losses(losses_reduced, *, is_sft, sft_loss_log_mode, group):
     """Average the per-microbatch losses of a step for reporting.
 
@@ -3343,6 +3371,15 @@ def train_step(
             pg_collection=metric_pg_collection,
         )
 
+    supervision = None
+    metric = getattr(cfg.train, "supervision_metric", None)
+    if metric is not None:
+        if not config.calculate_per_token_loss:
+            raise ValueError("supervision_metric requires calculate_per_token_loss")
+        supervision = _supervision_totals(
+            losses_reduced, metric, model_pg_collection, torch.cuda.current_device()
+        )
+
     # Update parameters.
 
     timers('optimizer', log_level=1).start(barrier=config.barrier_with_L1_time)
@@ -3351,7 +3388,10 @@ def train_step(
         if _otel_sg_enabled('optimizer') and _otel_step_tracer is not None else nullcontext()
     )
     with _opt_cm as _opt_span:
-        update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+        if supervision is not None and supervision[1].item() == 0:
+            update_successful, grad_norm, num_zeros_in_grad = False, None, None
+        else:
+            update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
         if _opt_span is not None:
             _otel_set_attrs(_opt_span, {
                 "megatron.update_successful": bool(update_successful),
@@ -3415,13 +3455,16 @@ def train_step(
     if is_last_stage and losses_reduced:
         # Average loss across microbatches.
         # Last stage may have no loss (e.g. MIMO encoder-grid ranks).
-        loss_reduced = _reduce_microbatch_losses(
-            losses_reduced,
-            is_sft=cfg.data.is_sft(),
-            # Plain/legacy GPT dataset configs have no SFT reporting override.
-            sft_loss_log_mode=getattr(cfg.data.dataset, "sft_loss_log_mode", "token-weighted"),
-            group=dp_cp_group,
-        )
+        if supervision is not None:
+            loss_reduced = _supervision_report(metric, *supervision)
+        else:
+            loss_reduced = _reduce_microbatch_losses(
+                losses_reduced,
+                is_sft=cfg.data.is_sft(),
+                # Plain/legacy GPT dataset configs have no SFT reporting override.
+                sft_loss_log_mode=getattr(cfg.data.dataset, "sft_loss_log_mode", "token-weighted"),
+                group=dp_cp_group,
+            )
         return (
             loss_reduced,
             skipped_iter,
@@ -5595,7 +5638,16 @@ def evaluate(
             if cfg.train.empty_unused_memory_level >= 1:
                 torch.cuda.empty_cache()
 
-            if is_pp_last_stage(eval_pgc.pp) and loss_dicts:
+            metric = getattr(cfg.train, "supervision_metric", None)
+            if metric is not None:
+                value, count = _supervision_totals(
+                    loss_dicts, metric, eval_pgc, torch.cuda.current_device()
+                )
+                if metric in total_loss_dict:
+                    old_value, old_count = total_loss_dict[metric]
+                    value, count = old_value + value, old_count + count
+                total_loss_dict[metric] = (value, count)
+            elif is_pp_last_stage(eval_pgc.pp) and loss_dicts:
                 # Reduce across processes.
                 for key in loss_dicts[0].keys():
                     if key not in total_loss_dict:
@@ -5656,9 +5708,13 @@ def evaluate(
     if cfg.validation.eval_empty_cuda_cache:
         torch.cuda.empty_cache()
 
-    for key in total_loss_dict:
-        numerator, denominator = total_loss_dict[key]
-        total_loss_dict[key] = numerator / denominator.clamp(min=1)
+    metric = getattr(cfg.train, "supervision_metric", None)
+    if metric is not None and metric in total_loss_dict:
+        total_loss_dict = _supervision_report(metric, *total_loss_dict[metric])
+    else:
+        for key in total_loss_dict:
+            numerator, denominator = total_loss_dict[key]
+            total_loss_dict[key] = numerator / denominator.clamp(min=1)
 
     timers('evaluate').stop()
     timers.log(['evaluate'])
