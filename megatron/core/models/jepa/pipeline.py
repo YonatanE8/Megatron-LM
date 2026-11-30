@@ -15,7 +15,8 @@ def envelope(first, second, capacity):
         raise ValueError("pipeline stream exceeds declared transport capacity")
     a = pad(first, (0, 0, 0, capacity - len(first)))
     b = pad(second, (0, 0, 0, capacity - len(second)))
-    return torch.cat((a, b))[:, None, :].contiguous()
+    # The pipeline schedule pseudo-deallocates this allocation after the send.
+    return torch.cat((a.unsqueeze(1), b.unsqueeze(1)), dim=0)
 
 
 def received(tensor, capacity, n_first, n_second):
