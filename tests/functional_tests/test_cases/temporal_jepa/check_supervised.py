@@ -36,6 +36,7 @@ def check(out):
                         actual,
                     )
                 changes = set()
+                tables = {}
                 for path in (out / name).glob("fit-rank-*.jsonl"):
                     first, last = map(json.loads, path.read_text().splitlines())
                     assert (
@@ -43,12 +44,17 @@ def check(out):
                         if mode == "frozen"
                         else first["encoder_training"]
                     )
+                    for key in ("encoder.embedding.channel.weight", "query_channel.weight"):
+                        if key in last["digests"]:
+                            tables[key] = (first["digests"][key], last["digests"][key])
                     changes.update(
                         k for k, v in first["digests"].items() if last["digests"][k] != v
                     )
                 assert "head.weight" in changes and any(
                     k.startswith("encoder.") for k in changes
                 ) == (mode == "full")
+                if topology == "pp" and kind == "forecast":
+                    assert len(tables) == 2 and len(set(tables.values())) == 1, (name, tables)
                 report[name] = {"metrics": actual, "changed": sorted(changes)}
     (out / "supervised-comparisons.json").write_text(json.dumps(report))
 

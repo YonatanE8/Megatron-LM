@@ -7,6 +7,7 @@ import torch.distributed as dist
 from torch.distributed.checkpoint import FileSystemReader
 
 from examples.timeseries.checkpoint import (
+    _source_layout,
     _validate_source_layout,
     complete_iteration,
     encoder_config,
@@ -31,6 +32,19 @@ def test_durable_tracker_rejects_partial_generation(tmp_path_dist_ckpt, run_conf
         tensor = torch.arange(8, dtype=torch.float32, device="cuda")
         shard = ShardedTensor.from_rank_offsets("online.weight", tensor, replica_id=dist.get_rank())
         dist_checkpointing.save({"online.weight": shard, "iteration": 3}, str(generation))
+        layout = _source_layout(
+            generation,
+            "online.",
+            {"online.weight": shard},
+            {"weight": tensor},
+            {"dp": dist.get_world_size(), "input": {}},
+        )
+        assert layout["tensors"]["online.weight"] == {
+            "shape": [8],
+            "dtype": "torch.float32",
+            "chunks": [[[0], [8]]],
+        }
+        _validate_source_layout(layout, {"weight": tensor}, "online")
         assert complete_iteration(root) == generation
         with pytest.raises(ValueError, match="incomplete online/teacher state at iteration 3"):
             complete_iteration(root, require_teacher=True)

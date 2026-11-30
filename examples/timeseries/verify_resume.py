@@ -78,12 +78,20 @@ def verify(control, resumed, control_trace, resumed_trace, updates):
     real = [w for w in windows if w["window"] is not None]
     if len({(w.get("epoch", 0), w["window"]) for w in real}) != len(real):
         raise AssertionError("duplicate real window in a training epoch")
+    epoch_windows = descriptor["input"].get("epoch_schedule", {}).get("windows")
     cursor = 0
     for start in sorted({w["cursor"] for w in windows}):
         slots = [w for w in windows if w["cursor"] == start]
         if start != cursor or len(slots) != batch:
             raise AssertionError("invalid global batch or committed cursor")
-        cursor += sum(w["window"] is not None for w in slots)
+        actual = [w for w in slots if w["window"] is not None]
+        expected = (
+            batch if epoch_windows is None else min(batch, epoch_windows - cursor % epoch_windows)
+        )
+        epoch = 0 if epoch_windows is None else cursor // epoch_windows
+        if len(actual) != expected or any(w.get("epoch", 0) != epoch for w in actual):
+            raise AssertionError("incorrect epoch, real-window count or tail padding")
+        cursor += len(actual)
     state, replay = load_generation(control), load_generation(resumed)
     for required in ("online.", "predictor.", "target_ema.", "optimizer.", "rng_state"):
         if not any(k.startswith(required) for k in state):

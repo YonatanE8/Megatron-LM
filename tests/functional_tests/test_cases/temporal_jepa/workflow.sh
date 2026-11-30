@@ -32,9 +32,11 @@ if [[ "$case_name" == restart_transfer ]]; then
         "${two[@]}" "${train[@]}" --load "$out/split" --save "$out/split" --view-workers 2 --audit-dir "$out/split-trace" >"$out/five.log" 2>&1
     ) & b=$!
     join "$a" "$b"
-    CUDA_VISIBLE_DEVICES="${devices[0]}" python -m examples.timeseries.verify_resume --control "$out/control" --resumed "$out/split" --control-trace "$out/control-trace" --resumed-trace "$out/split-trace" >"$out/restart.log" 2>&1 & a=$!
+    CUDA_VISIBLE_DEVICES="${devices[0]}" python -m examples.timeseries.verify_resume --control "$out/control" --resumed "$out/split" \
+        --control-trace "$out/control-trace" --resumed-trace "$out/split-trace" >"$out/restart.log" 2>&1 & a=$!
     CUDA_VISIBLE_DEVICES="${devices[1]}" python -m examples.timeseries.checkpoint export-encoder --checkpoint "$out/control" --output "$out/online" >"$out/online.log" 2>&1 & b=$!
-    CUDA_VISIBLE_DEVICES="${devices[2]}" python -m examples.timeseries.checkpoint export-encoder --source ema --checkpoint "$out/control" --output "$out/ema" >"$out/ema.log" 2>&1 & c=$!
+    CUDA_VISIBLE_DEVICES="${devices[2]}" python -m examples.timeseries.checkpoint export-encoder \
+        --source ema --checkpoint "$out/control" --output "$out/ema" >"$out/ema.log" 2>&1 & c=$!
     CUDA_VISIBLE_DEVICES="${devices[3]}" python "$root/resume_throughput.py" "$out/control.log" "$out/five.log" >"$out/resume-throughput.json" & d=$!
     join "$a" "$b" "$c" "$d"
     fit() {
@@ -58,7 +60,8 @@ elif [[ "$case_name" == supervised_tasks ]]; then
         "${two[@]}" "${small[@]}" --save "$out/epoch-split" --load "$out/epoch-split" --view-workers 2 --audit-dir "$out/epoch-split-trace" >"$out/epoch-five.log" 2>&1
     ) & b=$!
     join "$a" "$b"
-    CUDA_VISIBLE_DEVICES="${devices[0]}" python -m examples.timeseries.verify_resume --control "$out/epoch-control" --resumed "$out/epoch-split" --control-trace "$out/epoch-control-trace" --resumed-trace "$out/epoch-split-trace" >"$out/epoch-verify.log" 2>&1 & a=$!
+    CUDA_VISIBLE_DEVICES="${devices[0]}" python -m examples.timeseries.verify_resume --control "$out/epoch-control" --resumed "$out/epoch-split" \
+        --control-trace "$out/epoch-control-trace" --resumed-trace "$out/epoch-split-trace" >"$out/epoch-verify.log" 2>&1 & a=$!
     CUDA_VISIBLE_DEVICES="${devices[1]}" python -m examples.timeseries.checkpoint export-encoder --checkpoint "$out/epoch-control" --output "$out/online" >"$out/online.log" 2>&1 & b=$!
     join "$a" "$b"
     for kind in sequence token forecast; do
@@ -71,7 +74,10 @@ elif [[ "$case_name" == supervised_tasks ]]; then
             for lane in 0 1; do
                 modes=(frozen full); pairs=("$pair_a" "$pair_b")
                 name="$kind-$topology-${modes[lane]}"
-                CUDA_VISIBLE_DEVICES="${pairs[lane]}" "${two[@]}" -m examples.timeseries.finetune "${common[@]}"                     --encoder "$out/online" --encoder-mode "${modes[lane]}" --task-spec "$out/tasks/$kind-task.json"                     --labels "$out/tasks/$kind-labels.json" --audit-dir "$out/$name" --train-iters 2 "${flags[@]}" >"$out/$name.log" 2>&1 & pids[lane]=$!
+                CUDA_VISIBLE_DEVICES="${pairs[lane]}" "${two[@]}" -m examples.timeseries.finetune "${common[@]}"                     --encoder "$out/online" --encoder-mode "${modes[lane]}" \
+                    --task-spec "$out/tasks/$kind-task.json"                     \
+                    --labels "$out/tasks/$kind-labels.json" \
+                    --audit-dir "$out/$name" --train-iters 2 "${flags[@]}" >"$out/$name.log" 2>&1 & pids[lane]=$!
             done
             join "${pids[@]}"
         done
@@ -84,7 +90,9 @@ elif [[ "$case_name" == parallel_parity ]]; then
         shift 2
         local dest="$out/$name"
         mkdir -p "$dest"
-        python -m torch.distributed.run --standalone --nproc-per-node="$ranks" "$root/parallel_parity/train.py" "${common[@]}"             --source-weights "$out/source" --train-iters 2 --save-interval 1 --audit-dir "$dest/trace" --save "$dest/save" "$@" >"$dest/train.log" 2>&1
+        python -m torch.distributed.run --standalone --nproc-per-node="$ranks" "$root/parallel_parity/train.py" "${common[@]}"             \
+            --source-weights "$out/source" --train-iters 2 --save-interval 1 \
+            --audit-dir "$dest/trace" --save "$dest/save" "$@" >"$dest/train.log" 2>&1
     }
     for shape in dense tp pp cp; do
         options=()
@@ -102,7 +110,8 @@ elif [[ "$case_name" == parallel_parity ]]; then
         names=(tp pp cp thd)
         precision=fp32; base=dense
         if ((i >= 2)); then precision=bf16; base=bf16; fi
-        CUDA_VISIBLE_DEVICES="${devices[i]}" python "$root/parallel_parity/compare.py" --reference "$out/$base" --candidate "$out/${names[i]}" --precision "$precision" --output "$out/${names[i]}-comparison.json" >"$out/${names[i]}-comparison.log" 2>&1 & pids[i]=$!
+        CUDA_VISIBLE_DEVICES="${devices[i]}" python "$root/parallel_parity/compare.py" --reference "$out/$base" --candidate "$out/${names[i]}" \
+            --precision "$precision" --output "$out/${names[i]}-comparison.json" >"$out/${names[i]}-comparison.log" 2>&1 & pids[i]=$!
     done
     join "${pids[@]}"
 else
