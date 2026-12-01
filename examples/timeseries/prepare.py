@@ -8,6 +8,7 @@ import json
 import math
 import os
 import sqlite3
+import sys
 from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -114,7 +115,7 @@ def event_records(source, registry, windows):
                     )
                 rows = db.execute(
                     """SELECT tick,channel,seq,available,known,observed,val,flags,bits
-                                    FROM events WHERE dataset=? AND recording=? ORDER BY tick,channel,seq""",
+                       FROM events WHERE dataset=? AND recording=? ORDER BY tick,channel,seq""",
                     key,
                 )
                 start = 0
@@ -329,7 +330,7 @@ def main():
         if args.irregular:
             parser.error("--irregular requires uci-household")
         path = prepare_events(args.source, args.output)
-    print(f"{digest(path)}  {path}")
+    sys.stdout.write(f"{digest(path)}  {path}" + "\n")
 
 
 if __name__ == "__main__":

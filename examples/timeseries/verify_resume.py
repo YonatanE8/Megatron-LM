@@ -4,6 +4,7 @@
 import argparse
 import io
 import json
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -17,6 +18,7 @@ from megatron.core.dist_checkpointing.serialization import load_sharded_metadata
 
 
 def load_generation(root):
+    """Restore the selected generation to CPU tensors for independent comparison."""
     path = complete_iteration(root)
     templates = {
         k: v for k, v in load_sharded_metadata(str(path)).items() if v.key != "common_state"
@@ -33,6 +35,7 @@ def load_generation(root):
 
 
 def compare(left, right, path, errors):
+    """Compare nested state recursively and record errors for floating-point tensors."""
     if type(left) is not type(right):
         raise AssertionError(f"{path}: types differ")
     if isinstance(left, dict):
@@ -59,6 +62,7 @@ def compare(left, right, path, errors):
 
 
 def verify(control, resumed, control_trace, resumed_trace, updates):
+    """Check committed windows, view traces and restored training state."""
     if (control / "temporal.json").read_bytes() != (resumed / "temporal.json").read_bytes():
         raise AssertionError("feature descriptors differ")
     descriptor = json.loads((control / "temporal.json").read_bytes())
@@ -114,6 +118,7 @@ def verify(control, resumed, control_trace, resumed_trace, updates):
 
 
 def main():
+    """Compare the control and resumed runs and report the result as JSON."""
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("control", "resumed", "control-trace", "resumed-trace"):
         parser.add_argument("--" + flag, type=Path, required=True)
@@ -124,7 +129,7 @@ def main():
             "nccl", rank=0, world_size=1, init_method=f"file://{rendezvous}/verification"
         )
         try:
-            print(json.dumps(verify(**vars(args)), sort_keys=True))
+            sys.stdout.write(json.dumps(verify(**vars(args)), sort_keys=True) + "\n")
         finally:
             dist.destroy_process_group()
 

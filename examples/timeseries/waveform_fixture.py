@@ -57,6 +57,7 @@ def write_native(manifest, directory):
 
 
 def open_native(directory, data):
+    """Open the per-channel waveform shards and reconstruct the recording timeline."""
     info = json.loads((directory / "index.json").read_bytes())
     if info["source_sha256"] != data.contract["manifest"]:
         raise ValueError("native benchmark input differs from event manifest")
@@ -85,6 +86,7 @@ def open_native(directory, data):
 
 
 def main():
+    """Convert public event shards to the bounded waveform fixture."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

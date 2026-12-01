@@ -26,6 +26,7 @@ class WaveformBlock:
     source_seq_step: int = 1
 
     def validate(self, nflags):
+        """Validate the typed samples, flags, chunk offsets and physical time bounds."""
         n = len(self.value)
         for name in (
             "value",

@@ -62,6 +62,7 @@ class SmokeConfig:
 
     @classmethod
     def read(cls, path):
+        """Load and validate the versioned public-data training recipe."""
         with open(path, encoding="utf8") as stream:
             cfg = cls(**yaml.safe_load(stream))
         if (
@@ -194,6 +195,7 @@ class ViewReader:
         )
 
     def views(self, index):
+        """Build context, query and teacher inputs for the scheduled epoch and window."""
         epoch, index_or_first = divmod(0 if index is None else index, len(self.ds.windows))
         w = self.ds.windows[index_or_first]
         end = self.evidence_end(w) if self.policy.mode == "future" and index is not None else w.b_us
@@ -390,7 +392,7 @@ class RecipeData(ViewReader):
                         if w.split == "train":
                             reason = plan.reason
                     length = [sc, st, sq]
-                    # For later retrospective epochs, each branch can span the entire unmasked window.
+                    # For later retrospective epochs, branches can span the unmasked window.
                     work = sc**2 + st**2 + (sc + sq) ** 2
                     if (
                         self.cfg.attention_budget is not None
@@ -469,6 +471,7 @@ class PrefetchedViews:
         )
 
     def get(self, index, stride):
+        """Return the requested view and prefetch subsequent windows for this data lane."""
         if index is None:
             return self.data.views(None)
         epoch, physical = divmod(index, len(self.data.ds.windows))
@@ -491,4 +494,5 @@ class PrefetchedViews:
         return self.pending.pop(index).result()
 
     def close(self):
+        """Wait for running reads and cancel queued work."""
         self.pool.shutdown(wait=True, cancel_futures=True)

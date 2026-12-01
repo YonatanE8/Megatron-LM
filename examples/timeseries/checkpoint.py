@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import sys
 from math import prod
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -459,13 +460,14 @@ def export_encoder(checkpoint, destination, *, source="online"):
 
 
 def main():
+    """Export a portable online or EMA encoder from a completed checkpoint."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=["export-encoder"])
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--source", choices=["online", "ema"], default="online")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    print(export_encoder(args.checkpoint, args.output, source=args.source))
+    sys.stdout.write(str(export_encoder(args.checkpoint, args.output, source=args.source)) + "\n")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,8 @@ from megatron.training.callbacks import Callback
 
 
 class SourceProfile(RecipeData):
+    """Record disk reads and collation for each native or event-backed window."""
+
     def views(self, index):
         t = time.perf_counter()
         epoch, position = divmod(0 if index is None else index, len(self.ds))
@@ -72,7 +74,10 @@ class SourceProfile(RecipeData):
 
 
 class TimedTransfer(Pretraining):
+    """Measure the transfer of typed fields within the data lane."""
+
     def transfer_fields(self, fields, schema, group, device):
+        """Time the transfer on the selected device during the measurement interval."""
         if not self.data.measuring:
             return share_fields(fields, schema, group, device)
         a, b = (torch.cuda.Event(enable_timing=True) for _ in range(2))
@@ -84,11 +89,14 @@ class TimedTransfer(Pretraining):
 
 
 def physical_read_bytes():
+    """Read the process block-I/O counter from Linux procfs."""
     with open("/proc/self/io", encoding="ascii") as stream:
         return next(int(line.split()[1]) for line in stream if line.startswith("read_bytes:"))
 
 
 class Profile(Callback):
+    """Collect per-rank source and trainer measurements across optimizer steps."""
+
     def __init__(self, data, directory):
         self.data, self.directory = data, directory
         self.steps = []
@@ -127,6 +135,7 @@ class Profile(Callback):
 
 
 def main():
+    """Run the disk-to-trainer profile for the selected source representation."""
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--source-profile", choices=("waveform", "events"), required=True)
     p.add_argument("--data-manifest", type=Path, required=True)

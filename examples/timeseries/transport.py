@@ -10,7 +10,7 @@ import torch.distributed as dist
 
 
 def next_windows(iterator, micro_batch, group, device):
-    """Let each model-parallel lane owner advance its cursor and announce EOF before data transfer."""
+    """Advance the lane cursor and announce EOF before transferring data."""
     source = group.rank() == 0
     error = None
     if source:
@@ -128,6 +128,7 @@ class PipelineMetadata:
         self.pending = deque()
 
     def send(self, index, fields):
+        """Send the window identity and typed metadata to the next pipeline stage."""
         if len(self.pending) == 2:
             self._finish_one()
         values = [torch.as_tensor(v, device="cpu").contiguous() for v in fields]
@@ -146,6 +147,7 @@ class PipelineMetadata:
         )
 
     def receive(self, index):
+        """Receive the metadata and check that it belongs to the expected window."""
         header = torch.empty(1 + sum(n for _, n in self.schema), dtype=torch.int64)
         dist.recv(header, self.first, self.group, tag=0)
         sample, *sizes = header.tolist()
@@ -165,6 +167,7 @@ class PipelineMetadata:
             work.wait()
 
     def close(self):
+        """Wait for outstanding metadata sends."""
         while self.pending:
             self._finish_one()
         dist.destroy_process_group(self.group)

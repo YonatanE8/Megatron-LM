@@ -36,6 +36,7 @@ def dispersion(rows):
 
 @torch.no_grad()
 def verify(checkpoint, manifest, online, ema):
+    """Compare held-out embeddings from the distributed checkpoint and both exports."""
     descriptor = json.loads((checkpoint / "temporal.json").read_bytes())
     features = descriptor["features"]
     cfg = SmokeConfig(
@@ -139,6 +140,7 @@ def verify(checkpoint, manifest, online, ema):
 
 
 def main():
+    """Measure checkpoint-to-export agreement on the validation windows."""
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("checkpoint", "manifest", "online", "ema", "output"):
         parser.add_argument("--" + name, type=Path, required=True)

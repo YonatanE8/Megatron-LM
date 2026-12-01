@@ -139,6 +139,7 @@ class LabelTable:
             raise ValueError("incomplete legacy forecast table")
 
     def join(self, window, keys):
+        """Join fixed predictor rows to valid labels by physical target identity."""
         if self.task.loss == "multiclass":
             y = np.zeros(len(keys), dtype="<i8")
         else:

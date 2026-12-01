@@ -3,12 +3,14 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
 
 
 def compare(root, profile):
+    """Compare the five matched timing pairs and check their effective workloads."""
     pairs = []
     for packed_path in sorted(root.glob(f"{profile}-pair-*-thd.json")):
         padded_path = Path(str(packed_path).replace("-thd.json", "-padded.json"))
@@ -57,11 +59,12 @@ def compare(root, profile):
 
 
 def main():
+    """Write the paired-run comparison as JSON."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--profile", choices=("high", "low"), required=True)
     args = parser.parse_args()
-    print(json.dumps(compare(args.directory, args.profile), sort_keys=True))
+    sys.stdout.write(json.dumps(compare(args.directory, args.profile), sort_keys=True) + "\n")
 
 
 if __name__ == "__main__":

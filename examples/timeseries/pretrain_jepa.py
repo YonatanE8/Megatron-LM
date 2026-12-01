@@ -45,6 +45,7 @@ from megatron.training.global_vars import get_train_state, set_run_config
 
 
 def make_encoder(data, config, pg, *, pre_process=True, post_process=True):
+    """Build the stage-local bidirectional encoder for this feature registry."""
     cfg = data.cfg
     return TemporalEncoder(
         config,
@@ -62,6 +63,7 @@ def make_encoder(data, config, pg, *, pre_process=True, post_process=True):
 
 
 def restore_contract(module, state_dict, prefix, *_):
+    """Check the data and model contract before loading checkpoint tensors."""
     stored = state_dict.get(prefix + "input_contract")
     if stored is None or not torch.equal(stored.cpu(), module.input_contract.cpu()):
         raise ValueError("checkpoint input, model, schedule or topology contract mismatch")
@@ -85,6 +87,7 @@ class Pretraining:
     def model_provider(
         self, pre_process=True, post_process=True, vp_stage=None, config=None, pg_collection=None
     ):
+        """Build this stage of the student, predictor and momentum teacher."""
         cfg = self.data.cfg
         if vp_stage is not None:
             raise ValueError("temporal pretraining uses a non-interleaved pipeline")
@@ -159,6 +162,7 @@ class Pretraining:
         return model
 
     def datasets(self, _):
+        """Create train, validation and test schedules for the local data replica."""
         rank, size = (
             parallel_state.get_data_parallel_rank(),
             parallel_state.get_data_parallel_world_size(),
@@ -185,16 +189,19 @@ class Pretraining:
         return tuple(self.schedules.values())
 
     def read_input(self, index):
+        """Read a view directly or retrieve it from the window prefetcher."""
         if self.prefetch is not None:
             return self.prefetch.get(index, parallel_state.get_data_parallel_world_size())
         return self.data.views(index)
 
     def get_input(self, index):
+        """Retrieve a prepared view for replay or read the scheduled window."""
         return (
             self.read_input(index) if self.prepared_inputs is None else self.prepared_inputs[index]
         )
 
     def forward_step(self, iterator, model):
+        """Run the stage forward and return the eligible-query loss to the trainer."""
         device = torch.device("cuda", torch.cuda.current_device())
         cp = parallel_state.get_context_parallel_group()
         group = cp if cp.size() > 1 else parallel_state.get_tensor_model_parallel_group()
@@ -298,6 +305,8 @@ class Pretraining:
 
     @staticmethod
     def loss_function(target, align, windows, training, device, grouped_terms=()):
+        """Bind sparse target alignment to the Megatron loss callback."""
+
         def loss(output):
             total, count, reports = latent_loss_sum(
                 output, target, align, grouped_terms=grouped_terms
@@ -469,7 +478,8 @@ def launch(recipe, data, options, rest, *, callbacks):
             or cfg.layers % 2
         ):
             raise ValueError(
-                "fixed PP requires two stages, TP1, one dense window, the declared transport length and evenly split layers"
+                "fixed PP requires two stages, TP1, one dense window, the declared "
+                "transport length and evenly split layers"
             )
         data.contract["pipeline_parallel"] = 2
     if args.tensor_model_parallel_size > 1:
@@ -496,7 +506,8 @@ def launch(recipe, data, options, rest, *, callbacks):
         incompatible.append("cuda_graph_impl")
     if incompatible:
         raise ValueError(
-            f"requested combination is unsupported for strict temporal pretraining: {', '.join(incompatible)}"
+            "requested combination is unsupported for strict temporal pretraining: "
+            f"{', '.join(incompatible)}"
         )
     args.calculate_per_token_loss = True
     args.ddp_average_in_collective = False
@@ -573,6 +584,7 @@ def launch(recipe, data, options, rest, *, callbacks):
 
 
 def main():
+    """Train the temporal JEPA with the external window iterator."""
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--view-workers", type=int, default=0)
     parser.add_argument("--audit-dir", type=Path)

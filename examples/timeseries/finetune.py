@@ -40,6 +40,7 @@ class FitAudit(Callback):
         self.directory = directory
 
     def capture(self, context, phase):
+        """Record trainable state for the frozen or full fitting audit."""
         (model,) = unwrap_model(context.model)
         grouped = {id(p) for group in context.optimizer.param_groups for p in group["params"]}
         direct = {n for n, p in model.named_parameters() if id(p) in grouped}
@@ -243,6 +244,7 @@ class Fitting(Pretraining):
 
 
 def main():
+    """Fit a supervised head from a portable temporal encoder."""
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--run-config", type=Path, required=True)
     parser.add_argument("--data-manifest", type=Path, required=True)

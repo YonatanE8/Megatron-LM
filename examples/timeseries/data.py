@@ -345,7 +345,7 @@ class TemporalDataset:
         return self.read_window(index)
 
     def read_window(self, index, *, evidence_end_us=None):
-        """Read a bounded teacher horizon while preserving the original student origin and history."""
+        """Read a bounded teacher horizon while preserving the student origin and history."""
         w = self.windows[index]
         stop = self.checked_evidence_end(w, evidence_end_us)
         batch = self._record(w.record_key)

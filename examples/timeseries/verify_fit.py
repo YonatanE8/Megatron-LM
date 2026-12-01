@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -12,6 +13,7 @@ from examples.timeseries.verify_resume import compare, load_generation
 
 
 def main():
+    """Verify changed parameters and exact fitting-state recovery after restart."""
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("control", "resumed", "audit"):
         parser.add_argument("--" + name, required=True, type=Path)
@@ -73,7 +75,7 @@ def main():
                 assert any(k.startswith(prefix) for k in left), prefix
             errors = {}
             compare(left, right, "fit", errors)
-            print(
+            sys.stdout.write(
                 json.dumps(
                     {
                         "mode": opts.mode,
@@ -84,6 +86,7 @@ def main():
                         "compared_float_tensors": len(errors),
                     }
                 )
+                + "\n"
             )
         finally:
             dist.destroy_process_group()

@@ -69,6 +69,7 @@ class CapturedWindows:
         }
 
     def window(self, i):
+        """Generate the deterministic window shared by the two attention layouts."""
         n = self.lengths[i % 4]
         rng = np.random.Generator(np.random.PCG64(self.cfg.seed + i))
         slots = np.ones((n, 16, 4), dtype="float32")
@@ -81,6 +82,8 @@ class CapturedWindows:
 
 
 class CapturedTraining(Pretraining):
+    """Replay captured inputs through the standard pretraining schedule."""
+
     def __init__(self, data):
         super().__init__(data)
         self.batches = {}
@@ -106,6 +109,7 @@ class CapturedTraining(Pretraining):
         return schedule, None, None
 
     def materialize(self, ids):
+        """Build device tensors and target alignment for one scheduled batch."""
         device = torch.device("cuda", torch.cuda.current_device())
         contexts, teachers, queries, targets = [], [], [], []
         start = 0
@@ -175,6 +179,8 @@ class CapturedTraining(Pretraining):
 
 
 class Measurements(MomentumCallback):
+    """Collect update timings, useful work and memory across the participating ranks."""
+
     def __init__(self, options, recipe):
         self.opts, self.recipe = options, recipe
         self.step = 0
@@ -185,6 +191,7 @@ class Measurements(MomentumCallback):
         self.ema_bytes = {}
 
     def capture_peak(self):
+        """Record and return the maximum allocated and reserved CUDA memory."""
         peak = (torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved())
         self.peaks = [max(previous, value) for previous, value in zip(self.peaks, peak)]
         return peak
@@ -357,6 +364,7 @@ class Measurements(MomentumCallback):
 
 
 def main():
+    """Run the selected layout and record per-rank benchmark measurements."""
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--profile", choices=("high", "low"), required=True)
     parser.add_argument("--layout", choices=("dense", "padded", "thd"), required=True)
