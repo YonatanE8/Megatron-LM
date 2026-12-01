@@ -51,6 +51,8 @@ def test_durable_tracker_rejects_partial_generation(tmp_path_dist_ckpt, run_conf
             complete_iteration(root, require_teacher=True)
         latest = root / "latest_train_state.pt"
         state = TrainState(iteration=3, consumed_train_samples=12)
+        # All ranks must finish reading the previous generation before its tracker changes.
+        dist.barrier()
         if dist.get_rank() == 0:
             torch.save(state.state_dict(), generation / "train_state.pt")
             torch.save(TrainState(iteration=2).state_dict(), latest)
@@ -74,7 +76,6 @@ def test_durable_tracker_rejects_partial_generation(tmp_path_dist_ckpt, run_conf
         dist.barrier()
         with pytest.raises(ValueError, match="missing training cursor"):
             complete_iteration(root)
-        dist.barrier()
         for invalid in ("", "incomplete"):
             dist.barrier()
             if dist.get_rank() == 0:
@@ -92,6 +93,7 @@ def test_durable_tracker_rejects_partial_generation(tmp_path_dist_ckpt, run_conf
         dist.barrier()
         with pytest.raises(ValueError, match="truncated checkpoint at iteration 3"):
             complete_iteration(root)
+        dist.barrier()
     finally:
         Utils.destroy_model_parallel()
 
