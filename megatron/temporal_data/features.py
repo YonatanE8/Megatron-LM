@@ -84,7 +84,13 @@ def materialize(batch, index, channels, normalizer, policy, periods_us):
                 if scale is None or stats["unit"] != channels[c].unit:
                     raise SchemaError(f"unknown training statistics for channel {c}")
                 center = stats["mean"] if stats["count"] else 0.0
-                values = (values.astype("float64") - center) / scale
+                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                    values = ((values.astype("float64") - center) / scale).astype("<f4")
+                if not np.isfinite(values).all():
+                    raise SchemaError(
+                        f"{batch.window.window_id}: normalized observations exceed float32 "
+                        f"range for channel {c}"
+                    )
         slots[token[take], slot[take], 0] = values
         last = None
         for i in np.flatnonzero(index.keys[:, 1] == c):

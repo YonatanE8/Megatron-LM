@@ -68,7 +68,7 @@ def _wire_rows(source, registry, owners):
             value = float(row["value"]) if obs else 0.0
             if (
                 not math.isfinite(value)
-                or abs(value) > np.finfo("float32").max
+                or abs(value) > float(np.finfo("float32").max)
                 or (channels[cid].kind == "binary" and value not in (0.0, 1.0))
             ):
                 raise SchemaError(f"events.csv:{line}: invalid observed value")

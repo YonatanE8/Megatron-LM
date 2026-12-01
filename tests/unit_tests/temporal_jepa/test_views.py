@@ -226,3 +226,42 @@ def test_fourier_phase_preserves_large_integer_offsets():
     np.testing.assert_allclose(
         geometry[:, :4], np.column_stack((np.sin(phases), np.cos(phases))), atol=1e-7
     )
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_only_retained_normalized_values_must_fit_float32(fallback):
+    batch, channels, stats = timeline([1, 2, 3], [1, 2, 2])
+    batch.events.value[1] = 3e38
+    if fallback:
+        stats["2"].update(count=0, scale=None, fallback_scale=1e-300)
+    else:
+        stats["2"].update(scale=1e-6)
+    # A valid zero and an excluded extreme value must leave only finite encoder inputs.
+    batch.events.value[2] = 0
+    policy = PatchPolicy({1: 10, 2: 10}, 4, 8)
+    subset = index_patches(
+        batch.events, batch.window, policy, include=np.array([True, False, True])
+    )
+    assert np.isfinite(materialize(batch, subset, channels, stats, policy, [10]).slots).all()
+    index = index_patches(batch.events, batch.window, policy)
+    with pytest.raises(SchemaError, match="w: normalized observations.*channel 2"):
+        materialize(batch, index, channels, stats, policy, [10])
+
+
+def test_source_budget_precedes_index_allocation(monkeypatch):
+    batch, _, _ = timeline([1] * 128, [1] * 128)
+    policy = PatchPolicy({1: 10}, 2, 1)
+    allocate = np.arange
+
+    def bounded_range(*args, **kwargs):
+        if len(range(*args)) > 2:
+            pytest.fail("allocated row indices for an over-capacity window")
+        return allocate(*args, **kwargs)
+
+    monkeypatch.setattr(np, "arange", bounded_range)
+    with pytest.raises(SchemaError, match="128 rows"):
+        index_patches(batch.events, batch.window, policy)
+    include = np.zeros(128, dtype=bool)
+    include[[3, 75]] = True
+    index = index_patches(batch.events, batch.window, policy, include=include)
+    np.testing.assert_array_equal(index.rows, [[3, 75]])

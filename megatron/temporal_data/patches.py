@@ -39,13 +39,17 @@ def index_patches(events: EventBatch, window: Window, policy: PatchPolicy, *, in
     """Index half-open source rows, preserving ties, gaps, explicit missingness and slot order."""
     ticks = events.event_time_us
     left, right = np.searchsorted(ticks, (window.a_us, window.b_us))
-    eligible = np.arange(left, right, dtype=np.int64)
-    if include is not None:
-        if include.dtype != bool or include.shape != ticks.shape:
-            raise SchemaError("source selection shape mismatch")
-        eligible = eligible[include[eligible]]
-    if len(eligible) > policy.slots * policy.max_tokens or right >= 1 << 31:
-        raise SchemaError(f"{window.window_id}: event budget exceeded ({len(eligible)} rows)")
+    if include is not None and (include.dtype != bool or include.shape != ticks.shape):
+        raise SchemaError("source selection shape mismatch")
+    selection = None if include is None else include[left:right]
+    count = right - left if selection is None else np.count_nonzero(selection)
+    if count > policy.slots * policy.max_tokens or right >= 1 << 31:
+        raise SchemaError(f"{window.window_id}: event budget exceeded ({count} rows)")
+    eligible = (
+        np.arange(left, right, dtype=np.int64)
+        if selection is None
+        else np.flatnonzero(selection) + left
+    )
     # Indices are local to the supplied recording slice. Preserve the inverse for excluded rows.
     inverse = np.full((len(ticks), 2), -1, dtype=np.int32)
     cells, owners = [], []
