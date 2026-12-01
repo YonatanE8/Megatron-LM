@@ -19,6 +19,7 @@ from megatron.core.models.timeseries.encoder import TemporalEncoder
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.training.state import TrainState
 
 
 def encoder_options(config):
@@ -94,13 +95,27 @@ def publish_descriptor(root, descriptor):
         _fsync_dir(root)
 
 
-def complete_iteration(root, *, require_teacher=False):
-    """Reject a torn tracker or truncated DCP file before Megatron attempts a resume."""
+def _generation_state(path, iteration):
+    state = TrainState()
+    state.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+    if state.iteration != iteration or state.release:
+        raise ValueError(f"training state in {path.name} disagrees with iteration {iteration}")
+    return state
+
+
+def complete_iteration(root, *, require_teacher=False, step=None, require_cursor=False):
+    """Check the selected generation and the trackers used by the standard Megatron loader."""
     root = Path(root)
     text = (root / "latest_checkpointed_iteration.txt").read_text().strip()
     if not text.isascii() or not text.isdecimal() or int(text) <= 0:
         raise ValueError(f"invalid checkpoint iteration {text!r}")
-    path = root / f"iter_{int(text):07d}"
+    tracked = int(text)
+    iteration = tracked if step is None else step
+    if type(iteration) is not int or iteration <= 0:
+        raise ValueError(f"invalid checkpoint iteration {iteration!r}")
+    latest = root / "latest_train_state.pt"
+    latest_state = _generation_state(latest, tracked) if latest.exists() else None
+    path = root / f"iter_{iteration:07d}"
     dist_checkpointing.validation.verify_checkpoint(str(path))
     metadata = FileSystemReader(path).read_metadata()
     if require_teacher:
@@ -116,18 +131,27 @@ def complete_iteration(root, *, require_teacher=False):
             if key.startswith("target_ema.")
         }
         if not online or online != teacher:
-            raise ValueError(f"incomplete online/teacher state at iteration {text}")
+            raise ValueError(f"incomplete online/teacher state at iteration {iteration}")
     lengths = {}
     for loc in metadata.storage_data.values():
         name = loc.relative_path
         if Path(name).is_absolute() or ".." in Path(name).parts or loc.offset < 0 or loc.length < 0:
-            raise ValueError(f"invalid checkpoint region at iteration {text}")
+            raise ValueError(f"invalid checkpoint region at iteration {iteration}")
         lengths[name] = max(lengths.get(name, 0), loc.offset + loc.length)
     if not lengths or any((path / name).stat().st_size < end for name, end in lengths.items()):
-        raise ValueError(f"truncated checkpoint at iteration {text}")
+        raise ValueError(f"truncated checkpoint at iteration {iteration}")
     common = dist_checkpointing.load_common_state_dict(path)
-    if common.get("iteration") != int(text):
-        raise ValueError(f"tracker and common checkpoint iteration disagree at {text}")
+    if common.get("iteration") != iteration:
+        raise ValueError(f"tracker and common checkpoint iteration disagree at {iteration}")
+    sidecar = path / "train_state.pt"
+    if sidecar.exists():
+        state = _generation_state(sidecar, iteration)
+        if iteration == tracked and latest_state is not None and state != latest_state:
+            raise ValueError("latest and generation training cursors disagree")
+    elif latest_state is not None or (
+        require_cursor and not hasattr(common.get("args"), "consumed_train_samples")
+    ):
+        raise ValueError(f"missing training cursor at iteration {iteration}")
     return path
 
 

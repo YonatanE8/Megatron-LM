@@ -128,6 +128,12 @@ for mode in frozen full; do
 done
 ```
 
+To resume a retained earlier generation, pass `--load "$run_dir/control" --ckpt-step 3`
+and use a fresh save directory. The temporal entry point checks the selected generation's
+shards and training cursor, verifies agreement between the latest text and binary trackers,
+and pins the trainer to the checked iteration. A disagreement between trackers requires
+recovery from a verified generation.
+
 The fit audit records parameter and buffer hashes at training start and end, along with
 direct optimizer group membership. During evaluation it also fingerprints the actual predictions
 and labels and records support per owned window. The restart workflow compares these across

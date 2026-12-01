@@ -16,6 +16,7 @@ from examples.timeseries.checkpoint import (
 )
 from megatron.core import dist_checkpointing
 from megatron.core.dist_checkpointing import ShardedTensor
+from megatron.training.state import TrainState
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -48,6 +49,32 @@ def test_durable_tracker_rejects_partial_generation(tmp_path_dist_ckpt, run_conf
         assert complete_iteration(root) == generation
         with pytest.raises(ValueError, match="incomplete online/teacher state at iteration 3"):
             complete_iteration(root, require_teacher=True)
+        latest = root / "latest_train_state.pt"
+        state = TrainState(iteration=3, consumed_train_samples=12)
+        if dist.get_rank() == 0:
+            torch.save(state.state_dict(), generation / "train_state.pt")
+            torch.save(TrainState(iteration=2).state_dict(), latest)
+        dist.barrier()
+        with pytest.raises(ValueError, match="latest_train_state.pt disagrees"):
+            complete_iteration(root)
+        dist.barrier()
+        if dist.get_rank() == 0:
+            torch.save(TrainState(iteration=3, consumed_train_samples=8).state_dict(), latest)
+        dist.barrier()
+        with pytest.raises(ValueError, match="cursors disagree"):
+            complete_iteration(root)
+        dist.barrier()
+        if dist.get_rank() == 0:
+            torch.save(state.state_dict(), latest)
+        dist.barrier()
+        assert complete_iteration(root, step=3, require_cursor=True) == generation
+        dist.barrier()
+        if dist.get_rank() == 0:
+            (generation / "train_state.pt").unlink()
+        dist.barrier()
+        with pytest.raises(ValueError, match="missing training cursor"):
+            complete_iteration(root)
+        dist.barrier()
         for invalid in ("", "incomplete"):
             dist.barrier()
             if dist.get_rank() == 0:

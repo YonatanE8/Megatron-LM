@@ -527,7 +527,14 @@ def launch(recipe, data, options, rest, *, callbacks):
         if "epoch_schedule" not in saved.get("input", {}) and "epoch_schedule" in data.contract:
             # Original descriptors use the same first epoch and have a finite training cursor.
             data.contract.pop("epoch_schedule")
-        complete_iteration(args.load, require_teacher=recipe.metric == "latent_mae")
+        generation = complete_iteration(
+            args.load,
+            require_teacher=recipe.metric == "latent_mae",
+            step=full.checkpoint.ckpt_step,
+            require_cursor=True,
+        )
+        # The trainer must open the generation whose teacher, cursor and shards we checked.
+        full.checkpoint.ckpt_step = int(generation.name.removeprefix("iter_"))
         expected = json_bytes(descriptor)
         if (Path(args.load) / "temporal.json").read_bytes() != expected:
             raise ValueError("incompatible data, schedule or topology for strict resume")
