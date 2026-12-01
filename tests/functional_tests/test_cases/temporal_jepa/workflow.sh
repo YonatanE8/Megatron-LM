@@ -52,6 +52,7 @@ if [[ "$case_name" == restart_transfer ]]; then
     join "$a" "$b"
 elif [[ "$case_name" == supervised_tasks ]]; then
     python "$root/supervised_fixture.py" --manifest "$out/input/manifest.json" --config examples/timeseries/configs/smoke.yaml --destination "$out/tasks"
+    fit_args=(--run-config "$out/tasks/fit-config.json" --data-manifest "$out/input/manifest.json" --distributed-timeout-minutes 2)
     small=(-m examples.timeseries.pretrain_jepa --run-config examples/timeseries/configs/smoke.yaml --data-manifest "$out/tasks/nine/manifest.json")
     CUDA_VISIBLE_DEVICES="$pair_a" "${two[@]}" "${small[@]}" --save "$out/epoch-control" --audit-dir "$out/epoch-control-trace" >"$out/epoch-control.log" 2>&1 & a=$!
     (
@@ -74,11 +75,11 @@ elif [[ "$case_name" == supervised_tasks ]]; then
             for lane in 0 1; do
                 modes=(frozen full); pairs=("$pair_a" "$pair_b")
                 name="$kind-$topology-${modes[lane]}"
-                CUDA_VISIBLE_DEVICES="${pairs[lane]}" "${two[@]}" -m examples.timeseries.finetune "${common[@]}" \
+                CUDA_VISIBLE_DEVICES="${pairs[lane]}" "${two[@]}" -m examples.timeseries.finetune "${fit_args[@]}" \
                     --encoder "$out/online" --encoder-mode "${modes[lane]}" \
                     --task-spec "$out/tasks/$kind-task.json" \
                     --labels "$out/tasks/$kind-labels.json" \
-                    --audit-dir "$out/$name" --train-iters 2 "${flags[@]}" >"$out/$name.log" 2>&1 & pids[lane]=$!
+                    --audit-dir "$out/$name" "${flags[@]}" >"$out/$name.log" 2>&1 & pids[lane]=$!
             done
             join "${pids[@]}"
         done

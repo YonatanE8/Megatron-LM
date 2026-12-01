@@ -2,6 +2,7 @@
 """Prepare reproducible nonclinical tasks and a nine-window epoch for trainer tests."""
 
 import argparse
+from dataclasses import asdict
 from pathlib import Path
 
 from examples.timeseries.data import TemporalDataset, digest, json_bytes, publish
@@ -12,6 +13,8 @@ from megatron.temporal_data.patches import index_patches
 def prepare(manifest, config, destination):
     destination.mkdir(parents=True, exist_ok=True)
     data = RecipeData(manifest, SmokeConfig.read(config))
+    fit_config = {**asdict(data.cfg), "train_iters": 2}
+    (destination / "fit-config.json").write_bytes(json_bytes(fit_config))
     ds = TemporalDataset(manifest)
     windows = [
         ds.windows[i]

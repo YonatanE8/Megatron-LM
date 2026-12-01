@@ -295,6 +295,33 @@ def _validate_source_layout(layout, weights, source, *, gated=False):
         raise ValueError("incomplete encoder shard binding coverage")
 
 
+def _transfer_features(features):
+    """Select encoder semantics from v1–v3 descriptors that also record training provenance."""
+    training_fields = {
+        "predictor_width",
+        "predictor_heads",
+        "predictor_layers",
+        "momentum",
+        "mask_fraction",
+        "seed",
+        "global_batch_size",
+        "train_iters",
+    }
+    result = {
+        **features,
+        "geometry": {k: v for k, v in features["geometry"].items() if k not in training_fields},
+    }
+    if "registry" in features:
+        registry = features["registry"]
+        # Feature columns use stable channel and modality IDs. The flag order is positional.
+        result["registry"] = {
+            **registry,
+            "channels": sorted(registry["channels"], key=lambda ch: ch["channel_id"]),
+            "canonical_units": sorted(registry["canonical_units"]),
+        }
+    return result
+
+
 def load_encoder(artifact, model, *, feature_contract):
     """Load exactly the exported frontend and backbone into a new model."""
     payload = torch.load(artifact, map_location="cpu", weights_only=True)
@@ -304,9 +331,11 @@ def load_encoder(artifact, model, *, feature_contract):
         expected.add("encoder_options")
     if version == 3:
         expected.add("source_layout")
-    if version not in (1, 2, 3) or set(payload) != expected:
+    if type(version) is not int or version not in (1, 2, 3) or set(payload) != expected:
         raise ValueError("unknown encoder artifact version or keys")
-    if payload["features"] != feature_contract or payload["source"] not in ("online", "ema"):
+    if payload["source"] not in ("online", "ema") or _transfer_features(
+        payload["features"]
+    ) != _transfer_features(feature_contract):
         raise ValueError("incompatible encoder features")
     options = (
         payload.get("encoder_options")

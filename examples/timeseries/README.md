@@ -257,7 +257,10 @@ work per window. A prospective teacher uses its scheduled capacity during admiss
 Keep the checkpoint topology when doing an exact restart. The exporter reconstructs full
 encoder weights in an isolated, one-rank process group. A version-three artifact records source topology, global tensor sizes, chunk offsets and sizes, and dense tensor bindings. It binds its
 feature and normalization metadata to backbone options including activation, normalization
-and attention dimensions. The loader also reads v2 artifacts and v1 smoke artifacts with the
+and attention dimensions. A downstream fitting recipe can choose its own seed, global batch,
+training length and predictor settings. Channel and modality embeddings resolve by stable IDs.
+Changing a flag's column position, a channel mapping, a normalization statistic or patch
+geometry requires an explicit migration. The loader also reads v2 artifacts and v1 smoke artifacts with the
 original default backbone settings. Compare both exports with the distributed checkpoint
 on all validation windows as follows.
 

@@ -116,6 +116,41 @@ def test_strict_backbone_options_reject_shape_compatible_mismatch(tmp_path):
         load_encoder(artifact, model, feature_contract=features)
 
 
+def test_transfer_preserves_feature_semantics_across_new_training_schedules(tmp_path):
+    channels = [{"channel_id": 7}, {"channel_id": 2}]
+    registry = {
+        "channels": channels,
+        "flags": ["usable", "estimated"],
+        "canonical_units": ["V", "A"],
+    }
+    geometry = {"layers": 1, "heads": 1, "width": 4, "cell_minutes": 4, "slots": 4}
+    source = {
+        "geometry": {**geometry, "seed": 17, "train_iters": 8, "predictor_width": 32},
+        "registry": registry,
+    }
+    target = {
+        "geometry": {**geometry, "seed": 9, "train_iters": 3, "predictor_width": 16},
+        "registry": {**registry, "channels": channels[::-1], "canonical_units": ["A", "V"]},
+    }
+    model = torch.nn.Linear(4, 4)
+    model.config = encoder_config(source)
+    original = {key: value.clone() for key, value in model.state_dict().items()}
+    artifact = tmp_path / "encoder.pt"
+    torch.save(
+        {"version": 1, "features": source, "source": "online", "encoder": original}, artifact
+    )
+    with torch.no_grad():
+        model.weight.zero_()
+    load_encoder(artifact, model, feature_contract=target)
+    assert torch.equal(model.weight, original["weight"])
+    for incompatible in (
+        {**target, "geometry": {**target["geometry"], "cell_minutes": 1}},
+        {**target, "registry": {**registry, "flags": registry["flags"][::-1]}},
+    ):
+        with pytest.raises(ValueError, match="incompatible encoder features"):
+            load_encoder(artifact, model, feature_contract=incompatible)
+
+
 def test_source_shards_must_cover_global_tensor_exactly_once():
     weights = {"weight": torch.zeros(4, 2)}
     spec = {
