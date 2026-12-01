@@ -34,7 +34,7 @@ class ChannelSpec:
 
 def validate_registry(registry):
     """Resolve stable channel identities and reject incompatible versions or unit mappings."""
-    if registry.get("major") != 1 or registry.get("time_unit") != "us":
+    if int64(registry.get("major"), "registry major") != 1 or registry.get("time_unit") != "us":
         raise SchemaError("unsupported registry major version or time unit")
     flags = registry["flags"]
     units = registry["canonical_units"]

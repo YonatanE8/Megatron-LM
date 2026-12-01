@@ -309,3 +309,22 @@ def test_reject_semantically_invalid_normalizer_even_when_hash_matches(tmp_path,
     path.write_text(json.dumps(manifest))
     with pytest.raises(SchemaError, match="normalizer"):
         TemporalDataset(path, lazy_records=True)
+
+
+@pytest.mark.parametrize("invalid_version", [True, "1", 1.0])
+def test_registry_and_manifest_require_integer_version(tmp_path, invalid_version):
+    source = source_dir(tmp_path / "source")
+    manifest = prepare_events(source, tmp_path / "data")
+    content = json.loads(manifest.read_bytes())
+    content["major"] = invalid_version
+    altered = manifest.with_name("altered.json")
+    altered.write_text(json.dumps(content))
+    with pytest.raises(SchemaError):
+        TemporalDataset(altered)
+    registry_path = source / "registry.json"
+    registry = json.loads(registry_path.read_bytes())
+    registry["major"] = invalid_version
+    registry_path.write_text(json.dumps(registry))
+    with pytest.raises(SchemaError):
+        prepare_events(source, tmp_path / "invalid")
+    assert not (tmp_path / "invalid" / "manifest.json").exists()

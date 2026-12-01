@@ -44,6 +44,10 @@ def test_fixed_grid_is_independent_of_sparse_supervised_labels(kind, loss, outpu
         "manifest_sha256": "digest",
         "labels": [],
     }
+    with pytest.raises(ValueError, match="label version"):
+        LabelTable(task, {**payload, "version": True}, ds, "digest")
+    with pytest.raises(ValueError, match="task version"):
+        SupervisedTask(True, "sequence", "binary", 1, "bit")
     grid, rows = task.grid(prefix)
     empty = LabelTable(task, payload, ds, "digest")
     assert not empty.join(w.window_id, grid)[1].any()

@@ -18,7 +18,7 @@ import yaml
 from examples.timeseries.data import TemporalDataset, digest, json_bytes
 from megatron.temporal_data.features import coordinates, materialize
 from megatron.temporal_data.patches import PatchPolicy, index_patches
-from megatron.temporal_data.schema import SchemaError, TemporalBatch
+from megatron.temporal_data.schema import SchemaError, TemporalBatch, int64
 from megatron.temporal_data.views import ViewPolicy, make_views, scheduled_context, selection_seed
 
 
@@ -66,7 +66,7 @@ class SmokeConfig:
         with open(path, encoding="utf8") as stream:
             cfg = cls(**yaml.safe_load(stream))
         if (
-            cfg.version != 1
+            int64(cfg.version, "recipe version") != 1
             or type(cfg.bucket_windows) is not int
             or cfg.bucket_windows < 1
             or min(

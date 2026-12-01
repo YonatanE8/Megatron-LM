@@ -20,6 +20,7 @@ from megatron.core.models.timeseries.encoder import TemporalEncoder
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.temporal_data.schema import int64
 from megatron.training.state import TrainState
 
 
@@ -392,7 +393,7 @@ def export_encoder(checkpoint, destination, *, source="online"):
     root = Path(checkpoint)
     path = complete_iteration(root)
     info = json.loads((root / "temporal.json").read_bytes())
-    if info["version"] != 1 or source not in ("online", "ema"):
+    if int64(info.get("version"), "checkpoint version") != 1 or source not in ("online", "ema"):
         raise ValueError("invalid temporal checkpoint version or encoder source")
     if torch.distributed.is_initialized():
         raise RuntimeError("run the standalone encoder exporter in a fresh process")

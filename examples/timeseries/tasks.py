@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from megatron.temporal_data.schema import int64
+
 
 @dataclass(frozen=True)
 class SupervisedTask:
@@ -19,7 +21,11 @@ class SupervisedTask:
     horizons_us: tuple = ()
 
     def __post_init__(self):
-        if self.version != 1 or self.granularity not in ("forecast", "sequence", "token"):
+        if int64(self.version, "task version") != 1 or self.granularity not in (
+            "forecast",
+            "sequence",
+            "token",
+        ):
             raise ValueError("unsupported supervised task")
         if (
             self.loss not in ("binary", "multiclass", "mae", "mse")
@@ -75,7 +81,7 @@ class LabelTable:
             if payload["task"] != "forecast":
                 raise ValueError("invalid legacy forecast table")
         elif (
-            payload.get("version") != 1
+            int64(payload.get("version"), "label version") != 1
             or payload.get("unit") != task.unit
             or payload.get("granularity") != task.granularity
         ):

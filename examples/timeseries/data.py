@@ -257,7 +257,7 @@ class TemporalDataset:
         self.manifest = m = json.loads(path.read_bytes())
         root = Path(object_root) if object_root is not None else path.parent
         if (
-            m["major"] != 1
+            int64(m.get("major"), "manifest major") != 1
             or m["time_unit"] != "us"
             or m["availability_rule"] != "latest-issued-v1"
         ):
