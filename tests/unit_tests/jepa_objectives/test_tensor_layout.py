@@ -1,0 +1,163 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""X20: compare the actual Core sharded encoders with dense, weight-aligned BF16 execution."""
+
+from dataclasses import replace
+
+import pytest
+import torch
+import torch.distributed as dist
+from torch import nn
+
+from examples.jepa.shared_training import build_shared_encoder
+from megatron.core import dist_checkpointing
+from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.distributed import DistributedDataParallelConfig
+from megatron.core.distributed.finalize_model_grads import (
+    _allreduce_non_tensor_model_parallel_grads,
+)
+from megatron.core.models.jepa.multiview import (
+    GroupedReadouts,
+    PublicView,
+    SampleKey,
+    ViewKey,
+    ViewRole,
+)
+from megatron.core.models.jepa.statistics import SIGReg, sample_directions
+from megatron.core.models.jepa.terms import ViewAgreement
+from megatron.core.models.timeseries.encoder import EncodedViewInput, PrefixInput
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.transformer_config import TransformerConfig
+from tests.unit_tests.test_utilities import Utils
+
+
+def _inputs(profile, device):
+    generator = torch.Generator().manual_seed(17)
+
+    def rand(shape):
+        return torch.randn(shape, generator=generator).to(device=device, dtype=torch.bfloat16)
+
+    views = []
+    for i in range(2):
+        sample = SampleKey("layout", "1", "train", "entity", "source", str(i), 0, 40, 40)
+        for j, role in enumerate((ViewRole.GLOBAL, ViewRole.LOCAL)):
+            length = 4 + j
+            if profile == "lejepa_image":
+                length = 4 if j else 9
+                pixels = 8 * (2 if j else 3)
+                payload = rand((3, pixels, pixels))
+            else:
+                payload = PrefixInput(
+                    EncodedViewInput(
+                        rand((length, 4, 4)),
+                        rand((length, 12)),
+                        torch.zeros(length, dtype=torch.int64, device=device),
+                        torch.zeros(length, dtype=torch.int64, device=device),
+                    ),
+                    tuple(range(1, 1 + length)),
+                    40,
+                )
+            key = ViewKey(sample, j, role, profile)
+            views.append(PublicView(key, tuple((t,) for t in range(length)), payload))
+    return tuple(views)
+
+
+def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
+    Utils.initialize_model_parallel(tensor_ranks, 1)
+    try:
+        model_parallel_cuda_manual_seed(17)
+        device = torch.device("cuda", torch.cuda.current_device())
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=64,
+            num_attention_heads=4,
+            tensor_model_parallel_size=tensor_ranks,
+            sequence_parallel=sequence_parallel,
+            params_dtype=torch.bfloat16,
+            bf16=True,
+            add_bias_linear=False,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+        )
+        description = {
+            "profile": profile,
+            "patch_size": 8,
+            "image_size": 24,
+            "features": {
+                "slots": 4,
+                "period_minutes": [1, 4, 16, 64],
+                "registry": {"flags": [], "channels": [{"modality_id": 0}]},
+                "normalizer": {"0": {"scale": 1}},
+            },
+        }
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        model = build_shared_encoder(description, config, groups).to(
+            device=device, dtype=torch.bfloat16
+        )
+        model.projector = nn.Sequential(
+            nn.Linear(64, 32), nn.BatchNorm1d(32), nn.GELU(), nn.Linear(32, 8)
+        ).to(device)
+        model.ddp_config = DistributedDataParallelConfig()
+        metadata = {"dp_cp_group": groups.dp_cp, "non_homogeneous_layers": False}
+        initial = root / "initial"
+        shards = model.sharded_state_dict(metadata=metadata)
+        if tensor_ranks == 1:
+            initial.mkdir(exist_ok=True)
+            dist.barrier()
+            dist_checkpointing.save(shards, str(initial))
+        else:
+            model.load_state_dict(dist_checkpointing.load(shards, str(initial)), strict=True)
+
+        outputs = model.encode_batch(_inputs(profile, device))
+        representations = tuple(output.tokens.detach().float().cpu() for output in outputs)
+        readouts = torch.stack([output.readout.float() for output in outputs])
+        roles = (ViewRole.GLOBAL, ViewRole.LOCAL)
+        projected = GroupedReadouts(model.projector(readouts).reshape(2, 2, 8), roles)
+        directions = sample_directions(8, 13, seed=17, device=device, group=groups.tp)
+        term = ViewAgreement("global_center_mse").additive(projected)
+        gaussian = SIGReg(multiply_by_n=True, chunk_size=13)
+        regularization = gaussian.finalize(gaussian.statistics(projected, directions=directions))
+        assert term.count.item() == 4 and regularization.view_counts.tolist() == [2, 2]
+        loss = 0.98 * term.total / term.count + 0.02 * regularization.value
+        loss.backward()
+        _allreduce_non_tensor_model_parallel_grads([model], config, groups.tp)
+        gradients = {}
+        for name, param in model.named_parameters():
+            assert param.grad is not None, name
+            shard = shards[name]
+            assert isinstance(shard, ShardedTensor), name
+            value = param.grad.float()
+            gradients[name] = replace(shard, data=value, dtype=value.dtype)
+        assert sum(torch.count_nonzero(s.data).item() for s in gradients.values()) > 0
+        path = root / tag
+        path.mkdir(exist_ok=True)
+        dist.barrier()
+        dist_checkpointing.save(gradients, str(path))
+        full = dist_checkpointing.load_plain_tensors(str(path))
+        return representations, projected.values.detach().cpu(), loss.detach().cpu(), full
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def _close(actual, expected, name):
+    actual, expected = actual.float(), expected.float()
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02, msg=lambda m: f"{name}: {m}")
+    norm = expected.norm().item()
+    if norm >= 1e-2:
+        assert (actual - expected).norm().item() / norm <= 0.03, name
+
+
+@pytest.mark.parametrize("profile", ("lejepa_image", "lejepa_temporal"))
+def test_weight_aligned_tensor_layouts(profile, tmp_path_dist_ckpt):
+    root = tmp_path_dist_ckpt / profile
+    root.mkdir(exist_ok=True)
+    dense = _run(profile, 1, False, root=root, tag="dense")
+    for sequence_parallel in (False, True):
+        candidate = _run(profile, 2, sequence_parallel, root=root, tag=f"tp-sp-{sequence_parallel}")
+        for i, (actual, expected) in enumerate(zip(candidate[0], dense[0], strict=True)):
+            _close(actual, expected, f"view {i}")
+        _close(candidate[1], dense[1], "projected views")
+        _close(candidate[2], dense[2], "objective")
+        assert candidate[3].keys() == dense[3].keys()
+        for name in sorted(dense[3]):
+            _close(candidate[3][name], dense[3][name], name)
