@@ -1,0 +1,5 @@
+extends: shared_temporal_forecast
+terms:
+  - {name: agreement, kind: global_to_all_mse, version: 1, input: projected_views, weight: 1}
+  - {name: gaussian, kind: sigreg_n, version: 1, input: projected_views, weight: 0.02, min_support: 2}
+  - {name: switch, kind: raw_bce, version: 1, input: prefix_readout, weight: 0.5, head: switch_5m, target: raw_switch_5m}

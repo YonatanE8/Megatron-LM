@@ -392,6 +392,16 @@ class SharedTraining(Callback):
         self.auxiliary = tuple(t for t in self.program.terms if t.spec.head is not None)
         self.coupled = tuple(t for t in self.program.terms if t.spec.head is None)
         self.targets_needed = {t.spec.target for t in self.auxiliary}
+        self.target_channels = {"raw_power_5m": 0, "raw_switch_5m": 7, "ema_future_cell_5m": 0}
+        self.future_grid = tuple(
+            (5 * MINUTE, c)
+            for c in sorted(
+                {
+                    self.target_channels[name]
+                    for name in self.targets_needed & self.target_channels.keys()
+                }
+            )
+        )
         self.owns_teacher = any(t.target.source == TargetSource.EMA for t in self.auxiliary)
         uses_frozen = any(t.target.source == TargetSource.FROZEN for t in self.auxiliary)
         if (p.pipeline_parallel == 2 or p.context_parallel == 2) and any(
@@ -467,6 +477,11 @@ class SharedTraining(Callback):
                 "raw_power_5m": TargetSpec(power, TargetSource.RAW),
                 "ema_future_cell_5m": self._latent_target(future),
             }
+            switch = self.temporal.channels.get(7)
+            if switch is not None and switch.kind == "binary":
+                binary = TensorSpec("binary", (1,), "1")
+                heads["switch_5m"] = HeadSpec("prefix_readout", binary)
+                targets["raw_switch_5m"] = TargetSpec(binary, TargetSource.RAW)
             if p.profile == "shared_temporal_forecast" and p.terms is None:
                 terms += [
                     {
@@ -565,6 +580,13 @@ class SharedTraining(Callback):
                     horizon_unit=MINUTE,
                     output_shape=(1,),
                 ),
+                "switch_5m": lambda: OriginForecastHead(
+                    p.width,
+                    channels=(7,),
+                    embedding_width=8,
+                    horizon_unit=MINUTE,
+                    output_shape=(1,),
+                ),
                 "state_5m": lambda: OriginForecastHead(
                     p.width,
                     channels=(0,),
@@ -607,14 +629,25 @@ class SharedTraining(Callback):
         self.group = groups.dp
         self.context_group = groups.cp if groups.cp.size() > 1 else None
         self.pipeline_group = groups.pp if groups.pp.size() > 1 else None
+        self.tensor_group = groups.tp if groups.tp.size() > 1 else None
         if self.pipeline_group is not None:
             self.reader_owner = self.pipeline_group.rank() == 0
             self.loss_owner = not self.reader_owner
         else:
             self.loss_owner = self.context_group is None or self.context_group.rank() == 0
             self.reader_owner = self.loss_owner
+        if self.tensor_group is not None:
+            self.reader_owner = self.tensor_group.rank() == 0
+        self.audit_owner = self.loss_owner and (
+            self.tensor_group is None or self.tensor_group.rank() == 0
+        )
+        self.reader_group = self.context_group or self.pipeline_group or self.tensor_group
         self.loss_group = self.group if self.context_group is None else groups.dp_cp
-        self.io_group = dist.group.WORLD if self.pipeline_group is not None else self.loss_group
+        self.io_group = (
+            dist.group.WORLD
+            if self.pipeline_group is not None or self.tensor_group is not None
+            else self.loss_group
+        )
         self.device = next(self.model.parameters()).device
         self.model.initialize_from_online()
         if self.local_bn:
@@ -663,6 +696,8 @@ class SharedTraining(Callback):
         lr = self._lr(context.train_state.iteration, int(self.model.accepted_updates))
         for group in context.optimizer.param_groups:
             group["lr"] = lr
+        if self.audit_dir is not None and self.audit_owner:
+            self._trace["optimizer_lr"] = lr
 
     def on_train_step_end(self, context):
         if context.skipped_iter:
@@ -685,7 +720,7 @@ class SharedTraining(Callback):
         self._pending_bn = None
         if self.benchmark is not None:
             self.benchmark.record(context, context.train_state.iteration, self._work, self._trace)
-        if self.audit_dir is not None and self.loss_owner:
+        if self.audit_dir is not None and self.audit_owner:
             path = self.audit_dir / f"rank-{self.group.rank()}.jsonl"
             with path.open("a") as stream:
                 stream.write(json.dumps({**self._trace, "skipped": context.skipped_iter}) + "\n")
@@ -752,7 +787,7 @@ class SharedTraining(Callback):
                 global_keep=(0.8, 0.8) if p.profile == "lejepa_temporal" else (1,),
                 local_keep=(0.5, 0.5),
                 causal=p.profile != "lejepa_temporal",
-                future=((5 * MINUTE, 0),) if self.auxiliary else (),
+                future=self.future_grid,
                 device=device,
             )
             return sample, public.views, public.queries
@@ -788,24 +823,24 @@ class SharedTraining(Callback):
         return PublicViews(tuple(samples), tuple(views), tuple(queries))
 
     def _share_batches(self, batches, records):
-        group = self.context_group or self.pipeline_group
+        group = self.reader_group
         if group is None:
             return batches, records
         payload = [(batches, records)]
         dist.broadcast_object_list(payload, group_src=0, group=group, device=self.device)
         batches, records = payload[0]
-        batches = [
-            replace(
-                batch,
-                views=tuple(
-                    replace(
-                        view,
-                        payload=replace(view.payload, encoded=view.payload.encoded.to(self.device)),
-                    )
-                    for view in batch.views
-                ),
+
+        def transfer(view):
+            payload = view.payload
+            moved = (
+                replace(payload, encoded=payload.encoded.to(self.device))
+                if isinstance(payload, PrefixInput)
+                else payload.to(self.device)
             )
-            for batch in batches
+            return replace(view, payload=moved)
+
+        batches = [
+            replace(batch, views=tuple(transfer(view) for view in batch.views)) for batch in batches
         ]
         return batches, records
 
@@ -830,7 +865,10 @@ class SharedTraining(Callback):
         cutoff = ds.splits["intervals"][split][1]
         channel = ds.channels[0]
         scale = ds.normalizer["0"]
-        raw_spec = ScalarTarget(0, 0, channel.unit, scale["mean"], scale["scale"])
+        scalar_specs = {
+            0: ("raw_power_5m", ScalarTarget(0, 0, channel.unit, scale["mean"], scale["scale"])),
+            7: ("raw_switch_5m", ScalarTarget(7, 0, "1")),
+        }
         by_window = self.window_indices[split]
         observed_prefix = {
             view.key.sample for view in batch.views if view.key.ordinal == 0 and view.valid
@@ -842,19 +880,22 @@ class SharedTraining(Callback):
             index = by_window[query.sample.window]
             interval = latent_interval(query, duration=4 * MINUTE, split_end=cutoff)
             requested = query.sample.origin + query.horizon
+            raw_name, raw_spec = scalar_specs[query.coordinate[0]]
+            uses_raw = raw_name in self.targets_needed
+            uses_latent = query.coordinate == (0,) and "ema_future_cell_5m" in self.targets_needed
             stop = query.sample.stop
-            if "raw_power_5m" in self.targets_needed and requested < cutoff:
+            if uses_raw and requested < cutoff:
                 stop = max(stop, requested + 1)
-            if "ema_future_cell_5m" in self.targets_needed and interval is not None:
+            if uses_latent and interval is not None:
                 stop = max(stop, interval[1])
             evidence = ds.read_window(index, evidence_end_us=stop)
             raw = (
                 scalar_supervision(query, evidence.events, raw_spec, split_end=cutoff)
-                if "raw_power_5m" in self.targets_needed
+                if uses_raw
                 else None
             )
             target = None
-            if "ema_future_cell_5m" in self.targets_needed and interval is not None:
+            if uses_latent and interval is not None:
                 lo, hi = interval
                 events = evidence.events
                 keep = (
@@ -932,12 +973,16 @@ class SharedTraining(Callback):
             for key, item in zip(encoded.keys, encoded.outputs, strict=True)
             if key.ordinal == 0
         }
-        queries = tuple(query for query in batch.queries if self._owns_query(query))
         output = {}
         for resolved in self.auxiliary:
             spec = resolved.spec
             term = self.model.terms[spec.name]
             head = self.model.heads[spec.head]
+            queries = tuple(
+                query
+                for query in batch.queries
+                if self._owns_query(query) and self._matches_target(spec.target, query)
+            )
             prediction = head(readouts, queries)
             if resolved.target.source == TargetSource.RAW:
                 labels = [records[key][0] for key in prediction.keys]
@@ -949,7 +994,11 @@ class SharedTraining(Callback):
                 valid = torch.tensor(
                     [bool(y.valid[0]) for y in labels], device=self.device, dtype=torch.bool
                 )
-                output[spec.name] = term.additive(prediction.values, values, valid)
+                delivered = prediction.values
+                if spec.kind == "raw_mae" and spec.target == "raw_power_5m":
+                    scale = self.temporal.normalizer["0"]["scale"]
+                    delivered, values = delivered * scale, values * scale
+                output[spec.name] = term.additive(delivered, values, valid)
             else:
                 if resolved.target.source == TargetSource.EMA:
                     source = self.model.forecast_ema
@@ -980,6 +1029,10 @@ class SharedTraining(Callback):
     def _owns_query(self, query):
         group = self.context_group
         return group is None or query.sample.draw % group.size() == group.rank()
+
+    def _matches_target(self, target, query):
+        channel = self.target_channels.get(target)
+        return channel is None or query.coordinate == (channel,)
 
     def _gather(self, cached):
         local = torch.cat(cached)
@@ -1104,11 +1157,7 @@ class SharedTraining(Callback):
                     ],
                     epoch,
                     attempt * p.global_batch,
-                    device=(
-                        "cpu"
-                        if self.reader_owner and (self.context_group or self.pipeline_group)
-                        else self.device
-                    ),
+                    device="cpu" if self.reader_group is not None else self.device,
                 )
                 for m in range(micro)
             ]
@@ -1119,7 +1168,7 @@ class SharedTraining(Callback):
 
         batches, evidence = synchronized_preflight(read, self.io_group, self.device)
         batches, evidence = self._share_batches(batches, evidence)
-        if (self.audit_dir is not None and self.loss_owner) or self.benchmark is not None:
+        if (self.audit_dir is not None and self.audit_owner) or self.benchmark is not None:
             identities = repr(
                 [[(view.key, view.token_ids) for view in batch.views] for batch in batches]
             )
@@ -1138,7 +1187,7 @@ class SharedTraining(Callback):
                 )
                 for batch in evidence
                 for query, (raw, latent) in batch.items()
-                if self._owns_query(query)
+                if self._owns_query(query) and self._matches_target(term.spec.target, query)
             )
             for term in self.auxiliary
         }
@@ -1296,7 +1345,7 @@ class SharedTraining(Callback):
                     if not self.reader_owner:
                         return None, None
                     groups = [[i] for i in keys] if self.pipeline_group is not None else [keys]
-                    host = self.context_group is not None or self.pipeline_group is not None
+                    host = self.reader_group is not None
                     batches = [
                         self._microbatch(
                             "validation",
@@ -1356,7 +1405,7 @@ class SharedTraining(Callback):
             if self.local_bn:
                 self._set_bn_lane(self.group.rank())
         self.state.consumed_valid_samples += len(source)
-        if group.rank() == 0 and self.loss_owner:
+        if group.rank() == 0 and self.audit_owner:
             report = {"prefix": prefix, "iteration": iteration, "terms": {}}
             compose = 0
             for name, metric in collected.items():

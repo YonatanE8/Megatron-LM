@@ -62,6 +62,8 @@ def predict(encoder, head, prefix, *, groups, device):
     output = regressor.to(device).eval()({view.key.sample: readout}, (query,)).values.float()[0]
     normalizer = contract["target_normalizer"]
     native = output if normalizer is None else output * normalizer["scale"] + normalizer["mean"]
+    if contract.get("native_activation") == "sigmoid":
+        native = output.sigmoid()
     return {
         "head": contract["name"],
         "origin": view.key.sample.origin,

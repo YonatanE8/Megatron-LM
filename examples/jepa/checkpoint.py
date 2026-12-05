@@ -254,7 +254,7 @@ def _forecast_head(descriptor):
         return FixedQueryForecastHead(descriptor["width"], descriptor["output_shape"])
     return OriginForecastHead(
         descriptor["width"],
-        channels=(0,),
+        channels=(descriptor["channel"],),
         embedding_width=8,
         horizon_unit=60_000_000,
         output_shape=tuple(descriptor["output_shape"]),
@@ -263,7 +263,7 @@ def _forecast_head(descriptor):
 
 def export_forecast_head(checkpoint, destination, *, name, encoder, step=None):
     """Bind one trained forecast head to the exact exported online encoder."""
-    if name not in ("power_5m", "state_5m", "rgb_next", "latent_frame"):
+    if name not in ("power_5m", "state_5m", "switch_5m", "rgb_next", "latent_frame"):
         raise ValueError("unknown forecast head")
     root, destination, encoder = Path(checkpoint), Path(destination), Path(encoder)
     if encoder.is_dir():
@@ -280,21 +280,27 @@ def export_forecast_head(checkpoint, destination, *, name, encoder, step=None):
     ):
         raise ValueError("forecast head requires the matching online encoder export")
     width = expected["width"]
+    video = name in ("rgb_next", "latent_frame")
     descriptor = {
         "format": "jepa_forecast_head",
         "format_version": 1,
         "name": name,
         "width": width,
         "encoder_sha256": digest(encoder),
-        "channel": 0 if name in ("power_5m", "state_5m") else None,
-        "horizon_us": 300_000_000 if name in ("power_5m", "state_5m") else None,
-        "horizon_frames": 1 if name in ("rgb_next", "latent_frame") else None,
-        "prefix_frames": run["profile"]["frames"] if name in ("rgb_next", "latent_frame") else None,
-        "prefix_stride": run["profile"]["stride"] if name in ("rgb_next", "latent_frame") else None,
+        "channel": None if video else (7 if name == "switch_5m" else 0),
+        "horizon_us": None if video else 300_000_000,
+        "horizon_frames": 1 if video else None,
+        "prefix_frames": run["profile"]["frames"] if video else None,
+        "prefix_stride": run["profile"]["stride"] if video else None,
         "output_shape": (
-            [3, 16, 16] if name == "rgb_next" else [1] if name == "power_5m" else [width]
+            [3, 16, 16]
+            if name == "rgb_next"
+            else [1] if name in ("power_5m", "switch_5m") else [width]
         ),
-        "native_units": {"power_5m": "kW", "rgb_next": "RGB/255"}.get(name, "1"),
+        "native_units": {"power_5m": "kW", "rgb_next": "RGB/255", "switch_5m": "probability"}.get(
+            name, "1"
+        ),
+        "native_activation": "sigmoid" if name == "switch_5m" else None,
         "target_normalizer": (
             run["backbone"]["features"]["normalizer"]["0"] if name == "power_5m" else None
         ),

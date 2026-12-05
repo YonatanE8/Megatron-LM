@@ -71,27 +71,31 @@ def score_weather(model, dataset, *, device, group=None):
     )
     scale = dataset.document["normalizer"]["sample_sd"]
     direct = torch.zeros(5, device=device, dtype=torch.float64)
+    imputed = torch.zeros(2, device=device, dtype=torch.int64)
     for start in range(rank * 32, len(origins), lanes * 32):
         block = origins[start : start + 32]
-        history = torch.stack([dataset.rows(o - 320, 320)[0].reshape(10, 32) for o in block]).to(
-            device
-        )
+        history_rows = [dataset.rows(o - 320, 320) for o in block]
+        history = torch.stack([values.reshape(10, 32) for values, _ in history_rows]).to(device)
+        imputed[0] += sum(int((~valid).sum()) for _, valid in history_rows)
         rows = [dataset.rows(o, 32) for o in block]
         values, valid = (torch.stack(items) for items in zip(*rows, strict=True))
         baseline = history[:, -1, -1:].expand(-1, 32)
         direct += _accumulate(model(history), values, valid, baseline, scale)
-    recursive = torch.zeros_like(direct)
+    recursive = torch.zeros((len(origins), len(direct)), device=device, dtype=torch.float64)
     if rank == 0:
-        history = dataset.rows(origins[0] - 320, 320)[0].reshape(1, 10, 32).to(device)
+        initial, valid_history = dataset.rows(origins[0] - 320, 320)
+        history = initial.reshape(1, 10, 32).to(device)
+        imputed[1] = (~valid_history).sum()
         persistent = history[:, -1, -1:].expand(-1, 32)
-        for origin in origins:
+        for index, origin in enumerate(origins):
             prediction = model(history)
             values, valid = dataset.rows(origin, 32)
-            recursive += _accumulate(prediction[0], values, valid, persistent[0], scale)
+            recursive[index] = _accumulate(prediction[0], values, valid, persistent[0], scale)
             history = torch.cat((history[:, 1:], prediction.unsqueeze(1)), dim=1)
     if group is not None:
         dist.all_reduce(direct, group=group)
         dist.all_reduce(recursive, group=group)
+        dist.all_reduce(imputed, group=group)
 
     def summarize(metrics):
         absolute, squared, pers_abs, pers_sq, support = metrics.tolist()
@@ -107,7 +111,20 @@ def score_weather(model, dataset, *, device, group=None):
             "persistence_mse": pers_sq / support,
         }
 
-    return {"direct": summarize(direct), "recursive": summarize(recursive)}
+    direct_report = summarize(direct)
+    recursive_report = summarize(recursive.sum(dim=0))
+    direct_report["imputed_context_elements"] = int(imputed[0])
+    recursive_report["imputed_context_elements"] = int(imputed[1])
+    recursive_report["per_horizon"] = [
+        {
+            "patches": horizon,
+            "elements": int(support),
+            "mae": absolute / support if support else None,
+            "rmse": (squared / support) ** 0.5 if support else None,
+        }
+        for horizon, (absolute, squared, _, _, support) in enumerate(recursive.tolist(), start=1)
+    ]
+    return {"direct": direct_report, "recursive": recursive_report}
 
 
 def _load_shared_fit(root, binding, groups, device, *, step):

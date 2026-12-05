@@ -140,6 +140,9 @@ class WeatherTraining(Callback):
         self.model.momentum = momentum
         for group in context.optimizer.param_groups:
             group["lr"] = lr
+        if self.audit_dir is not None:
+            self._trace["optimizer_lr"] = lr
+            self._trace["teacher_momentum"] = momentum
 
     def on_train_step_end(self, context):
         if not context.skipped_iter:
