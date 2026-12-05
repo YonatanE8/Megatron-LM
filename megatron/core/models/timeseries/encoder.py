@@ -190,7 +190,8 @@ class TemporalPrefixEncoder(TemporalEncoder):
                 local = super().forward(layout.view(data.encoded))
                 semantic = layout.local[layout.owner == group.rank()]
                 rows = local.index_select(0, layout.long(semantic))
-                return Encoding(rows, pool_context(local, layout)[0])
+                # Match the dense mean's output dtype after summing in FP32.
+                return Encoding(rows, pool_context(local, layout)[0].to(local.dtype))
             tokens = super().forward(data.encoded)
             return Encoding(tokens, tokens.mean(dim=0))
         sequence, mask = self._causal_input(data)
