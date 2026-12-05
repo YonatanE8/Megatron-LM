@@ -68,3 +68,53 @@ class PipelineJointEmbeddingModel(JointEmbeddingModel):
         ctx, tgt = received(self.incoming, self.capacity, *stream_lengths)
         # Detach before the teacher stage. The predictor can only access student rows.
         return self.predict(self.online(ctx), queries), self.target(tgt.detach())
+
+
+class MultiviewEnvelope:
+    """A fixed-shape activation tensor carrying independently bounded view streams."""
+
+    def __init__(self, capacities, width):
+        self.capacities = tuple(capacities)
+        self.width = width
+        if (
+            not self.capacities
+            or any(type(n) is not int or n < 1 for n in self.capacities)
+            or type(width) is not int
+            or width < 1
+            or sum(self.capacities) >= 2**31
+        ):
+            raise ValueError("invalid multiview pipeline activation bounds")
+
+    def pack(self, streams):
+        """Pack live activations without dropping any stream's backward dependence."""
+        if len(streams) != len(self.capacities):
+            raise ValueError("incorrect number of pipeline activation streams")
+        lengths = tuple(len(tensor) for tensor in streams)
+        if any(
+            not 0 <= length <= capacity or tensor.ndim != 2 or tensor.size(-1) != self.width
+            for length, capacity, tensor in zip(lengths, self.capacities, streams, strict=True)
+        ):
+            raise ValueError("multiview activation exceeds its preflight capacity")
+        result = torch.cat(
+            [
+                pad(tensor, (0, 0, 0, capacity - length))[:, None, :]
+                for length, capacity, tensor in zip(lengths, self.capacities, streams, strict=True)
+            ]
+        )
+        return result, lengths
+
+    def unpack(self, received, lengths):
+        """Recover labeled streams and return gradients only to their real rows."""
+        if (
+            received.shape != (sum(self.capacities), 1, self.width)
+            or len(lengths) != len(self.capacities)
+            or any(
+                type(n) is not int or not 0 <= n <= capacity
+                for n, capacity in zip(lengths, self.capacities, strict=True)
+            )
+        ):
+            raise ValueError("invalid multiview pipeline envelope or semantic lengths")
+        return tuple(
+            chunk[:length, 0]
+            for chunk, length in zip(received.split(self.capacities), lengths, strict=True)
+        )

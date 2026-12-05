@@ -157,3 +157,55 @@ def align_context_targets(teacher, alignment, context_count, query_count, teache
     inverse = np.searchsorted(np.flatnonzero(owned), owners[p.owner[destinations] == group.rank()])
     indices = p.long(p_idx), p.long(np.arange(len(inverse))), p.long(inverse)
     return matched, indices
+
+
+def document_causal_edges(documents, ticks, readouts, *, window=None, allow_readout_self=False):
+    """Compute same-document causal edges on absolute token ticks."""
+    if (
+        documents.ndim != 1
+        or ticks.shape != documents.shape
+        or readouts.shape != ticks.shape
+        or documents.dtype != torch.int64
+        or ticks.dtype != torch.int64
+        or readouts.dtype != torch.bool
+    ):
+        raise ValueError("causal edges require typed document, tick and readout vectors")
+    if window is not None and (
+        type(window) is not int or not 0 < window <= torch.iinfo(torch.int64).max
+    ):
+        raise ValueError("context causal window must be a positive int64")
+    same_document = documents[:, None] == documents[None, :]
+    latest = ticks[:, None]
+    earlier = ticks[None, :]
+    allowed = same_document & (earlier <= latest) & ~readouts[None, :]
+    if window is not None:
+        first_tick = torch.iinfo(torch.int64).min
+        underflow = latest < first_tick + window
+        allowed &= underflow | (earlier > latest.clamp_min(first_tick + window) - window)
+    if allow_readout_self:
+        allowed |= torch.diag(readouts)
+    return allowed
+
+
+def owned_document_means(values, document_ids, owners, group):
+    """Pool disjoint context rows and expose labels exactly once per document."""
+    if (
+        values.ndim != 2
+        or document_ids.shape != values.shape[:1]
+        or document_ids.dtype != torch.long
+    ):
+        raise ValueError("context readouts require one integer document per token row")
+    n = len(owners)
+    if n < 1 or any(type(owner) is not int or not 0 <= owner < group.size() for owner in owners):
+        raise ValueError("every context-parallel readout requires a unique valid owner")
+    if (document_ids < 0).any() or (document_ids >= n).any():
+        raise ValueError("context token has an unknown document")
+    from torch.distributed.nn.functional import all_reduce
+
+    membership = document_ids == torch.arange(n, device=values.device)[:, None]
+    sums = torch.stack([values[select].float().sum(dim=0) for select in membership])
+    counts = membership.sum(dim=1)
+    pooled = all_reduce(sums, group=group)
+    dist.all_reduce(counts, group=group)
+    select = torch.tensor(owners, dtype=torch.long, device=values.device) == group.rank()
+    return pooled[select] / counts[select, None].clamp_min(1), counts[select]
