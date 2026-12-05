@@ -57,22 +57,31 @@ class BatchFirstParallelLinear(nn.Linear):
             nn.init.zeros_(self.bias)
 
     def forward(self, inputs):
+        dtype = inputs.dtype
+        weight, bias = self.weight, self.bias
+        if dtype == torch.bfloat16:
+            # Round only the complete row output and complete input gradient.
+            inputs = inputs.float()
+            weight = weight.float()
+            bias = bias.float() if bias is not None else None
         if self.row:
-            partial = F.linear(inputs, self.weight)
+            partial = F.linear(inputs, weight)
             if self.sequence:
                 result = reduce_scatter_to_sequence_parallel_region(
                     partial.transpose(0, 1).contiguous(), group=self.group
                 ).transpose(0, 1)
             else:
                 result = reduce_from_tensor_model_parallel_region(partial, group=self.group)
-            return result if self.bias is None else result + self.bias
+            if bias is not None:
+                result = result + bias
+            return result.to(dtype)
         if self.sequence:
             inputs = gather_from_sequence_parallel_region(
                 inputs.transpose(0, 1).contiguous(), group=self.group
             ).transpose(0, 1)
         else:
             inputs = copy_to_tensor_model_parallel_region(inputs, group=self.group)
-        return F.linear(inputs, self.weight, self.bias)
+        return F.linear(inputs, weight, bias).to(dtype)
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
         """Save local Q, K and V stripes into their distinct dense row ranges."""

@@ -73,8 +73,9 @@ def _measure_shared(profile, model, device, group, *, context_group, readouts_on
     views = _inputs(profile, device)
     outputs = model.encode_batch(views)
     representations = tuple(
-        (output.readout if readouts_only else output.tokens).detach().float().cpu()
+        tensor.detach().float().cpu()
         for output in outputs
+        for tensor in ((output.readout,) if readouts_only else (output.tokens, output.readout))
     )
     readouts = torch.stack([output.readout.float() for output in outputs])
     roles = (ViewRole.GLOBAL, ViewRole.LOCAL)
