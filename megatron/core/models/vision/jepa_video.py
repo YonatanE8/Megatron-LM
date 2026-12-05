@@ -103,7 +103,9 @@ class _VideoBlock(nn.Module):
         parallel = (
             None
             if group is None
-            else partial(BatchFirstParallelLinear, group=group, sequence=sequence)
+            else partial(
+                BatchFirstParallelLinear, group=group, sequence=sequence, accumulate_fp32=True
+            )
         )
         self.attention = _VideoAttention(width, heads, profile, parallel, group)
         first_profile = profile == "v1"

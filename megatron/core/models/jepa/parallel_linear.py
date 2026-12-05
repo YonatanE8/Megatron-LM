@@ -21,7 +21,18 @@ from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 class BatchFirstParallelLinear(nn.Linear):
     """Map batch-first tokens using Megatron's tensor and sequence collective derivatives."""
 
-    def __init__(self, input_width, output_width, *, bias, group, sequence, row=False, parts=1):
+    def __init__(
+        self,
+        input_width,
+        output_width,
+        *,
+        bias,
+        group,
+        sequence,
+        row=False,
+        parts=1,
+        accumulate_fp32=False,
+    ):
         ranks = group.size()
         if (row and (input_width % ranks or parts != 1)) or (
             not row and output_width % (ranks * parts)
@@ -33,6 +44,7 @@ class BatchFirstParallelLinear(nn.Linear):
             bias=bias,
         )
         self.group, self.sequence, self.row, self.parts = group, sequence, row, parts
+        self.accumulate_fp32 = accumulate_fp32
         self.source_fan_in = input_width
         set_tensor_model_parallel_attributes(self.weight, True, int(row), parts)
         if self.bias is not None:
@@ -59,7 +71,7 @@ class BatchFirstParallelLinear(nn.Linear):
     def forward(self, inputs):
         dtype = inputs.dtype
         weight, bias = self.weight, self.bias
-        if dtype == torch.bfloat16:
+        if self.accumulate_fp32 and dtype == torch.bfloat16:
             # Round only the complete row output and complete input gradient.
             inputs = inputs.float()
             weight = weight.float()
