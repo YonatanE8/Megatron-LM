@@ -29,6 +29,7 @@ def raw_oracle(runner, query):
         frames, _ = runner.sources["train"].read(sample.entity, query.coordinate[0], frames=1)
         return F.adaptive_avg_pool2d(torch.from_numpy(frames).float().permute(0, 3, 1, 2) / 255, 16)
     dataset = runner.temporal
+    (target_channel,) = query.coordinate
     tick = sample.origin + 5 * MINUTE
     index = runner.window_indices["train"][sample.window]
     rows = dataset.read_window(index, evidence_end_us=max(sample.stop, tick + 1)).events
@@ -45,9 +46,13 @@ def raw_oracle(runner, query):
                 strict=True,
             )
         )
-        if time == tick and channel == 0 and known and observed and issued < end
+        if time == tick and channel == target_channel and known and observed and issued < end
     ]
     latest = max(candidates, key=lambda i: (rows.available_time_us[i], -rows.source_seq[i]))
+    if target_channel == 7:
+        independent = (rows.channel_id == 5) & (rows.event_time_us == tick) & rows.observed
+        assert independent.sum() == 1
+        return torch.tensor([[float(rows.value[independent].item() > 0)]])
     stats = dataset.normalizer["0"]
     return torch.tensor([[(float(rows.value[latest]) - stats["mean"]) / stats["scale"]]])
 
@@ -112,6 +117,47 @@ def check_public_prefix(runner, index, public, query, raw):
     return {"excluded_rows": int(outside.sum()), "altered_power_rows": int(changed_power.sum())}
 
 
+def check_binary(runner, model, device):
+    """Score an independently joined false and true public observation."""
+    tested = {}
+    for index in range(runner.size):
+        public = runner._microbatch("train", ((index, index),), 0, 0)
+        (query,) = public.queries
+        evidence = runner._targets(public, "train")
+        if query not in evidence:
+            continue
+        raw, latent = evidence[query]
+        if not raw.valid.item() or raw.values.item() in tested:
+            continue
+        assert query.coordinate == (7,) and latent is None
+        selected = raw_oracle(runner, query).to(device)
+        torch.testing.assert_close(raw.values.to(device), selected, atol=0, rtol=0)
+        encoded = model.encode_views(public)
+        actual = runner._aux_losses(encoded, public, evidence)["switch"]
+        assert actual.count.item() == 1
+        prefix = model.encode_views(public).outputs[0].readout
+        head = model.heads["switch_5m"]
+        prediction = head({query.sample: prefix}, (query,)).values
+        expected = F.softplus(prediction * (1 - 2 * selected)).sum()
+        torch.testing.assert_close(actual.total, expected, atol=1e-6, rtol=1e-5)
+        parameters = tuple(p for p in model.parameters() if p.requires_grad)
+        observed = torch.autograd.grad(actual.total, parameters, allow_unused=True)
+        reference = torch.autograd.grad(expected, parameters, allow_unused=True)
+        for got, want in zip(observed, reference, strict=True):
+            torch.testing.assert_close(got, want, atol=1e-6, rtol=1e-5)
+        masked = {query: (replace(raw, valid=torch.zeros_like(raw.valid)), None)}
+        missing = runner._aux_losses(model.encode_views(public), public, masked)["switch"]
+        assert missing.count.item() == missing.total.item() == 0
+        tested[int(selected.item())] = {
+            "support": 1,
+            "absolute_sum_error": float((actual.total - expected).detach().abs()),
+        }
+        if len(tested) == 2:
+            break
+    assert tested.keys() == {0, 1}
+    return {"profile": runner.profile.profile, "binary_values": tested}
+
+
 def check(profile_path, manifest, groups, device):
     profile = SharedProfile(**read_profile(profile_path))
     runner = SharedTraining(manifest, profile)
@@ -124,8 +170,10 @@ def check(profile_path, manifest, groups, device):
         attention_dropout=0,
     )
     model = runner.model = runner.model_provider(config=cfg, pg_collection=groups).to(device)
-    model.forecast_ema.load_state_dict(model.online.state_dict(), strict=True)
     model.eval()
+    if tuple(t.spec.kind for t in runner.auxiliary) == ("raw_bce",):
+        return check_binary(runner, model, device)
+    model.forecast_ema.load_state_dict(model.online.state_dict(), strict=True)
     for index in range(runner.size):
         public = runner._microbatch("train", ((index, index),), 0, 0)
         evidence = runner._targets(public, "train")
