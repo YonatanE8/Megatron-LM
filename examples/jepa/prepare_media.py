@@ -11,11 +11,12 @@ from pathlib import Path, PurePosixPath
 from tarfile import open as open_tar
 from tempfile import TemporaryFile
 
+import numpy as np
 from PIL import Image, ImageOps
 from PIL import __version__ as pillow_version
 
 from examples.jepa.dataset import DatasetPublication
-from examples.timeseries.data import digest
+from examples.timeseries.data import digest, json_bytes
 
 FIXTURES = json.loads((Path(__file__).parent / "fixtures/sources.json").read_text())["files"]
 IMAGE_EXTENSIONS = {".jpeg", ".jpg", ".png"}
@@ -227,6 +228,7 @@ def prepare_video(source, output, *, ffmpeg="ffmpeg", shard_frames=32):
             specs[0].update(frames=512, attribution=known["attribution"])
     version = subprocess.check_output([ffmpeg, "-version"], text=True).splitlines()[0]
     episodes = []
+    brightness = {}
     with DatasetPublication(output) as pub:
         for spec in sorted(specs, key=lambda spec: spec["id"]):
             if not spec["id"] or any(e["id"] == spec["id"] for e in episodes):
@@ -243,10 +245,20 @@ def prepare_video(source, output, *, ffmpeg="ffmpeg", shard_frames=32):
             )
             if actual == known["sha256"] and total == 512:
                 fixture_digest = hashlib.sha256()
+                frame_size = metadata["width"] * metadata["height"] * 3
+                total_rgb, frame_id = 0, 0
                 for shard in shards:
                     with (pub.root / shard["path"]).open("rb") as raw:
-                        while block := raw.read(1024 * 1024):
-                            fixture_digest.update(block)
+                        for _ in shard["pts"]:
+                            frame = raw.read(frame_size)
+                            fixture_digest.update(frame)
+                            total_rgb += int(np.frombuffer(frame, dtype=np.uint8).sum())
+                            frame_id += 1
+                            if frame_id % 16 == 0:
+                                brightness[f"{spec['id']}/{frame_id - 16}"] = int(
+                                    total_rgb >= 128 * 16 * frame_size
+                                )
+                                total_rgb = 0
                 if fixture_digest.hexdigest() != known["rgb24_sha256"]:
                     raise ValueError("video decoder produced unexpected pinned trailer bytes")
                 splits = {"train": [0, 320], "validation": [320, 416], "test": [416, 512]}
@@ -266,13 +278,24 @@ def prepare_video(source, output, *, ffmpeg="ffmpeg", shard_frames=32):
             )
         if not episodes:
             raise ValueError("video manifest contains no episodes")
-        return pub.publish(
-            {
-                "format": "jepa_media",
-                "version": 1,
-                "modality": "video",
-                "episodes": episodes,
-                "decoder": version,
-                "rgb": "rgb24, no autorotate, display-order, native geometry",
-            }
-        )
+        manifest = {
+            "format": "jepa_media",
+            "version": 1,
+            "modality": "video",
+            "episodes": episodes,
+            "decoder": version,
+            "rgb": "rgb24, no autorotate, display-order, native geometry",
+        }
+        if brightness:
+            pub.publish(
+                {
+                    "format": "jepa_video_labels",
+                    "version": 1,
+                    "source_manifest_sha256": hashlib.sha256(json_bytes(manifest)).hexdigest(),
+                    "task": "public_trailer_brightness",
+                    "classes": 2,
+                    "labels": brightness,
+                },
+                filename="labels.json",
+            )
+        return pub.publish(manifest)

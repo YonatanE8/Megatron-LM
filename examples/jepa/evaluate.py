@@ -10,10 +10,9 @@ from tempfile import TemporaryDirectory
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
-import yaml
 
 from examples.jepa.checkpoint import _encoder
-from examples.jepa.config import _StrictLoader
+from examples.jepa.config import read_profile
 from examples.jepa.fit import WeatherForecast
 from examples.jepa.probe import ProbeData, SharedProbe, score_probe
 from examples.jepa.regular import RegularGridDataset
@@ -152,11 +151,9 @@ def main():
     parser.add_argument("--ckpt-step", type=int)
     parser.add_argument("--labels", type=Path)
     args = parser.parse_args()
-    import yaml
 
     binding = json.loads((args.checkpoint / "jepa.json").read_text())
-    with args.run_config.open(encoding="utf-8") as stream:
-        profile = yaml.load(stream, Loader=_StrictLoader)
+    profile = read_profile(args.run_config)
     if profile.get("profile") != binding["profile"]["profile"]:
         raise ValueError("fit and evaluator profiles differ")
     if digest(args.data_manifest) != binding["input_sha256"]:

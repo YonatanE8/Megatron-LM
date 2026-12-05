@@ -61,3 +61,20 @@ def detached_encoding(encoder, view):
     finally:
         for module, training in modes.items():
             module.training = training
+
+
+class FixedQueryForecastHead(nn.Linear):
+    """Map a public prefix directly to one fixed-shape future output."""
+
+    def __init__(self, width, output_shape):
+        self.output_shape = tuple(output_shape)
+        super().__init__(width, int(torch.tensor(output_shape).prod()))
+
+    def forward(self, readouts, queries):
+        keys = tuple(key for key in queries if key.sample in readouts)
+        if keys:
+            features = torch.stack([readouts[key.sample] for key in keys])
+        else:
+            features = self.weight.new_empty((0, self.in_features))
+        values = super().forward(features)
+        return ForecastRows(keys, values.reshape(len(keys), *self.output_shape))

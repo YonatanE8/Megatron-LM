@@ -1,0 +1,33 @@
+version: 2
+seed: 17
+precision: fp32
+profile: levjepa_video_v2
+layers: 12
+width: 768
+heads: 12
+projection_hidden: 2048
+projection_width: 256
+updates: 100000
+global_batch: 256
+micro_batch: 4
+lr: 0.0004
+decay: 0.04
+terms:
+- name: agreement
+  kind: global_to_locals_mse
+  version: 1
+  input: projected_views
+  weight: 1
+- name: gaussian
+  kind: sigreg_n
+  version: 1
+  input: projected_views
+  weight: 0.06
+  min_support: 2
+- name: rgb_forecast
+  kind: raw_mse
+  version: 1
+  input: prefix_readout
+  weight: 0.5
+  head: rgb_next
+  target: raw_next_frame

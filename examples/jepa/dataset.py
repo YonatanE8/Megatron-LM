@@ -38,15 +38,17 @@ class DatasetPublication:
         path.unlink()
         return info
 
-    def publish(self, manifest):
+    def publish(self, manifest, *, filename="manifest.json"):
         """Link the complete manifest, converging with an identical parallel writer."""
+        if Path(filename).name != filename or not filename.endswith(".json"):
+            raise ValueError("manifest filename must be a JSON basename")
         _fsync_dir(self.root / "objects")
-        path = self.stage / "manifest.json"
+        path = self.stage / filename
         with path.open("xb") as stream:
             stream.write(json_bytes(manifest))
             stream.flush()
             os.fsync(stream.fileno())
-        destination = self.root / "manifest.json"
+        destination = self.root / filename
         _link(path, destination, _describe(path)["sha256"])
         _fsync_dir(self.root)
         return destination

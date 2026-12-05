@@ -12,11 +12,10 @@ from tempfile import NamedTemporaryFile
 
 import torch
 import torch.distributed as dist
-import yaml
 from torch import nn
 
 from examples.jepa.checkpoint import bind_run, load_encoder
-from examples.jepa.config import _StrictLoader
+from examples.jepa.config import read_profile
 from examples.jepa.regular import RegularGridDataset
 from examples.jepa.trainer import run_dense
 from examples.jepa.weather_training import WeatherProfile
@@ -79,6 +78,7 @@ class WeatherFit(Callback):
         if selection.is_file():
             self.best = json.loads(selection.read_text())
         self.pending = None
+        self.state = context.train_state
         self.model = unwrap_model(context.model[0])
         self.group = self.model.pg_collection.dp
         self.device = next(self.model.parameters()).device
@@ -150,6 +150,7 @@ class WeatherFit(Callback):
             dist.all_reduce(totals, group=group)
         finally:
             model.train(was_training)
+        self.state.consumed_valid_samples += len(self.validation.forecast_origins())
         if rank == 0:
             squared, support = totals.tolist()
             sd = self.validation.document["normalizer"]["sample_sd"]
@@ -218,8 +219,7 @@ def main():
     from examples.jepa.probe import SharedFit
     from examples.jepa.shared_training import SharedProfile
 
-    with args.run_config.open(encoding="utf-8") as stream:
-        options = yaml.load(stream, Loader=_StrictLoader)
+    options = read_profile(args.run_config)
     weather = options.get("profile") == "ts_jepa_weather"
     profile = WeatherProfile(**options) if weather else SharedProfile(**options)
     encoder_path = args.encoder / "encoder.pt" if args.encoder.is_dir() else args.encoder
@@ -322,6 +322,7 @@ def main():
     sys.argv[1:] = flags
 
     def configure(runtime, config):
+        config.optimizer.exclude_bias_norm_from_weight_decay = False
         descriptor = {
             "format": "jepa_weather_fit" if weather else "jepa_shared_fit",
             "version": 1,

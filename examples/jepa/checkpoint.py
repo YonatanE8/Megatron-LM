@@ -14,7 +14,7 @@ import torch.distributed.checkpoint as dcp
 from examples.timeseries.checkpoint import complete_iteration, encoder_config
 from examples.timeseries.data import _fsync_dir, _link, digest, json_bytes
 from megatron.core import dist_checkpointing, parallel_state
-from megatron.core.models.jepa.forecast import OriginForecastHead
+from megatron.core.models.jepa.forecast import FixedQueryForecastHead, OriginForecastHead
 from megatron.core.models.timeseries.regular_grid import RegularGridEncoder
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -194,6 +194,8 @@ def load_encoder(path, *, groups=None):
 
 
 def _forecast_head(descriptor):
+    if descriptor["name"] in ("rgb_next", "latent_frame"):
+        return FixedQueryForecastHead(descriptor["width"], descriptor["output_shape"])
     return OriginForecastHead(
         descriptor["width"],
         channels=(0,),
@@ -205,7 +207,7 @@ def _forecast_head(descriptor):
 
 def export_forecast_head(checkpoint, destination, *, name, encoder):
     """Bind one trained forecast head to the exact exported online encoder."""
-    if name not in ("power_5m", "state_5m"):
+    if name not in ("power_5m", "state_5m", "rgb_next", "latent_frame"):
         raise ValueError("unknown forecast head")
     root, destination, encoder = Path(checkpoint), Path(destination), Path(encoder)
     if encoder.is_dir():
@@ -227,10 +229,13 @@ def export_forecast_head(checkpoint, destination, *, name, encoder):
         "name": name,
         "width": width,
         "encoder_sha256": digest(encoder),
-        "channel": 0,
-        "horizon_us": 300_000_000,
-        "output_shape": [1] if name == "power_5m" else [width],
-        "native_units": "kW" if name == "power_5m" else "1",
+        "channel": 0 if name in ("power_5m", "state_5m") else None,
+        "horizon_us": 300_000_000 if name in ("power_5m", "state_5m") else None,
+        "horizon_frames": 1 if name in ("rgb_next", "latent_frame") else None,
+        "output_shape": (
+            [3, 16, 16] if name == "rgb_next" else [1] if name == "power_5m" else [width]
+        ),
+        "native_units": {"power_5m": "kW", "rgb_next": "RGB/255"}.get(name, "1"),
         "target_normalizer": (
             run["backbone"]["features"]["normalizer"]["0"] if name == "power_5m" else None
         ),

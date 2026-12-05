@@ -22,7 +22,7 @@ from examples.jepa.targets import (
 )
 from examples.jepa.temporal_views import temporal_views
 from examples.jepa.video_views import MEAN, STD
-from examples.timeseries.data import TemporalDataset
+from examples.timeseries.data import TemporalDataset, digest
 from megatron.core.models.jepa.multiview import PublicView, SampleKey, ViewKey, ViewRole
 from megatron.core.models.jepa.objectives import LocalSumAndCount
 from megatron.core.models.jepa.terms import MaskedRegression
@@ -90,6 +90,12 @@ class ProbeData:
             self.outputs = len(self.dataset.document["classes"])
         elif task in ("video_classification", "pixel_forecast"):
             self.dataset = ClipDataset(manifest, split, frames=frames, start_step=frames)
+            path = self.dataset.manifest.parent / "labels.json"
+            if task == "video_classification" and self.labels is None and path.is_file():
+                labels = json.loads(path.read_text())
+                if labels.get("source_manifest_sha256") != digest(self.dataset.manifest):
+                    raise ValueError("clip labels differ from the prepared input manifest")
+                self.labels = labels
             self.outputs = (
                 768 if task == "pixel_forecast" else (2 if labels is None else labels["classes"])
             )
@@ -320,6 +326,7 @@ class SharedFit(WeatherFit):
             report = score_probe(self.model, self.validation, device=self.device, group=self.group)
         finally:
             self.model.train(was_training)
+        self.state.consumed_valid_samples += len(self.validation)
         if self.group.rank() == 0:
             if report["support"]:
                 criterion = -report["top1"] if self.validation.classification else report["mse"]

@@ -1,0 +1,15 @@
+version: 2
+seed: 17
+precision: bf16
+profile: levjepa_video_v2
+layers: 12
+width: 768
+heads: 12
+projection_hidden: 2048
+projection_width: 256
+updates: 100000
+global_batch: 256
+micro_batch: 4
+lr: 0.0004
+decay: 0.04
+distributed_stats: true

@@ -47,8 +47,12 @@ def test_release_round_trip(tmp_path):
         for split in ("train", "validation", "test")
     ]
     assert [len(dataset) for dataset in video] == [20, 6, 6]
+    labels = json.loads((clips.parent / "labels.json").read_text())
+    assert labels["source_manifest_sha256"] == digest(clips)
+    assert len(labels["labels"]) == 32
     (episode, origin), frames, pts = video[-1][0]
     assert origin == 416 and len(pts) == len(frames) == 16
+    assert labels["labels"][f"{episode}/{origin}"] == int(frames.mean() >= 128)
     ref = subprocess.check_output(
         [
             ffmpeg,

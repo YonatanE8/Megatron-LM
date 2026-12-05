@@ -11,18 +11,35 @@ from megatron.training.arguments import parse_and_validate_args
 from megatron.training.global_vars import set_run_config
 
 
-def run_dense(recipe, *, callbacks=(), next_train_iterator=None, run_eval=None, configure=None):
+def run_dense(
+    recipe,
+    *,
+    callbacks=(),
+    next_train_iterator=None,
+    run_eval=None,
+    configure=None,
+    tensor_parallel=False,
+):
     """Launch the normal trainer with recipe-owned data and the counted step gate."""
     args = parse_and_validate_args(
         args_defaults={"tokenizer_type": "NullTokenizer", "vocab_size": 1}
     )
-    unsupported = (
+    requested_tensor = (
         args.tensor_model_parallel_size > 1
+        or args.sequence_parallel
+        or args.use_distributed_optimizer
+    )
+    eligible_tensor = (
+        tensor_parallel
+        and args.tensor_model_parallel_size == 2
+        and args.bf16
+        and not args.overlap_param_gather
+    )
+    unsupported = (
+        (requested_tensor and not eligible_tensor)
         or args.pipeline_model_parallel_size > 1
         or args.context_parallel_size > 1
-        or args.sequence_parallel
         or args.dynamic_context_parallel
-        or args.use_distributed_optimizer
         or args.use_torch_fsdp2
         or args.use_megatron_fsdp
         or args.fp8
@@ -30,7 +47,9 @@ def run_dense(recipe, *, callbacks=(), next_train_iterator=None, run_eval=None, 
         or args.cuda_graph_impl != "none"
     )
     if unsupported:
-        raise ValueError("dense objective training requires unsharded DP and ordinary AdamW")
+        raise ValueError(
+            "unsupported JEPA layout or optimizer; choose dense DP or an explicit BF16 TP2 profile"
+        )
     args.calculate_per_token_loss = True
     args.ddp_average_in_collective = False
     model_config = gpt_config_from_args(args, vocab_size_from_tokenizer=False)

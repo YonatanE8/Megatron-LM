@@ -189,3 +189,19 @@ def reduce_additive(result, group):
     return LocalSumAndCount(
         _global_sum_local_derivative(result.total, group), _global_sum(result.count, group)
     )
+
+
+def synchronized_preflight(build, group, device):
+    """Raise the same source or capacity failure on all participating data lanes."""
+    error, result = None, None
+    try:
+        result = build()
+    except (RuntimeError, ValueError, OSError, KeyError) as exc:
+        error = f"lane {group.rank()} {type(exc).__name__}: {exc}"
+    failed = torch.tensor(error is not None, dtype=torch.int32, device=device)
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=group)
+    if failed.item():
+        reasons = [None] * group.size()
+        dist.all_gather_object(reasons, error, group=group)
+        raise ValueError("JEPA input preflight failed: " + "; ".join(x for x in reasons if x))
+    return result

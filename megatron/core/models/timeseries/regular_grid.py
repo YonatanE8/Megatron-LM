@@ -111,7 +111,7 @@ def _take(rows, indices):
 class RegularGridJEPA(MegatronModule):
     """Separate online/predictor and full-window or masked-only EMA target graphs."""
 
-    def __init__(self, config, *, pg_collection, teacher_policy, momentum=0.998):
+    def __init__(self, config, *, pg_collection, teacher_policy, momentum=0.998, vectorized=True):
         super().__init__(config)
         if pg_collection is None:
             raise ValueError("explicit process groups required")
@@ -120,6 +120,7 @@ class RegularGridJEPA(MegatronModule):
         self.pg_collection = pg_collection
         self.teacher_policy = teacher_policy
         self.momentum = momentum
+        self.vectorized = vectorized
         width, heads, depth = config.hidden_size, config.num_attention_heads, config.num_layers
         self.online = RegularGridEncoder(width, heads, depth)
         self.predictor = RegularMaskPredictor(width, width, heads, 1)
@@ -169,6 +170,17 @@ class RegularGridJEPA(MegatronModule):
         """Return live masked predictions and separately detached target vectors."""
         if evidence.ndim != 3 or evidence.shape[1:] != (10, 32):
             raise ValueError("Weather JEPA expects [batch,10,32] windows")
+        if self.vectorized:
+            return self._forward_batch(evidence, visible, masked)
+        rows = [
+            self._forward_batch(row, show, hide)
+            for row, show, hide in zip(
+                evidence.split(1), visible.split(1), masked.split(1), strict=True
+            )
+        ]
+        return tuple(torch.cat(group) for group in zip(*rows, strict=True))
+
+    def _forward_batch(self, evidence, visible, masked):
         context = self.online(_take(evidence, visible), visible)
         return self.predictor(context, visible, masked), self.target(evidence, masked)
 

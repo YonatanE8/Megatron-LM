@@ -8,6 +8,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from megatron.core.models.jepa.multiview import Encoding
+from megatron.core.models.jepa.packing import run_block
 from megatron.core.models.vision.vit_model import PatchEmbedding
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_block import TransformerBlock
@@ -63,7 +64,14 @@ class JepaImageEncoder(MegatronModule):
         """Return [batch, token, width], and optional concatenated CLS probe features."""
         hidden = self.embed(images)
         if not probe:
-            return self.block(hidden, attention_mask=None).transpose(0, 1), None
+            mask = None
+            if self.config.sequence_parallel:
+                mask = torch.zeros(
+                    (hidden.size(1), 1, 1, hidden.size(0)), dtype=torch.bool, device=hidden.device
+                )
+            return run_block(self.block, hidden, mask).transpose(0, 1), None
+        if self.config.sequence_parallel:
+            raise ValueError("export to one tensor rank before extracting probe features")
         if self.config.num_layers < 2:
             raise ValueError("last-two-layer CLS features require at least two layers")
         hidden, (penultimate,) = self.block(

@@ -8,10 +8,10 @@ from dataclasses import asdict
 from pathlib import Path
 
 import torch
-import yaml
 
+from examples.jepa.benchmark import Benchmark
 from examples.jepa.checkpoint import bind_run
-from examples.jepa.config import _StrictLoader
+from examples.jepa.config import read_profile
 from examples.jepa.shared_training import SharedProfile, SharedTraining
 from examples.jepa.trainer import run_dense
 from examples.jepa.weather_training import WeatherProfile, WeatherTraining
@@ -30,9 +30,10 @@ def main():
     parser.add_argument("--save-interval", type=int)
     parser.add_argument("--ckpt-step", type=int)
     parser.add_argument("--audit-dir", type=Path)
+    parser.add_argument("--benchmark-output", type=Path)
+    parser.add_argument("--view-workers", type=int, default=0)
     args = parser.parse_args()
-    with args.run_config.open(encoding="utf-8") as stream:
-        raw = yaml.load(stream, Loader=_StrictLoader)
+    raw = read_profile(args.run_config)
     weather = raw.get("profile") == "ts_jepa_weather"
     profile = WeatherProfile(**raw) if weather else SharedProfile(**raw)
     if weather:
@@ -50,7 +51,27 @@ def main():
         args.audit_dir.mkdir(parents=True, exist_ok=True)
     decay = 0.01 if weather else profile.decay
     video = not weather and profile.modality == "video"
-    save_interval = args.save_interval or min(500, runner.epoch_attempts)
+    benchmark = None
+    attempts = runner.attempts
+    if args.benchmark_output is not None:
+        if args.load is not None or args.exit_interval is not None:
+            raise ValueError("matched timing requires fresh uninterrupted runs")
+        if not weather and profile.tensor_parallel != 1:
+            raise ValueError("this benchmark measures one data-parallel group")
+        identity = asdict(profile)
+        for variant in ("shape_batching", "distributed_stats", "vectorized"):
+            identity.pop(variant, None)
+        identity = {
+            "profile": identity,
+            "manifest_sha256": digest(args.data_manifest),
+            "objective_sha256": runner.program.digest,
+        }
+        benchmark = Benchmark(args.benchmark_output, identity)
+        runner.benchmark = benchmark
+        attempts = benchmark.warmup + benchmark.measured
+        if runner.attempts < attempts:
+            raise ValueError("benchmark needs a profile with at least 120 attempts")
+    save_interval = attempts if benchmark else args.save_interval or min(500, runner.epoch_attempts)
     if type(save_interval) is not int or save_interval < 1:
         raise ValueError("save interval must be positive")
     flags = [
@@ -71,7 +92,7 @@ def main():
         "--seed",
         str(profile.seed),
         "--train-iters",
-        str(runner.attempts),
+        str(attempts),
         "--lr",
         str(profile.lr),
         "--min-lr",
@@ -97,7 +118,7 @@ def main():
         "--eval-interval",
         str(runner.epoch_attempts),
         "--eval-iters",
-        "1",
+        "0" if benchmark else "1",
         "--ckpt-format",
         "torch_dist",
         "--log-interval",
@@ -111,9 +132,16 @@ def main():
         flags.extend(("--norm-epsilon", "0.000001"))
     if profile.precision == "bf16":
         flags.append("--bf16")
+    if not weather and profile.tensor_parallel > 1:
+        flags.extend(("--tensor-model-parallel-size", str(profile.tensor_parallel)))
+        if profile.sequence_parallel:
+            flags.append("--sequence-parallel")
+        if profile.distributed_optimizer:
+            flags.extend(("--use-distributed-optimizer", "--dist-ckpt-optim-fully-reshardable"))
     sys.argv[1:] = flags
 
     def configure(megatron_args, config):
+        config.optimizer.exclude_bias_norm_from_weight_decay = video
         lanes = megatron_args.data_parallel_size
         if profile.global_batch % (profile.micro_batch * lanes):
             raise ValueError("global batch must be divisible by local microbatch times DP")
@@ -123,10 +151,17 @@ def main():
             "profile": asdict(profile),
             "objective_sha256": runner.program.digest,
             "input_sha256": digest(args.data_manifest),
-            "topology": {"dp": lanes, "tp": 1, "cp": 1, "pp": 1},
+            "topology": {
+                "dp": lanes,
+                "tp": megatron_args.tensor_model_parallel_size,
+                "cp": 1,
+                "pp": 1,
+            },
             "positions": 10,
             "patch_length": 32,
-            "train_attempts": runner.attempts,
+            "train_attempts": attempts,
+            "purpose": "benchmark" if benchmark else "training",
+            "decay_excludes_bias_norm": video,
             "normalizer": runner.source.document["normalizer"] if weather else None,
             "encoder_options": encoder_options(config.model.transformer),
             "non_homogeneous_layers": config.model.transformer.hetereogenous_dist_checkpoint,
@@ -137,18 +172,36 @@ def main():
         chosen = bind_run(
             args.save, descriptor, load=args.load, step=args.ckpt_step, require_teacher=weather
         )
-        if not weather and profile.updates is not None:
+        if not weather and profile.updates is not None and benchmark is None:
             config.train.successful_update_limit = profile.updates
         if chosen is not None:
             config.checkpoint.ckpt_step = chosen
 
-    run_dense(
-        runner,
-        callbacks=(runner,),
-        next_train_iterator=runner.next_train_iterator,
-        run_eval=runner.run_eval,
-        configure=configure,
-    )
+    iterator = runner.next_train_iterator
+    if benchmark is not None:
+
+        def timed_iterator(index, current):
+            return benchmark.start(index, iterator, current)
+
+    if args.view_workers < 0:
+        raise ValueError("reader worker count may not be negative")
+    if args.view_workers:
+        from examples.jepa.reader_pool import OrderedReadPool
+
+        runner.reader_pool = OrderedReadPool(args.view_workers)
+    try:
+        run_dense(
+            runner,
+            callbacks=(runner, benchmark) if benchmark is not None else (runner,),
+            next_train_iterator=timed_iterator if benchmark is not None else iterator,
+            run_eval=runner.run_eval,
+            configure=configure,
+            tensor_parallel=not weather and profile.tensor_parallel == 2,
+        )
+
+    finally:
+        if runner.reader_pool is not None:
+            runner.reader_pool.close()
 
 
 if __name__ == "__main__":

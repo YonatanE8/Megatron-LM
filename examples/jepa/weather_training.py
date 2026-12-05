@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 
 from examples.jepa.regular import RegularGridDataset, weather_clock
-from examples.jepa.step import CountedStep
+from examples.jepa.step import CountedStep, synchronized_preflight
 from megatron.core.models.jepa.objectives import (
     AdapterCapabilities,
     TargetSource,
@@ -41,6 +41,7 @@ class WeatherProfile:
     teacher: str
     precision: str
     prefix_limit: int | None = None
+    vectorized: bool = True
 
     def __post_init__(self):
         if type(self.version) is not int or self.version != 2 or self.profile != "ts_jepa_weather":
@@ -74,6 +75,8 @@ class WeatherTraining(Callback):
     def __init__(self, manifest, profile):
         self.profile = profile
         self.audit_dir = None
+        self.benchmark = None
+        self.reader_pool = None
         self.source, self.validation = (
             RegularGridDataset(manifest, split) for split in ("train", "validation")
         )
@@ -110,10 +113,14 @@ class WeatherTraining(Callback):
 
     def model_provider(self, *, config, pg_collection, **_):
         return RegularGridJEPA(
-            config, pg_collection=pg_collection, teacher_policy=self.profile.teacher
+            config,
+            pg_collection=pg_collection,
+            teacher_policy=self.profile.teacher,
+            vectorized=self.profile.vectorized,
         )
 
     def on_data_init_start(self, context):
+        self.state = context.train_state
         self.model = unwrap_model(context.model[0])
         self.group = self.model.pg_collection.dp
         self.device = next(self.model.parameters()).device
@@ -129,6 +136,8 @@ class WeatherTraining(Callback):
     def on_train_step_end(self, context):
         if not context.skipped_iter:
             self.model.update_after_success()
+        if self.benchmark is not None:
+            self.benchmark.record(context, context.train_state.iteration, self._work, self._trace)
         if self.audit_dir is not None:
             path = self.audit_dir / f"rank-{self.group.rank()}.jsonl"
             with path.open("a") as stream:
@@ -137,8 +146,12 @@ class WeatherTraining(Callback):
     def _records(self, dataset, indices, *, epoch, validation=False):
         records, visible, masked = [], [], []
         seed = self.profile.seed
-        for index in indices:
-            origin, patches = dataset[index]
+        if self.reader_pool is None:
+            data = (dataset[index] for index in indices)
+        else:
+            split = "validation" if validation else "train"
+            data = self.reader_pool.read("regular", dataset.manifest, split, indices)
+        for origin, patches in data:
             # Independent seed domains for the data permutation, masking and validation.
             local_seed = (
                 seed + origin * 104729 + epoch * 1_000_003 + int(validation) * 2**47
@@ -170,29 +183,24 @@ class WeatherTraining(Callback):
         ids = order[ordinal * batch : (ordinal + 1) * batch]
         local = ids[rank::lanes]
         microbatches = batch // (lanes * local_batch)
-        items, error = [], None
-        try:
-            for i in range(microbatches):
-                items.append(
-                    self._records(
-                        self.source, local[i * local_batch : (i + 1) * local_batch], epoch=epoch
-                    )
+
+        def read():
+            return [
+                self._records(
+                    self.source, local[i * local_batch : (i + 1) * local_batch], epoch=epoch
                 )
-        except (RuntimeError, ValueError, OSError) as exc:
-            error = f"rank {rank}: {exc}"
-        failed = torch.tensor(int(error is not None), device=self.device, dtype=torch.int32)
-        dist.all_reduce(failed, group=self.group)
-        if failed.item():
-            reasons = [None] * lanes
-            dist.all_gather_object(reasons, error, group=self.group)
-            raise ValueError(f"Weather step preflight failed: {reasons}")
-        if self.audit_dir is not None:
+                for i in range(microbatches)
+            ]
+
+        items = synchronized_preflight(read, self.group, self.device)
+        if self.audit_dir is not None or self.benchmark is not None:
             self._trace = {
                 "attempt": attempt,
                 "epoch": epoch,
                 "origins": [self.source.windows[i] for i in local],
                 "masked": [item[0][2][: item[1]].cpu().tolist() for item in items],
             }
+        self._work = (len(local), 3 * len(local), 7 * len(local) * self.profile.width)
         plan = CountedStep.preflight(
             self.program,
             local_counts={"prediction": 7 * len(local)},
@@ -245,6 +253,7 @@ class WeatherTraining(Callback):
             dist.all_reduce(totals, group=self.group)
         finally:
             model.train(was_training)
+        self.state.consumed_valid_samples += len(self.validation)
         if rank == 0:
             total, count = totals.tolist()
             print(

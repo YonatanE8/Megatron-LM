@@ -1,0 +1,15 @@
+version: 2
+seed: 17
+precision: bf16
+profile: lejepa_temporal
+layers: 2
+width: 64
+heads: 4
+projection_hidden: 128
+projection_width: 32
+epochs: 100
+global_batch: 16
+micro_batch: 4
+lr: 0.0003
+decay: 0.01
+distributed_stats: true

@@ -1,0 +1,45 @@
+version: 2
+seed: 17
+precision: fp32
+profile: levjepa_video_v2
+layers: 2
+width: 64
+heads: 4
+projection_hidden: 64
+projection_width: 16
+updates: 8
+global_batch: 8
+micro_batch: 1
+lr: 0.0004
+decay: 0.04
+prefix_limit: 16
+num_projections: 32
+stride: 1
+global_size: 64
+local_size: 32
+terms:
+- name: agreement
+  kind: global_to_locals_mse
+  version: 1
+  input: projected_views
+  weight: 1
+- name: gaussian
+  kind: sigreg_n
+  version: 1
+  input: projected_views
+  weight: 0.06
+  min_support: 2
+- name: rgb_forecast
+  kind: raw_mse
+  version: 1
+  input: prefix_readout
+  weight: 0.5
+  head: rgb_next
+  target: raw_next_frame
+- name: latent_forecast
+  kind: latent_mae
+  version: 1
+  input: prefix_readout
+  weight: 0.25
+  head: latent_frame
+  target: ema_next_frame

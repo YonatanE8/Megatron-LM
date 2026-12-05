@@ -47,3 +47,27 @@ def load_objectives(path, *, profiles, factories):
         adapter_capabilities=adapter,
         factories=factories,
     )
+
+
+def read_profile(path):
+    """Read a strict recipe with optional inheritance from an installed preset."""
+    from pathlib import Path
+
+    path = Path(path)
+    with path.open(encoding="utf-8") as stream:
+        document = yaml.load(stream, Loader=_StrictLoader)
+    if not isinstance(document, Mapping):
+        raise ValueError("JEPA recipe must be a mapping")
+    if "extends" not in document:
+        return document
+    name = document["extends"]
+    if not isinstance(name, str) or not name.isascii() or not name.isidentifier():
+        raise ValueError("extends must name an installed JEPA preset")
+    preset = Path(__file__).with_name("configs") / f"{name}.yaml"
+    if not preset.is_file() or preset.resolve() == path.resolve():
+        raise ValueError("unknown or recursively inherited JEPA preset")
+    with preset.open(encoding="utf-8") as stream:
+        base = yaml.load(stream, Loader=_StrictLoader)
+    if not isinstance(base, Mapping) or "extends" in base:
+        raise ValueError("installed presets must be complete recipes")
+    return {**base, **{key: value for key, value in document.items() if key != "extends"}}
