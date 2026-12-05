@@ -2,6 +2,7 @@
 """X02: compile a typed program and use an independent loss provider."""
 
 import copy
+from pathlib import Path
 
 import pytest
 import torch
@@ -9,7 +10,7 @@ import torch.nn.functional as F
 import yaml
 from torch import nn
 
-from examples.jepa.config import load_objectives
+from examples.jepa.config import load_objectives, read_profile
 from megatron.core.models.jepa.objectives import (
     AdapterCapabilities,
     HeadSpec,
@@ -30,6 +31,19 @@ class IndependentSmoothL1(nn.Module):
         residual = (predicted[valid] - target[valid]).abs()
         numerator = torch.where(residual < 1, 0.5 * residual.square(), residual - 0.5).sum()
         return LocalSumAndCount(numerator, valid.sum())
+
+
+@pytest.mark.parametrize(
+    ("mode", "sequence", "sharded"),
+    [("tp2", False, False), ("tp2_sp", True, False), ("tp2_sp_sharded", True, True)],
+)
+def test_raw_tensor_presets_use_complete_base(mode, sequence, sharded):
+    configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
+    raw = read_profile(configs / f"shared_temporal_forecast_{mode}_raw_ci.yaml")
+    assert (raw["version"], raw["precision"], raw["tensor_parallel"]) == (2, "bf16", 2)
+    assert raw.get("sequence_parallel", False) is sequence
+    assert raw.get("distributed_optimizer", False) is sharded
+    assert [term["name"] for term in raw["terms"]] == ["agreement", "gaussian", "forecast_power"]
 
 
 def test_objective_program(tmp_path):

@@ -1,2 +1,3 @@
-extends: shared_temporal_forecast_tp2_sp_raw_ci
+extends: shared_temporal_forecast_tp2_raw_ci
+sequence_parallel: true
 distributed_optimizer: true
