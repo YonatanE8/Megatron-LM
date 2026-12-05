@@ -77,6 +77,12 @@ class RegularGridDataset:
         return range(self.start + context * 32, self.stop - 31, 32)
 
 
+def forecast_history(dataset, origin):
+    """Return the measured prefix with missing slots filled by the standardized training mean."""
+    values, valid = dataset.rows(origin - 320, 320)
+    return values.masked_fill(~valid, 0).reshape(10, 32), int((~valid).sum())
+
+
 def weather_clock(epoch, *, epochs=5001, peak_lr=1e-7):
     """Match the source epoch-start LinearLR and the successful-step momentum."""
     if type(epoch) is not int or not 0 <= epoch < epochs:

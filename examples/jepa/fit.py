@@ -16,7 +16,7 @@ from torch import nn
 
 from examples.jepa.checkpoint import bind_run, load_encoder
 from examples.jepa.config import read_profile
-from examples.jepa.regular import RegularGridDataset
+from examples.jepa.regular import RegularGridDataset, forecast_history
 from examples.jepa.trainer import run_dense
 from examples.jepa.weather_training import WeatherProfile
 from examples.timeseries.data import _fsync_dir, digest, json_bytes
@@ -85,7 +85,7 @@ class WeatherFit(Callback):
 
     def _batch(self, dataset, origins):
         origins = tuple(origins)
-        history = [dataset.rows(origin - 320, 320)[0].reshape(10, 32) for origin in origins]
+        history = [forecast_history(dataset, origin)[0] for origin in origins]
         targets = [dataset.rows(origin, 32) for origin in origins]
         if not origins:
             return (

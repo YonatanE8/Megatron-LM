@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from examples.jepa.evaluate import _accumulate, score_weather
+from examples.jepa.fit import WeatherFit
 from examples.jepa.prepare_series import prepare_weather
 from examples.jepa.regular import RegularGridDataset, weather_clock
 from megatron.core.models.timeseries.regular_grid import RegularGridJEPA
@@ -79,7 +80,7 @@ def test_weather_rollout():
     observed = torch.ones_like(values, dtype=torch.bool)
     observed[0, 0] = False
     observed[10, :2] = False
-    values[10, :2] = 0
+    values[~observed] = float("nan")
 
     class Grid:
         document = {"normalizer": {"sample_sd": 1}}
@@ -94,14 +95,25 @@ def test_weather_rollout():
             )
 
     def decoder(history):
+        assert torch.isfinite(history).all()
         return history[:, -2:].sum(dim=1)
 
-    result = score_weather(decoder, Grid(), device="cpu")
+    grid = Grid()
+    recipe = WeatherFit.__new__(WeatherFit)
+    recipe.device = "cpu"
+    origins = grid.forecast_origins()
+    history, _, valid = recipe._batch(grid, origins)
+    assert origins == (320, 352)
+    assert history[0, 0, 0] == 0 and torch.isfinite(history).all()
+    assert valid.sum(dim=1).tolist() == [30, 32]
+    result = score_weather(decoder, grid, device="cpu")
     assert result["direct"]["origins"] == result["recursive"]["origins"] == 2
     assert result["direct"]["elements"] == result["recursive"]["elements"] == 62
     assert result["direct"]["mae"] == (30 * 6 + 30 * 4 + 2 * 5) / 62
     assert result["recursive"]["mae"] == (30 * 6 + 32 * 2) / 62
     assert result["recursive"]["mse"] == (30 * 36 + 32 * 4) / 62
+    assert result["direct"]["imputed_context_elements"] == 3
+    assert result["recursive"]["imputed_context_elements"] == 1
 
     error = torch.tensor([1.0, 3.0])[:, None].expand(2, 32)
     zero = torch.zeros_like(error)

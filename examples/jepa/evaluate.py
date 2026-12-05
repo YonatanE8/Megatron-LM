@@ -15,7 +15,7 @@ from examples.jepa.checkpoint import _encoder
 from examples.jepa.config import read_profile
 from examples.jepa.fit import WeatherForecast
 from examples.jepa.probe import ProbeData, SharedProbe, score_probe
-from examples.jepa.regular import RegularGridDataset
+from examples.jepa.regular import RegularGridDataset, forecast_history
 from examples.timeseries.checkpoint import complete_iteration
 from examples.timeseries.data import digest, json_bytes
 from megatron.core import dist_checkpointing, parallel_state
@@ -74,18 +74,18 @@ def score_weather(model, dataset, *, device, group=None):
     imputed = torch.zeros(2, device=device, dtype=torch.int64)
     for start in range(rank * 32, len(origins), lanes * 32):
         block = origins[start : start + 32]
-        history_rows = [dataset.rows(o - 320, 320) for o in block]
-        history = torch.stack([values.reshape(10, 32) for values, _ in history_rows]).to(device)
-        imputed[0] += sum(int((~valid).sum()) for _, valid in history_rows)
+        history_rows, missing = zip(*(forecast_history(dataset, o) for o in block), strict=True)
+        history = torch.stack(history_rows).to(device)
+        imputed[0] += sum(missing)
         rows = [dataset.rows(o, 32) for o in block]
         values, valid = (torch.stack(items) for items in zip(*rows, strict=True))
         baseline = history[:, -1, -1:].expand(-1, 32)
         direct += _accumulate(model(history), values, valid, baseline, scale)
     recursive = torch.zeros((len(origins), len(direct)), device=device, dtype=torch.float64)
     if rank == 0:
-        initial, valid_history = dataset.rows(origins[0] - 320, 320)
-        history = initial.reshape(1, 10, 32).to(device)
-        imputed[1] = (~valid_history).sum()
+        initial, missing = forecast_history(dataset, origins[0])
+        history = initial.unsqueeze(0).to(device)
+        imputed[1] = missing
         persistent = history[:, -1, -1:].expand(-1, 32)
         for index, origin in enumerate(origins):
             prediction = model(history)
