@@ -297,3 +297,45 @@ def make_views(batch: TemporalBatch, channels, policy: ViewPolicy, *, seed: int)
         attempts=attempts,
         target_group_count=group_count,
     )
+
+
+def asof_prefix(batch, channels, patches, *, schedule_stop=None):
+    """Index a strictly as-of measurement prefix and optional issued future inputs.
+
+    `schedule_stop` is an exclusive, recipe-defined public bound. A later
+    scheduled timestamp is admissible only for a known-future channel whose
+    value was available by the origin.
+    """
+    window, events = batch.window, batch.events
+    stop = window.b_us
+    if schedule_stop is not None:
+        stop = max(stop, int64(schedule_stop, "known-future stop"))
+    issued = events.available_time_known & (events.available_time_us <= window.origin_us)
+    measured = (events.event_time_us < window.b_us) & (events.event_time_us <= window.origin_us)
+    future = np.isin(
+        events.channel_id, [i for i, channel in channels.items() if channel.role == "known_future"]
+    )
+    return index_patches(
+        events, replace(window, b_us=stop), patches, include=issued & (measured | future)
+    )
+
+
+def select_prefix_tokens(index, rows):
+    """Select already-admissible tokens while retaining their original coordinates."""
+    mask = np.zeros(len(index.keys), dtype=bool)
+    mask[rows] = True
+    return _take(index, mask)
+
+
+def prefix_visibility(index, events, channels):
+    """Latest availability/acquisition of the actual ordered slots in each patch."""
+    result = np.empty(len(index.rows), dtype="<i8")
+    for i, (key, rows) in enumerate(zip(index.keys, index.rows, strict=True)):
+        selected = rows[rows >= 0]
+        availability = events.available_time_us[selected]
+        channel = channels[int(key[1])]
+        if channel.role in ("known_future", "static"):
+            result[i] = availability.max()
+        else:
+            result[i] = np.maximum(availability, events.event_time_us[selected]).max()
+    return result

@@ -48,7 +48,7 @@ def coordinates(keys, channels, periods_us):
     )
 
 
-def materialize(batch, index, channels, normalizer, policy, periods_us):
+def materialize(batch, index, channels, normalizer, policy, periods_us, *, history_gaps=True):
     """Project only retained source rows to canonical slot values and elapsed-time features."""
     rows = index.rows
     events = batch.events
@@ -92,6 +92,8 @@ def materialize(batch, index, channels, normalizer, policy, periods_us):
                         f"range for channel {c}"
                     )
         slots[token[take], slot[take], 0] = values
+        if not history_gaps:
+            continue
         last = None
         for i in np.flatnonzero(index.keys[:, 1] == c):
             selected = rows[i, rows[i] >= 0]

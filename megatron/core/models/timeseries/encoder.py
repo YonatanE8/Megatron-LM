@@ -110,3 +110,47 @@ class TemporalEncoder(MegatronModule):
             x = torch.cat((x, x.new_zeros((1, x.size(-1)))), dim=0)
         padding = torch.zeros((1, 1, 1, len(x)), dtype=torch.bool, device=x.device)
         return run_block(self.block, x[:, None, :].contiguous(), padding)[:length, 0]
+
+
+@dataclass(frozen=True)
+class PrefixInput:
+    """An already-filtered temporal view with exact token visibility ticks."""
+
+    encoded: EncodedViewInput
+    ticks: tuple[int, ...]
+    origin: int
+
+
+def prefix_attention_mask(ticks, origin, *, device):
+    """Mask later evidence and keep the learned end-of-prefix summary read-only."""
+    visibility = torch.tensor((*ticks, origin), dtype=torch.int64, device=device)
+    mask = visibility[None, :] > visibility[:, None]
+    mask[:-1, -1] = True
+    return mask[None, None]
+
+
+class TemporalPrefixEncoder(TemporalEncoder):
+    """Shared-view adapter supporting mean readout or exact physical-time causality."""
+
+    def __init__(self, config, layer_spec, *, causal, **kwargs):
+        super().__init__(config, layer_spec, **kwargs)
+        self.causal = causal
+        if causal:
+            self.summary = nn.Parameter(torch.empty(1, config.hidden_size))
+            nn.init.trunc_normal_(self.summary, std=0.02)
+
+    def forward(self, view):
+        """Encode only admissible slots with the configured readout visibility."""
+        from megatron.core.models.jepa.multiview import Encoding
+
+        data = view.payload
+        if not self.causal:
+            tokens = super().forward(data.encoded)
+            return Encoding(tokens, tokens.mean(dim=0))
+        hidden = self.embedding(data.encoded)
+        if len(data.ticks) != len(hidden) or any(tick > data.origin for tick in data.ticks):
+            raise ValueError("causal token visibility exceeds the public prefix")
+        mask = prefix_attention_mask(data.ticks, data.origin, device=hidden.device)
+        sequence = torch.cat((hidden, self.summary))
+        tokens = run_block(self.block, sequence[:, None].contiguous(), mask)[:, 0]
+        return Encoding(tokens[:-1], tokens[-1])
