@@ -636,7 +636,7 @@ class SharedTraining(Callback):
         else:
             learner = build_learner(config, self.program, encoder_factory=online, **options)
         if self.owns_teacher:
-            learner.forecast_ema = online().requires_grad_(False).eval()
+            learner.forecast_ema = online().float().requires_grad_(False).eval()
             for tensor in (*learner.forecast_ema.parameters(), *learner.forecast_ema.buffers()):
                 if tensor.is_floating_point():
                     mark_keep_in_fp32(tensor)
