@@ -1,0 +1,13 @@
+version: 2
+profile: ts_jepa_weather
+epochs: 4
+layers: 2
+width: 64
+heads: 4
+global_batch: 8
+micro_batch: 1
+seed: 17
+lr: 0.0000001
+teacher: full_window
+precision: fp32
+prefix_limit: 16

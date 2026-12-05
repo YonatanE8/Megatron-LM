@@ -17,6 +17,9 @@ class TrainingConfig:
     report_objective_components: bool = False
     """Report independently counted losses alongside the optimizer support gate."""
 
+    successful_update_limit: int | None = None
+    """Optional accepted-update endpoint supplied by a model's committed update counter."""
+
     check_optimizer_step_success: bool = True
     """Synchronize optimizer-step success across model-parallel ranks before advancing the scheduler.
     Disabling this uses each rank's local result and requires consistent results across ranks.

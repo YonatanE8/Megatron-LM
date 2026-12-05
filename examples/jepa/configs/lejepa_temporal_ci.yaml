@@ -1,0 +1,16 @@
+version: 2
+seed: 17
+precision: fp32
+profile: lejepa_temporal
+layers: 2
+width: 64
+heads: 4
+projection_hidden: 64
+projection_width: 16
+epochs: 4
+global_batch: 8
+micro_batch: 1
+lr: 0.0003
+decay: 0.01
+prefix_limit: 16
+num_projections: 32

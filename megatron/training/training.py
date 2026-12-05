@@ -1882,7 +1882,17 @@ def pretrain(
         # fallback below can skip when there was nothing left to train this invocation
         # (e.g. resubmitting an already-finished job) instead of redoing a redundant save.
         has_iterations_remaining = train_state.iteration < (cfg_container.train.train_iters or 0)
-        if train_state.do_train and (cfg_container.train.train_iters or 0) > 0:
+        if cfg_container.train.successful_update_limit is not None:
+            accepted = int(get_attr_wrapped_model(model[0], "accepted_updates"))
+            has_iterations_remaining = (
+                has_iterations_remaining and accepted < cfg_container.train.successful_update_limit
+            )
+            iteration = train_state.iteration
+        if (
+            train_state.do_train
+            and (cfg_container.train.train_iters or 0) > 0
+            and (cfg_container.train.successful_update_limit is None or has_iterations_remaining)
+        ):
             try:
                 iteration, num_floating_point_operations_so_far = train(
                     forward_step_func,
@@ -4926,6 +4936,9 @@ def train(
     )
 
     def _finished_training(iteration):
+        limit = cfg.train.successful_update_limit
+        if limit is not None and int(get_attr_wrapped_model(model[0], "accepted_updates")) >= limit:
+            return True
         return (cfg.train.train_iters and iteration >= cfg.train.train_iters) or (
             cfg.train.train_samples and train_state.consumed_train_samples >= cfg.train.train_samples
         )
