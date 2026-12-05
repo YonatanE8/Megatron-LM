@@ -12,6 +12,53 @@ from megatron.core.models.jepa.statistics import CenteredMoments, Characteristic
 STEP_SUPPORT = "objective_step_support"
 
 
+class ConditionalAdamWHeads:
+    """Keep each private head's AdamW clock tied to its own supported steps."""
+
+    def __init__(self, optimizer, names, updates):
+        self.updates = updates
+        self.positions = {name: i for i, name in enumerate(names)}
+        self.active = set()
+        self.groups = [
+            (group["update_clock"], group)
+            for group in optimizer.param_groups
+            if group.get("update_clock") is not None
+        ]
+        self.common = next(
+            (
+                group
+                for group in optimizer.param_groups
+                if group.get("update_clock") is None and group["params"]
+            ),
+            None,
+        )
+        if (
+            type(optimizer).__name__ != "FusedAdam"
+            or self.common is None
+            or {name for name, group in self.groups if group["params"]} != set(names)
+        ):
+            raise ValueError(
+                "conditional head clocks require ordinary fused AdamW and private parameter groups"
+            )
+        optimizer.register_step_pre_hook(self._before)
+        optimizer.register_step_post_hook(self._after)
+
+    def _before(self, _optimizer, _args, _kwargs):
+        for name, group in self.groups:
+            group["step"] = int(self.updates[self.positions[name]])
+            if name not in self.active:
+                for parameter in group["params"]:
+                    parameter.grad = None
+
+    def _after(self, _optimizer, _args, _kwargs):
+        for name in self.active:
+            self.updates[self.positions[name]].add_(1)
+        # Core's ordinary DCP optimizer representation uses a common group clock.
+        # The actual per-head clocks live in the model's replicated int64 buffer.
+        for _, group in self.groups:
+            group["step"] = self.common["step"]
+
+
 def _global_sum(value, group):
     result = value.detach().clone()
     if group is not None:

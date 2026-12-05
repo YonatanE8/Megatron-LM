@@ -67,6 +67,7 @@ class ParamGroupOverride(TypedDict, total=False):
     end_wd: float
     wd_mult: float
     optimizer: str
+    update_clock: str
 
 
 def get_canonical_lr_for_logging(param_groups: list[dict]) -> float | None:

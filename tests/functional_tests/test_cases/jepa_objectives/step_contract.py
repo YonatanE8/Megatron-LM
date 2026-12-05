@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from examples.jepa.step import CountedStep
+from examples.jepa.step import ConditionalAdamWHeads, CountedStep
 from examples.jepa.trainer import run_dense
 from megatron.core.models.jepa.objectives import (
     AdapterCapabilities,
@@ -88,16 +88,19 @@ class ContractModel(MegatronModule):
         super().__init__(config)
         self.pg_collection = groups
         self.encoder = nn.Linear(1, 1, bias=False)
+        self.heads = nn.ModuleDict({"power": nn.Linear(1, 1, bias=False)})
         with torch.no_grad():
             self.encoder.weight.fill_(1)
+            self.heads["power"].weight.fill_(1)
         self.terms = program.build_terms()
         self.register_buffer("successful", torch.tensor(0, dtype=torch.int64))
+        self.register_buffer("head_steps", torch.zeros(1, dtype=torch.int64))
 
     def set_input_tensor(self, input_tensor):
         """The normal single-stage schedule supplies no preceding activation."""
 
     def forward(self, latent, raw):
-        return self.encoder(latent), self.encoder(raw)
+        return self.encoder(latent), self.heads["power"](self.encoder(raw))
 
 
 class ContractRecipe:
@@ -110,7 +113,7 @@ class ContractRecipe:
         return ContractModel(config, pg_collection, self.program)
 
     def datasets(self, _):
-        return iter(range(3)), None, None
+        return iter(range(5)), None, None
 
     def forward_step(self, iterator, model):
         ordinal = next(iterator)
@@ -119,8 +122,8 @@ class ContractRecipe:
         rank = group.rank()
         assert group.size() == 2
         device = learner.encoder.weight.device
-        latent_values = ([1, 1, 1] if rank == 0 else [5]) if ordinal < 2 else []
-        raw_values = [3, 3] if rank == 0 and ordinal < 2 else []
+        latent_values = ([1, 1, 1] if rank == 0 else [5]) if ordinal < 3 else []
+        raw_values = [3, 3] if rank == 0 and ordinal in (0, 1, 4) else []
         latent = torch.tensor(latent_values, device=device, dtype=torch.float32).reshape(-1, 1)
         raw = torch.tensor(raw_values, device=device, dtype=torch.float32).reshape(-1, 1)
         plan = CountedStep.preflight(
@@ -131,21 +134,21 @@ class ContractRecipe:
             group=group,
             device=device,
         )
+        self.clock.active = {"power"} if int(plan.denominators[1]) else set()
         outputs = model(latent, raw)
 
         def loss(predictions):
             pred_latent, pred_raw = predictions
             rows = torch.arange(len(pred_latent), device=device)
             valid = torch.ones_like(pred_raw, dtype=torch.bool)
+            target = pred_raw.detach() if ordinal == 4 else torch.zeros_like(pred_raw)
             terms = learner.terms
             additive = {
                 "latent": terms["latent"].additive(
                     pred_latent, torch.zeros_like(pred_latent), (rows, rows, rows)
                 ),
-                "power": terms["power"].additive(pred_raw, torch.zeros_like(pred_raw), valid),
-                "extension": terms["extension"].additive(
-                    pred_raw, torch.zeros_like(pred_raw), valid
-                ),
+                "power": terms["power"].additive(pred_raw, target, valid),
+                "extension": terms["extension"].additive(pred_raw, target, valid),
             }
             return plan.transport(pred_latent, additive=additive, local_windows=1, report_step=True)
 
@@ -153,29 +156,49 @@ class ContractRecipe:
 
 
 class CompareUpdates(Callback):
-    """Compare two Megatron AdamW steps to independent concatenated-batch training."""
+    """Compare Megatron AdamW, private moments and skips to concatenated-batch training."""
 
-    def __init__(self, output):
+    def __init__(self, output, recipe):
         self.output = output
+        self.recipe = recipe
         self.reference = nn.Parameter(torch.ones(1, 1))
-        self.optimizer = torch.optim.AdamW([self.reference], lr=0.01, weight_decay=0.01)
+        self.private = nn.Parameter(torch.ones(1, 1))
+        self.optimizer = torch.optim.AdamW(
+            [self.reference, self.private], lr=0.01, weight_decay=0.01
+        )
         self.previous = None
+
+    def on_data_init_start(self, context):
+        model = unwrap_model(context.model[0])
+        self.recipe.clock = ConditionalAdamWHeads(
+            context.optimizer.optimizer, ("power",), model.head_steps
+        )
 
     def on_train_step_end(self, context):
         model = unwrap_model(context.model[0])
         weights = model.encoder.weight
+        private = model.heads["power"].weight
         step = int(model.successful)
-        if step == 2:
+        attempt = context.train_state.iteration
+        if attempt == 3:
             assert context.skipped_iter
-            assert torch.equal(weights, self.previous)
+            assert torch.equal(weights, self.previous[0])
+            assert torch.equal(private, self.previous[1])
             assert not context.loss_dict["objective_step_support-has-support"].item()
         else:
             assert not context.skipped_iter
             self.optimizer.zero_grad()
-            latent = self.reference.abs() * 2
-            raw = (3 * self.reference).square().mean() * 0.5
-            huber = (3 * self.reference).abs().mean() - 0.5
-            objective = (latent + raw).sum() + (huber if step else 0)
+            latent = (self.reference.abs() * 2).sum()
+            if attempt == 2:
+                objective = latent
+            else:
+                prediction = 3 * self.reference * self.private
+                if attempt == 4:
+                    objective = (prediction - prediction.detach()).square().sum()
+                else:
+                    raw = prediction.square().mean() * 0.5
+                    huber = prediction.abs().mean() - 0.5
+                    objective = latent + raw + (huber if step else 0)
             assert abs(context.loss_dict["objective"].item() - objective.item()) < 1e-5
             if step == 0:
                 assert context.loss_dict["objective"].item() == 6.5
@@ -183,12 +206,19 @@ class CompareUpdates(Callback):
             torch.testing.assert_close(weights.main_grad.cpu(), self.reference.grad)
             self.optimizer.step()
             torch.testing.assert_close(weights.detach().cpu(), self.reference.detach())
+            torch.testing.assert_close(private.detach().cpu(), self.private.detach())
             model.successful.add_(1)
-            self.previous = weights.detach().clone()
+            self.previous = weights.detach().clone(), private.detach().clone()
+        expected = self.optimizer.state[self.private]
+        actual = context.optimizer.optimizer.state[private]
+        for key in ("exp_avg", "exp_avg_sq"):
+            torch.testing.assert_close(actual[key].cpu(), expected[key])
+        assert int(model.head_steps[0]) == int(expected["step"])
         rank = torch.distributed.get_rank()
         with (self.output / f"rank-{rank}.log").open("a") as stream:
             stream.write(
-                f"cursor={context.train_state.consumed_train_samples} successful={int(model.successful)} skipped={int(context.skipped_iter)}\n"
+                f"cursor={context.train_state.consumed_train_samples} successful={int(model.successful)} "
+                f"head_updates={int(model.head_steps[0])} skipped={int(context.skipped_iter)}\n"
             )
 
 
@@ -199,7 +229,12 @@ def main():
     import sys
 
     sys.argv[1:] = tail
-    run_dense(ContractRecipe(), callbacks=[CompareUpdates(options.audit_output)])
+    recipe = ContractRecipe()
+
+    def configure(_args, config):
+        config.optimizer.conditional_head_groups = ["power"]
+
+    run_dense(recipe, callbacks=[CompareUpdates(options.audit_output, recipe)], configure=configure)
 
 
 if __name__ == "__main__":

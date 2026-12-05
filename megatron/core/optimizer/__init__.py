@@ -133,6 +133,9 @@ def get_standard_config_overrides(config: OptimizerConfig) -> Dict[ParamKey, Par
     if config.exclude_bias_norm_from_weight_decay:
         config_overrides[param_wd_mult_key] = ParamGroupOverride(wd_mult=0.0)
 
+    for name in config.conditional_head_groups or ():
+        config_overrides[ParamKey(name=f"*heads.{name}.*")] = ParamGroupOverride(update_clock=name)
+
     if config.rmsnorm_weight_decay_mult is not None:
         # Norm constructors mark gamma, including TE's fused layer_norm_weight.
         # Exclude it from the generic skip above to avoid conflicting wd_mult overrides.

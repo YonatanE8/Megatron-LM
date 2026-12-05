@@ -166,6 +166,9 @@ class OptimizerConfig:
     weight_decay: float = 0.01
     """Weight decay coefficient for L2 regularization."""
 
+    conditional_head_groups: Optional[list[str]] = None
+    """Private head names that require separate groups for conditional AdamW updates."""
+
     rmsnorm_weight_decay_mult: Optional[float] = None
     """Multiplier on scheduled global weight decay for RMSNorm gamma parameters.
 
