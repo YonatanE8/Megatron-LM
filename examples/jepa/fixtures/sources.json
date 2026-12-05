@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "control": {
+    "plan": "84b9603473af48cf942f080b94c2c8ef9851a4e3",
+    "release": "22e0391a7ea5d703e067f694f09c9ddc5b9c56b4"
+  },
+  "references": {
+    "lejepa": {
+      "repository": "https://github.com/galilai-group/lejepa",
+      "revision": "c293d291ca87cd4fddee9d3fffe4e914c7272052",
+      "use": "external numerical comparison"
+    },
+    "levjepa_v1": {
+      "repository": "https://github.com/MLO-lab/LeVJEPA",
+      "revision": "3ea0dda16030bc0fd6472bf809fc0a0ad836a812",
+      "use": "external numerical comparison, module.py CC BY-NC 4.0"
+    },
+    "levjepa_v2": {
+      "repository": "https://github.com/MLO-lab/LeVJEPA",
+      "revision": "c1f6049543bbaa1fe652c6def5be157f592b3f92",
+      "use": "external numerical comparison, respect per-file and weight terms"
+    },
+    "ts_jepa": {
+      "repository": "https://github.com/Sennadir/TS_JEPA",
+      "revision": "830ee5c3a7d4e85623bd5a07992732be7fda9bc2",
+      "use": "external numerical comparison, no project license at this revision"
+    }
+  },
+  "files": {
+    "imagenette.tgz": {
+      "url": "https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-160.tgz",
+      "attribution": "fast.ai Imagenette, a subset of ImageNet",
+      "sha256": "64d0c4859f35a461889e0147755a999a48b49bf38a7e0f9bd27003f10db02fe5",
+      "classes": 10,
+      "split_sizes": [8516, 953, 3925]
+    },
+    "trailer.mp4": {
+      "url": "https://media.w3.org/2010/05/bunny/trailer.mp4",
+      "attribution": "Big Buck Bunny trailer © Blender Foundation, CC BY 3.0",
+      "sha256": "b2ded9ae5a20fa36ca8cec49ef923bffb5e1a51d9e8c1f8336273d2fa9d35ff0",
+      "rgb24_sha256": "752afad08585a387e62cdec0c7c968a8018011276877720590e33f5ca5bcbbc9",
+      "width": 853,
+      "height": 480,
+      "split_end_ordinals": [320, 416, 512],
+      "block_size": 16,
+      "brightness_class_counts": [[3, 17], [0, 6], [3, 3]],
+      "decoder": "FFmpeg 7.1 CPU, one decoder/encoder thread, passthrough frame rate"
+    },
+    "weather.csv": {
+      "url": "https://raw.githubusercontent.com/Sennadir/TS_JEPA/830ee5c3a7d4e85623bd5a07992732be7fda9bc2/data/weather/weather.csv",
+      "sha256": "34ee981d07313e51da2a50bb600072c8ae4a69cb4b0651f4cb93a069d7a2ba63",
+      "duplicate_timestamp": "2020-05-12 06:00:00",
+      "split_sizes": [34254, 2634, 15808],
+      "sentinels_by_split": [50, 0, 0],
+      "clean_window_counts": [105, 8, 49],
+      "source_window_counts": [107, 8, 49]
+    },
+    "uci-household.zip": {
+      "url": "https://doi.org/10.24432/C58K54",
+      "attribution": "Georges Hebrail and Alice Berard, CC BY 4.0",
+      "sha256": "9f84b46ade8a2d8e1286ec4b2b6c2987a45a755c59f263be3b3b3d10dfbda3ff",
+      "member_sha256": "4259c9d7ece5dbee9ab8d53682baac68d791c864f0f64a52b4043cb3b90894b7",
+      "slice_sha256": "b584323c37ff184edd0c501613e6c92a2d66996c3680b1e517ab0095f207514d",
+      "split_sizes": [10080, 4320, 5760],
+      "missing_rows": [2859, 864, 0],
+      "candidate_histories": [157, 67, 89],
+      "eligible_histories": [113, 54, 89],
+      "eligible_five_minute_labels": [112, 54, 89]
+    }
+  }
+}
