@@ -4,19 +4,54 @@
 import argparse
 import json
 import os
+import sys
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
 
 from examples.jepa.config import read_profile
+from examples.jepa.pretrain import main as pretrain
 from examples.jepa.shared_training import SharedProfile, SharedTraining
 from megatron.core import dist_checkpointing, parallel_state
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
+
+
+def check_reader_failure(manifest, output):
+    """Inject one reader's I/O error before the ordinary pipeline schedule."""
+    rank = int(os.environ["RANK"])
+    original = SharedTraining._sample
+    fault = "injected public fixture reader failure"
+
+    def sample(runner, split, *args, **kwargs):
+        if rank == 0 and split == "train":
+            raise OSError(fault)
+        return original(runner, split, *args, **kwargs)
+
+    args = [
+        "pretrain",
+        "--run-config",
+        "examples/jepa/configs/levjepa_temporal_pp2_raw_ci.yaml",
+        "--data-manifest",
+        str(manifest),
+        "--save",
+        str(output),
+    ]
+    with patch.object(SharedTraining, "_sample", sample), patch.object(sys, "argv", args):
+        try:
+            pretrain()
+        except ValueError as exc:
+            assert str(exc) == f"JEPA input preflight failed: lane 0 OSError: {fault}"
+        else:
+            raise AssertionError("pipeline continued after a reader failed")
+    assert not (output / "latest_checkpointed_iteration.txt").exists()
+    dist.barrier()
+    print(f"rank {rank} observed the synchronized reader failure", flush=True)
 
 
 def model_and_inputs(profile, manifest, device):
@@ -187,7 +222,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--checkpoint", required=True, type=Path)
+    parser.add_argument("--reader-failure", action="store_true")
     args = parser.parse_args()
+    if args.reader_failure:
+        check_reader_failure(args.manifest, args.checkpoint)
+        return
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("nccl")
