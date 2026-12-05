@@ -169,7 +169,8 @@ def _run(
         else:
             model = build_shared_encoder(
                 description, config, groups, shape_batching=packed_control
-            ).to(device=device, dtype=torch.bfloat16)
+            ).to(device=device)
+            model = Float16Module(config, model).module
             model.projector = nn.Sequential(
                 nn.Linear(64, 32), nn.BatchNorm1d(32), nn.GELU(), nn.Linear(32, 8)
             ).to(device)

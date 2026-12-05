@@ -15,6 +15,7 @@ from megatron.core.tensor_parallel.mappings import (
     reduce_from_tensor_model_parallel_region,
     reduce_scatter_to_sequence_parallel_region,
 )
+from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 
 
@@ -50,6 +51,8 @@ class BatchFirstParallelLinear(nn.Linear):
         if self.bias is not None:
             if row:
                 self.bias.sequence_parallel = sequence
+                if accumulate_fp32 and sequence:
+                    mark_keep_in_fp32(self.bias)
             else:
                 set_tensor_model_parallel_attributes(self.bias, True, 0, parts)
         draw = int(torch.randint(0, 2**31 - 1, (), device="cpu"))
