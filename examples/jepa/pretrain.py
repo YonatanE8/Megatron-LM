@@ -73,6 +73,7 @@ def main():
             "vectorized",
             "reuse_media_source",
             "reuse_temporal_features",
+            "cache_temporal_prefixes",
         ):
             identity.pop(variant, None)
         identity = {
@@ -184,6 +185,8 @@ def main():
         profile_state = asdict(profile)
         if not weather and not profile.reuse_temporal_features:
             del profile_state["reuse_temporal_features"]
+        if not weather and not profile.cache_temporal_prefixes:
+            del profile_state["cache_temporal_prefixes"]
         if not weather and not profile.reuse_media_source:
             del profile_state["reuse_media_source"]
         if not weather and profile.view_threads == 0:

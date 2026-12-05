@@ -10,6 +10,8 @@ The `*_bf16_input_candidate.yaml` media presets reuse the source image conversio
 
 The matched UCI candidate prepares normalized features once for the union of the tokens retained across views. Each view keeps its original token IDs, and bidirectional views recompute preceding-observation gaps within their own retained history.
 
+The `*_bf16_cache_candidate.yaml` UCI presets retain up to 256 as-of public prefixes per reader. Every draw still selects its own views and computes view-specific history gaps. Supervision continues through the ordinary target reader.
+
 ## Prepare the input
 
 Provision the public files named in [the fixture inventory](fixtures/sources.json). Preparation uses Pillow for images and a pinned FFmpeg 7.1 build or a previously verified canonical RGB release for video. Training reads immutable objects from a manifest. The Weather converter fits the normalizer on observed training rows and keeps the stable row ordinal. Use `--sentinel-preserving` for the released reference data control. For irregular series pass the UCI ZIP, or a compatible existing temporal manifest. `--irregular` applies the documented UCI thinning.

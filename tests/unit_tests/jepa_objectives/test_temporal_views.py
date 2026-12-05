@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from examples.jepa.shared_training import build_shared_encoder
-from examples.jepa.temporal_views import temporal_views
+from examples.jepa.temporal_views import prepare_prefix, temporal_views
 from megatron.core.models.jepa.multiview import PublicView, SampleKey, ViewKey, ViewRole
 from megatron.core.models.timeseries.encoder import (
     EncodedViewInput,
@@ -48,10 +48,12 @@ def test_same_span_asof():
     )
     sample = SampleKey.from_temporal_window(window, "same")
     policy = PatchPolicy({0: 8, 1: 8}, 4, 16)
+    original = TemporalBatch(window, data)
+    cached = prepare_prefix(original, channels, {}, policy, [1], schedule_stop=24)
 
-    def views(events, *, causal=True, reuse_features=False, epoch=0):
+    def views(events, *, causal=True, reuse_features=False, prepared_prefix=None, epoch=0):
         return temporal_views(
-            TemporalBatch(window, events),
+            original if events is data else TemporalBatch(window, events),
             sample,
             channels,
             {},
@@ -65,6 +67,7 @@ def test_same_span_asof():
             future=((5, 0),),
             schedule_stop=24,
             reuse_features=reuse_features,
+            prepared_prefix=prepared_prefix,
         )
 
     before = views(data)
@@ -97,15 +100,22 @@ def test_same_span_asof():
     for causal in (False, True):
         for epoch in range(8):
             dense = views(data, causal=causal, epoch=epoch)
-            shared = views(data, causal=causal, reuse_features=True, epoch=epoch)
-            assert dense.queries == shared.queries
-            for left, right in zip(dense.views, shared.views, strict=True):
-                assert left.key == right.key and left.token_ids == right.token_ids
-                assert left.visibility == right.visibility
-                for field in ("slots", "geometry", "channel", "modality"):
-                    assert torch.equal(
-                        getattr(left.payload.encoded, field), getattr(right.payload.encoded, field)
-                    ), field
+            variants = (
+                views(data, causal=causal, reuse_features=True, epoch=epoch),
+                views(data, causal=causal, prepared_prefix=cached, epoch=epoch),
+            )
+            for variant in variants:
+                assert dense.queries == variant.queries
+                for left, right in zip(dense.views, variant.views, strict=True):
+                    assert left.key == right.key and left.token_ids == right.token_ids
+                    assert left.visibility == right.visibility
+                    for field in ("slots", "geometry", "channel", "modality"):
+                        assert torch.equal(
+                            getattr(left.payload.encoded, field),
+                            getattr(right.payload.encoded, field),
+                        ), field
+    with pytest.raises(ValueError, match="current batch and schedule cutoff"):
+        views(replace(data, value=changed), prepared_prefix=cached)
 
 
 @pytest.mark.parametrize("mode", ["lejepa_temporal", "levjepa_temporal"])

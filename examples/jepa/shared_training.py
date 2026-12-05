@@ -6,6 +6,7 @@ import json
 import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import lru_cache
 
 import torch
 import torch.distributed as dist
@@ -31,7 +32,7 @@ from examples.jepa.targets import (
     raw_frame_supervision,
     scalar_supervision,
 )
-from examples.jepa.temporal_views import temporal_views
+from examples.jepa.temporal_views import prepare_prefix, temporal_views
 from examples.jepa.video_views import MEAN, STD, video_views
 from examples.timeseries.data import TemporalDataset, digest
 from megatron.core.models.bert.bert_layer_specs import get_bert_layer_with_transformer_engine_spec
@@ -85,6 +86,7 @@ from megatron.temporal_data.views import asof_prefix, prefix_visibility
 from megatron.training.callbacks import Callback
 
 MINUTE = 60_000_000
+PERIODS_US = (MINUTE, 4 * MINUTE, 16 * MINUTE, 64 * MINUTE)
 
 
 @dataclass(frozen=True)
@@ -117,6 +119,7 @@ class SharedProfile:
     shape_batching: bool = False
     reuse_media_source: bool = False
     reuse_temporal_features: bool = False
+    cache_temporal_prefixes: bool = False
     distributed_stats: bool = False
     tensor_parallel: int = 1
     context_parallel: int = 1
@@ -183,6 +186,10 @@ class SharedProfile:
             self.reuse_temporal_features and self.modality != "temporal"
         ):
             raise ValueError("view feature reuse requires a temporal profile")
+        if type(self.cache_temporal_prefixes) is not bool or (
+            self.cache_temporal_prefixes and self.modality != "temporal"
+        ):
+            raise ValueError("prefix caching requires a temporal profile")
         if self.tensor_parallel == 2 and (
             self.profile
             not in (
@@ -367,6 +374,11 @@ class SharedTraining(Callback):
         self.audit_dir = None
         self.benchmark = None
         self.reader_pool = None
+        self.prefix_cache = (
+            lru_cache(maxsize=256)(self._prepare_prefix)
+            if profile.cache_temporal_prefixes
+            else None
+        )
         self.transform_pool = (
             ThreadPoolExecutor(max_workers=profile.view_threads) if profile.view_threads else None
         )
@@ -763,6 +775,12 @@ class SharedTraining(Callback):
             with path.open("a") as stream:
                 stream.write(json.dumps({**self._trace, "skipped": context.skipped_iter}) + "\n")
 
+    def _prepare_prefix(self, index):
+        dataset = self.temporal
+        return prepare_prefix(
+            dataset[index], dataset.channels, dataset.normalizer, self.patches, PERIODS_US
+        )
+
     def _sample(self, split, i, epoch, draw, record=None, *, device=None):
         p, source = self.profile, self.sources[split]
         device = self.device if device is None else device
@@ -813,7 +831,12 @@ class SharedTraining(Callback):
                 queries = (next_video_query(sample, start=start, frames=p.frames, stride=p.stride),)
         else:
             ds = self.temporal
-            batch = ds[source[i]] if record is None else record
+            prepared = None
+            if record is None and self.prefix_cache is not None:
+                prepared = self.prefix_cache(source[i])
+                batch = prepared.batch
+            else:
+                batch = ds[source[i]] if record is None else record
             sample = SampleKey.from_temporal_window(batch.window, self.source_version, draw=draw)
             public = temporal_views(
                 batch,
@@ -821,7 +844,7 @@ class SharedTraining(Callback):
                 ds.channels,
                 ds.normalizer,
                 self.patches,
-                [MINUTE, 4 * MINUTE, 16 * MINUTE, 64 * MINUTE],
+                PERIODS_US,
                 seed=p.seed,
                 epoch=epoch,
                 global_keep=(0.8, 0.8) if p.profile == "lejepa_temporal" else (1,),
@@ -830,6 +853,7 @@ class SharedTraining(Callback):
                 future=self.future_grid,
                 device=device,
                 reuse_features=p.reuse_temporal_features,
+                prepared_prefix=prepared,
             )
             return sample, public.views, public.queries
         return (
@@ -973,7 +997,7 @@ class SharedTraining(Callback):
                         ds.channels,
                         ds.normalizer,
                         self.patches,
-                        [MINUTE, 4 * MINUTE, 16 * MINUTE, 64 * MINUTE],
+                        PERIODS_US,
                         history_gaps=False,
                     )
                     ticks = tuple(
