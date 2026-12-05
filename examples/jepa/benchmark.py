@@ -82,6 +82,13 @@ class Benchmark(Callback):
         self.prepared = time.perf_counter()
         return result
 
+    def read_inputs(self, read):
+        """Time data admission, transforms and the synchronized input check."""
+        start = time.perf_counter()
+        result = read()
+        self.input_seconds = time.perf_counter() - start
+        return result
+
     def record(self, context, attempt, work, trace):
         if attempt < self.warmup or attempt >= self.warmup + self.measured:
             return
@@ -95,6 +102,7 @@ class Benchmark(Callback):
             [
                 end - self.started,
                 self.prepared - self.started,
+                self.input_seconds,
                 torch.cuda.max_memory_allocated(self.device),
                 torch.cuda.max_memory_reserved(self.device),
             ],
@@ -107,12 +115,13 @@ class Benchmark(Callback):
         traces = [None] * self.group.size()
         dist.all_gather_object(traces, trace, group=self.group)
         work_digest = hashlib.sha256(json_bytes(traces)).hexdigest()
-        timing, preparation, allocated, reserved = maxima.tolist()
+        timing, preparation, input_time, allocated, reserved = maxima.tolist()
         windows, kept, targets = counts.tolist()
         self.steps.append(
             {
                 "seconds": timing,
                 "preflight_seconds": preparation,
+                "input_seconds": input_time,
                 "allocated_bytes": int(allocated),
                 "reserved_bytes": int(reserved),
                 "windows": windows,
@@ -174,7 +183,7 @@ def compare_pairs(paths):
         work = [row["windows"] for row in steps]
         if any(t <= 0 for t in times):
             raise ValueError("benchmark step time must be positive")
-        return {
+        summary = {
             "windows_per_second": statistics.median(
                 n / t for n, t in zip(work, times, strict=True)
             ),
@@ -195,6 +204,11 @@ def compare_pairs(paths):
             "peak_allocated": max(row["allocated_bytes"] for row in steps),
             "peak_reserved": max(row["reserved_bytes"] for row in steps),
         }
+        if all("input_seconds" in row for row in steps):
+            summary["median_input_seconds"] = statistics.median(
+                row["input_seconds"] for row in steps
+            )
+        return summary
 
     pairs = []
     for control, candidate in zip(reports[::2], reports[1::2], strict=True):

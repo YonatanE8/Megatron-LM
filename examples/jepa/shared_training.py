@@ -1249,8 +1249,12 @@ class SharedTraining(Callback):
                     model.validate_batch(batch)
             return batches, [self._targets(batch, "train") for batch in batches]
 
-        batches, evidence = synchronized_preflight(read, self.io_group, self.device)
-        batches, evidence = self._share_batches(batches, evidence)
+        def admit_inputs():
+            return self._share_batches(*synchronized_preflight(read, self.io_group, self.device))
+
+        batches, evidence = (
+            admit_inputs() if self.benchmark is None else self.benchmark.read_inputs(admit_inputs)
+        )
         if (self.audit_dir is not None and self.audit_owner) or self.benchmark is not None:
             identities = repr(
                 [[(view.key, view.token_ids) for view in batch.views] for batch in batches]

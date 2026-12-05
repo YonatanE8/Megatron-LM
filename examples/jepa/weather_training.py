@@ -236,7 +236,12 @@ class WeatherTraining(Callback):
                 for i in range(microbatches)
             ]
 
-        items = synchronized_preflight(read, self.group, self.device)
+        def admit_inputs():
+            return synchronized_preflight(read, self.group, self.device)
+
+        items = (
+            admit_inputs() if self.benchmark is None else self.benchmark.read_inputs(admit_inputs)
+        )
         if self.audit_dir is not None or self.benchmark is not None:
             self._trace = {
                 "attempt": attempt,
