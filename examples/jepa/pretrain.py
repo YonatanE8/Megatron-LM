@@ -74,6 +74,7 @@ def main():
             "reuse_media_source",
             "reuse_temporal_features",
             "cache_temporal_prefixes",
+            "reuse_single_forward",
         ):
             identity.pop(variant, None)
         identity = {
@@ -182,11 +183,21 @@ def main():
         lanes = megatron_args.data_parallel_size
         if profile.global_batch % (profile.micro_batch * lanes):
             raise ValueError("global batch must be divisible by local microbatch times DP")
+        if (
+            not weather
+            and profile.reuse_single_forward
+            and profile.global_batch != profile.micro_batch * lanes
+        ):
+            raise ValueError(
+                "single-forward readouts require one microbatch per data-parallel lane"
+            )
         profile_state = asdict(profile)
         if not weather and not profile.reuse_temporal_features:
             del profile_state["reuse_temporal_features"]
         if not weather and not profile.cache_temporal_prefixes:
             del profile_state["cache_temporal_prefixes"]
+        if not weather and not profile.reuse_single_forward:
+            del profile_state["reuse_single_forward"]
         if not weather and not profile.reuse_media_source:
             del profile_state["reuse_media_source"]
         if not weather and profile.view_threads == 0:

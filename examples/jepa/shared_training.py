@@ -89,6 +89,13 @@ MINUTE = 60_000_000
 PERIODS_US = (MINUTE, 4 * MINUTE, 16 * MINUTE, 64 * MINUTE)
 
 
+@dataclass
+class PendingReadoutReplay:
+    """Share the compact derivative across a trainer retry of the same microbatch."""
+
+    step: tuple | None = None
+
+
 @dataclass(frozen=True)
 class SharedProfile:
     """Resolved dense image, clip or temporal training settings."""
@@ -120,6 +127,7 @@ class SharedProfile:
     reuse_media_source: bool = False
     reuse_temporal_features: bool = False
     cache_temporal_prefixes: bool = False
+    reuse_single_forward: bool = False
     distributed_stats: bool = False
     tensor_parallel: int = 1
     context_parallel: int = 1
@@ -190,6 +198,15 @@ class SharedProfile:
             self.cache_temporal_prefixes and self.modality != "temporal"
         ):
             raise ValueError("prefix caching requires a temporal profile")
+        if type(self.reuse_single_forward) is not bool or (
+            self.reuse_single_forward
+            and (
+                self.modality != "temporal"
+                or (self.tensor_parallel, self.pipeline_parallel, self.context_parallel)
+                != (1, 1, 1)
+            )
+        ):
+            raise ValueError("single-forward readouts require a dense temporal profile")
         if self.tensor_parallel == 2 and (
             self.profile
             not in (
@@ -1312,6 +1329,11 @@ class SharedTraining(Callback):
 
         if not any(plan.coefficients[t.spec.name] > 0 for t in self.coupled):
             return without_coupling()
+        if p.reuse_single_forward:
+            (batch,) = batches
+            (records,) = evidence
+            step = (batch, records, plan, PendingReadoutReplay(), 0, None)
+            return RerunDataIterator(iter((step,)))
         tracker = get_cuda_rng_tracker()
         rng_state, tracked_state = torch.cuda.get_rng_state(self.device), tracker.get_states()
         with torch.no_grad():
@@ -1332,6 +1354,14 @@ class SharedTraining(Callback):
                 tracker.set_states(tracked_state)
         if not self.loss_owner:
             return without_coupling()
+
+        replay, result = self._readout_replay(cached, plan, accepted)
+        return RerunDataIterator(
+            iter((batch, evidence[i], plan, replay, i, result) for i, batch in enumerate(batches))
+        )
+
+    def _readout_replay(self, cached, plan, accepted):
+        p, model = self.profile, self.model
 
         def verify_replay_size():
             footprint = sum(value.nbytes for value in cached)
@@ -1369,18 +1399,22 @@ class SharedTraining(Callback):
                     for parameter, grad in replay.parameter_gradients
                 ),
             )
-        return RerunDataIterator(
-            iter(
-                (batch, evidence[i], plan, replay, i, result[0]) for i, batch in enumerate(batches)
-            )
-        )
+        return replay, result[0]
 
     def forward_step(self, iterator, model):
-        batch, evidence, plan, replay, index, (value, reports, supported) = next(iterator)
+        batch, evidence, plan, replay, index, result = next(iterator)
         if self.pipeline_group is not None and not self.loss_owner:
             return model(batch, project=False), None
         encoded, _ = model(batch, project=False)
         rows = self.model.readouts(encoded).values
+        if isinstance(replay, PendingReadoutReplay):
+            if replay.step is None:
+                with torch.autocast(device_type=self.device.type, enabled=False):
+                    replay.step = self._readout_replay(
+                        (rows.detach(),), plan, int(self.model.accepted_updates)
+                    )
+            replay, result = replay.step
+        value, reports, supported = result
         surrogate = (
             replay.surrogate(index, rows, include_parameters=index == 0)
             if replay is not None

@@ -1,0 +1,3 @@
+extends: lejepa_temporal_bf16_control
+cache_temporal_prefixes: true
+reuse_single_forward: true
