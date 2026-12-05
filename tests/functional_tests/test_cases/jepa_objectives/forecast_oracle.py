@@ -87,11 +87,15 @@ def check(profile_path, manifest, groups, device):
     param_names = tuple(name for name, param in model.named_parameters() if param.requires_grad)
     real_terms = runner._aux_losses(encoded, public, evidence)
     results = {}
-    expected_grads, measured_total = [], 0
+    expected_grads = []
     for term in runner.auxiliary:
         spec = term.spec
-        prediction = model.heads[spec.head]({query.sample: prefix}, (query,)).values
-        actual = real_terms[spec.name]
+        # TE's training functions release their saved tensors after a backward pass.
+        # Give each independent derivative the same forward from untouched weights.
+        measured_encoding = model.encode_views(public)
+        actual = runner._aux_losses(measured_encoding, public, evidence)[spec.name]
+        reference_prefix = model.encode_views(public).outputs[0].readout
+        prediction = model.heads[spec.head]({query.sample: reference_prefix}, (query,)).values
         if term.target.source == TargetSource.RAW:
             expected = (prediction - expected_raw.to(device)).square().sum()
             count = prediction.numel()
@@ -102,8 +106,8 @@ def check(profile_path, manifest, groups, device):
         assert actual.count.item() == count
         measured = actual.total / count
         oracle = expected / count
-        observed = torch.autograd.grad(measured, parameters, allow_unused=True, retain_graph=True)
-        reference = torch.autograd.grad(oracle, parameters, allow_unused=True, retain_graph=True)
+        observed = torch.autograd.grad(measured, parameters, allow_unused=True)
+        reference = torch.autograd.grad(oracle, parameters, allow_unused=True)
         for got, want in zip(observed, reference, strict=True):
             torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-4)
         assert any(
@@ -119,11 +123,15 @@ def check(profile_path, manifest, groups, device):
         expected_grads.append(
             tuple(None if value is None else spec.weight * value for value in reference)
         )
-        measured_total = measured_total + spec.weight * measured
         results[spec.name] = {
             "support": count,
             "absolute_sum_error": float((actual.total - expected).detach().abs()),
         }
+    combined_terms = runner._aux_losses(model.encode_views(public), public, evidence)
+    measured_total = sum(
+        term.spec.weight * combined_terms[term.spec.name].total / results[term.spec.name]["support"]
+        for term in runner.auxiliary
+    )
     combined = torch.autograd.grad(measured_total, parameters, allow_unused=True)
     for actual, gradients in zip(combined, zip(*expected_grads, strict=True), strict=True):
         components = tuple(value for value in gradients if value is not None)
