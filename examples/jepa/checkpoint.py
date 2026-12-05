@@ -37,6 +37,28 @@ def bind_run(save, descriptor, *, load=None, step=None, require_teacher=True):
         generation = complete_iteration(
             root, step=step, require_teacher=require_teacher, require_cursor=True
         )
+        components = descriptor.get("components")
+        if components is not None:
+            metadata = dcp.FileSystemReader(generation).read_metadata().state_dict_metadata
+            keys = set(metadata)
+            if (
+                components["projector"]
+                and not {
+                    f"projector.1.{name}"
+                    for name in ("running_mean", "running_var", "num_batches_tracked")
+                }
+                <= keys
+            ):
+                raise ValueError("checkpoint is missing the required projector BatchNorm state")
+            for name in components["heads"]:
+                if not any(key.startswith(f"heads.{name}.") for key in keys):
+                    raise ValueError(f"checkpoint is missing the required head {name}")
+            if components["heads"] and "head_successful_updates" not in keys:
+                raise ValueError("checkpoint is missing the private head update clocks")
+            if components["forecast_teacher"] and not any(
+                key.startswith("forecast_ema.") for key in keys
+            ):
+                raise ValueError("checkpoint is missing the forecast EMA encoder")
         iteration = int(generation.name.removeprefix("iter_"))
         if not 0 < iteration <= descriptor["train_attempts"]:
             raise ValueError("checkpoint iteration is outside the configured epoch horizon")

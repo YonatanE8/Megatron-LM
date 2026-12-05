@@ -2,7 +2,7 @@
 """Ordered continuous patches projected into a bidirectional Core TransformerBlock."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch import nn
@@ -46,8 +46,6 @@ class EncodedViewInput:
 
     def to(self, device):
         """Transfer one unpartitioned public view to a receiver's device."""
-        from dataclasses import replace
-
         return replace(
             self,
             **{
@@ -149,7 +147,7 @@ class TemporalPrefixEncoder(TemporalEncoder):
         super().__init__(config, layer_spec, **kwargs)
         self.causal = causal
         self.batch_views = batch_views
-        if causal:
+        if causal and self.embedding is not None:
             self.summary = nn.Parameter(torch.empty(1, config.hidden_size))
             nn.init.trunc_normal_(self.summary, std=0.02)
 
@@ -159,6 +157,24 @@ class TemporalPrefixEncoder(TemporalEncoder):
             raise ValueError("causal token visibility exceeds the public prefix")
         mask = prefix_attention_mask(data.ticks, data.origin, device=hidden.device)
         return torch.cat((hidden, self.summary)), mask
+
+    def stage(self, view, activation=None, *, final):
+        """Transform one temporal view on its assigned fixed pipeline stage."""
+        from megatron.core.models.jepa.multiview import Encoding
+
+        data = view.payload
+        if self.causal:
+            if activation is None:
+                hidden, mask = self._causal_input(data)
+            else:
+                if len(activation) != len(data.ticks) + 1:
+                    raise ValueError("causal pipeline activation has inconsistent rows")
+                hidden = activation
+                mask = prefix_attention_mask(data.ticks, data.origin, device=hidden.device)
+            rows = run_block(self.block, hidden[:, None].contiguous(), mask)[:, 0]
+            return Encoding(rows[:-1], rows[-1]) if final else rows
+        rows = super().forward(data.encoded if activation is None else activation)
+        return Encoding(rows, rows.mean(dim=0)) if final else rows
 
     def forward(self, view):
         """Encode only admissible slots with the configured readout visibility."""

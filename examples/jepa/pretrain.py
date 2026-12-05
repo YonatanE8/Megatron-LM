@@ -59,7 +59,14 @@ def main():
     if args.benchmark_output is not None:
         if args.load is not None or args.exit_interval is not None:
             raise ValueError("matched timing requires fresh uninterrupted runs")
-        if not weather and (profile.tensor_parallel != 1 or profile.context_parallel != 1):
+        if not weather and any(
+            group != 1
+            for group in (
+                profile.tensor_parallel,
+                profile.context_parallel,
+                profile.pipeline_parallel,
+            )
+        ):
             raise ValueError("this benchmark measures one data-parallel group")
         identity = asdict(profile)
         for variant in ("shape_batching", "distributed_stats", "vectorized"):
@@ -77,6 +84,8 @@ def main():
     save_interval = attempts if benchmark else args.save_interval or min(500, runner.epoch_attempts)
     if type(save_interval) is not int or save_interval < 1:
         raise ValueError("save interval must be positive")
+    pipelined = not weather and profile.pipeline_parallel == 2
+    sequence = profile.pipeline_capacity * len(runner.roles) if pipelined else 10
     flags = [
         "--num-layers",
         str(profile.layers),
@@ -85,9 +94,9 @@ def main():
         "--num-attention-heads",
         str(profile.heads),
         "--seq-length",
-        "10",
+        str(sequence),
         "--max-position-embeddings",
-        "10",
+        str(sequence),
         "--global-batch-size",
         str(profile.global_batch),
         "--micro-batch-size",
@@ -150,10 +159,14 @@ def main():
                 "fused",
             )
         )
+    if pipelined:
+        flags.extend(("--pipeline-model-parallel-size", "2"))
     sys.argv[1:] = flags
 
     def configure(megatron_args, config):
         config.optimizer.exclude_bias_norm_from_weight_decay = video
+        if runner.program.heads:
+            config.optimizer.conditional_head_groups = list(runner.program.heads)
         lanes = megatron_args.data_parallel_size
         if profile.global_batch % (profile.micro_batch * lanes):
             raise ValueError("global batch must be divisible by local microbatch times DP")
@@ -163,11 +176,12 @@ def main():
             "profile": asdict(profile),
             "objective_sha256": runner.program.digest,
             "input_sha256": digest(args.data_manifest),
+            "prefix_inventory": runner.prefix_inventory(),
             "topology": {
                 "dp": lanes,
                 "tp": megatron_args.tensor_model_parallel_size,
                 "cp": megatron_args.context_parallel_size,
-                "pp": 1,
+                "pp": megatron_args.pipeline_model_parallel_size,
             },
             "positions": 10,
             "patch_length": 32,
@@ -178,6 +192,11 @@ def main():
             "encoder_options": encoder_options(config.model.transformer),
             "non_homogeneous_layers": config.model.transformer.hetereogenous_dist_checkpoint,
             "backbone": None if weather else runner.backbone(),
+            "components": {
+                "projector": "projected_views" in runner.program.inputs,
+                "heads": list(runner.program.heads),
+                "forecast_teacher": not weather and runner.owns_teacher,
+            },
         }
         if args.ckpt_step is not None and args.load is None:
             raise ValueError("--ckpt-step requires --load")
@@ -210,6 +229,7 @@ def main():
             configure=configure,
             tensor_parallel=not weather and profile.tensor_parallel == 2,
             context_parallel=not weather and profile.context_parallel == 2,
+            pipeline_parallel=pipelined,
         )
 
     finally:

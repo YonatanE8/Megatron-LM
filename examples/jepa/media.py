@@ -53,6 +53,10 @@ class ImageDataset(MediaReader):
     def __len__(self):
         return len(self.records)
 
+    def key(self, index):
+        """Return the scheduled object identity without decoding pixels."""
+        return self.records[index]["id"]
+
     def __getitem__(self, index):
         record = self.records[index]
         with Image.open(self.path(record)) as image:

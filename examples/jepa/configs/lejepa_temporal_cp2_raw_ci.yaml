@@ -1,0 +1,7 @@
+extends: lejepa_temporal_ci
+precision: bf16
+context_parallel: 2
+terms:
+  - {name: agreement, kind: global_center_mse, version: 1, input: projected_views, weight: 0.98}
+  - {name: gaussian, kind: sigreg_n, version: 1, input: projected_views, weight: 0.02, min_support: 2}
+  - {name: forecast_power, kind: raw_mse, version: 1, input: prefix_readout, weight: 0.5, head: power_5m, target: raw_power_5m}

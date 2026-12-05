@@ -16,6 +16,7 @@ from examples.jepa.image_views import image_views
 from examples.jepa.media import ClipDataset, ImageDataset
 from examples.jepa.projector import project_global
 from examples.jepa.step import (
+    ConditionalAdamWHeads,
     CountedStep,
     ReadoutReplay,
     reduce_additive,
@@ -41,6 +42,7 @@ from megatron.core.models.jepa.forecast import (
 from megatron.core.models.jepa.learner import EvaluationAverage, build_learner
 from megatron.core.models.jepa.model import copy_ema_state
 from megatron.core.models.jepa.multiview import (
+    EncodedViews,
     GroupedReadouts,
     PublicView,
     PublicViews,
@@ -59,6 +61,7 @@ from megatron.core.models.jepa.objectives import (
     TensorSpec,
     compile_objectives,
 )
+from megatron.core.models.jepa.pipeline import PipelineSharedLearner
 from megatron.core.models.jepa.statistics import sample_directions, statistic_definitions
 from megatron.core.models.jepa.terms import additive_definitions
 from megatron.core.models.timeseries.encoder import (
@@ -77,7 +80,7 @@ from megatron.core.utils import unwrap_model
 from megatron.temporal_data.features import materialize
 from megatron.temporal_data.patches import PatchPolicy, index_patches
 from megatron.temporal_data.schema import TemporalBatch
-from megatron.temporal_data.views import prefix_visibility
+from megatron.temporal_data.views import asof_prefix, prefix_visibility
 from megatron.training.callbacks import Callback
 
 MINUTE = 60_000_000
@@ -114,6 +117,8 @@ class SharedProfile:
     distributed_stats: bool = False
     tensor_parallel: int = 1
     context_parallel: int = 1
+    pipeline_parallel: int = 1
+    pipeline_capacity: int = 257
     sequence_parallel: bool = False
     distributed_optimizer: bool = False
     num_projections: int = 1024
@@ -182,7 +187,6 @@ class SharedProfile:
             or self.tensor_parallel != 1
             or self.precision != "bf16"
             or self.shape_batching
-            or self.terms is not None
             or self.projector_normalization != "logical_batch"
         ):
             raise ValueError(
@@ -190,6 +194,23 @@ class SharedProfile:
             )
         statistics = StatisticsDomain(self.statistics_domain)
         normalization = ProjectorNormalization(self.projector_normalization)
+        if type(self.pipeline_parallel) is not int or self.pipeline_parallel not in (1, 2):
+            raise ValueError("pipeline parallel accepts one or two ranks")
+        if self.pipeline_parallel == 2 and (
+            self.modality != "temporal"
+            or self.precision != "bf16"
+            or self.tensor_parallel != 1
+            or self.context_parallel != 1
+            or self.layers % 2
+            or self.micro_batch != 1
+            or self.shape_batching
+            or normalization != ProjectorNormalization.LOGICAL
+            or type(self.pipeline_capacity) is not int
+            or not 0 < self.pipeline_capacity <= 257
+        ):
+            raise ValueError(
+                "PP2 requires divisible temporal layers, BF16 and one dense sample per forward"
+            )
         if (
             statistics == StatisticsDomain.REFERENCE
             or normalization == ProjectorNormalization.LOCAL
@@ -234,7 +255,9 @@ def _projector(profile):
     return module
 
 
-def build_shared_encoder(description, config, pg_collection, *, shape_batching=False):
+def build_shared_encoder(
+    description, config, pg_collection, *, shape_batching=False, pre_process=True, post_process=True
+):
     """Rebuild a shared backbone from an explicit versioned geometry."""
     mode = description["profile"]
     patch = description["patch_size"]
@@ -298,6 +321,8 @@ def build_shared_encoder(description, config, pg_collection, *, shape_batching=F
         channels=len(registry["channels"]),
         modalities=len({c["modality_id"] for c in registry["channels"]}),
         pg_collection=pg_collection,
+        pre_process=pre_process,
+        post_process=post_process,
     )
 
 
@@ -336,17 +361,26 @@ class SharedTraining(Callback):
             self.temporal = TemporalDataset(manifest, lazy_records=True)
             global_views = 2 if p.profile == "lejepa_temporal" else 1
             self.roles = (ViewRole.GLOBAL,) * global_views + (ViewRole.LOCAL,) * 2
+            self.patches = PatchPolicy({c: 4 * MINUTE for c in self.temporal.channels}, 4, 256)
             self.sources = {
                 split: [
                     i for i, window in enumerate(self.temporal.windows) if window.split == split
                 ]
                 for split in ("train", "validation")
             }
+            if p.prefix_limit is not None:
+                admitted = []
+                for index in self.sources["train"]:
+                    public = asof_prefix(self.temporal[index], self.temporal.channels, self.patches)
+                    if len(public.keys):
+                        admitted.append(index)
+                    if len(admitted) == p.prefix_limit:
+                        break
+                self.sources["train"] = admitted
             self.window_indices = {
                 split: {self.temporal.windows[i].window_id: i for i in indices}
                 for split, indices in self.sources.items()
             }
-            self.patches = PatchPolicy({c: 4 * MINUTE for c in self.temporal.channels}, 4, 256)
         self.size = min(len(self.sources["train"]), p.prefix_limit or len(self.sources["train"]))
         if self.size < 1 or not len(self.sources["validation"]):
             raise ValueError("shared training requires owned training and validation inputs")
@@ -360,6 +394,10 @@ class SharedTraining(Callback):
         self.targets_needed = {t.spec.target for t in self.auxiliary}
         self.owns_teacher = any(t.target.source == TargetSource.EMA for t in self.auxiliary)
         uses_frozen = any(t.target.source == TargetSource.FROZEN for t in self.auxiliary)
+        if (p.pipeline_parallel == 2 or p.context_parallel == 2) and any(
+            t.target.source != TargetSource.RAW for t in self.auxiliary
+        ):
+            raise ValueError("the fixed temporal scale profiles support live views and raw heads")
         if uses_frozen != (latent_encoder is not None):
             raise ValueError("provide --latent-encoder exactly when using a frozen latent target")
         self.external_payload = (
@@ -369,6 +407,15 @@ class SharedTraining(Callback):
             descriptor = self.external_payload["descriptor"]
             if descriptor["backbone"] != self.backbone() or descriptor["width"] != p.width:
                 raise ValueError("frozen target encoder has incompatible input geometry")
+
+    def prefix_inventory(self):
+        """List stable identities chosen for a bounded compact run."""
+        if self.profile.prefix_limit is None:
+            return None
+        source = self.sources["train"]
+        if self.profile.modality == "temporal":
+            return [self.temporal.windows[index].window_id for index in source[: self.size]]
+        return [source.key(index) for index in range(self.size)]
 
     def _latent_target(self, tensor):
         p = self.profile
@@ -485,22 +532,24 @@ class SharedTraining(Callback):
             }
         return description
 
-    def model_provider(self, *, config, pg_collection, **_):
+    def model_provider(self, *, config, pg_collection, pre_process=True, post_process=True, **_):
         p = self.profile
 
         def online():
             return build_shared_encoder(
-                self.backbone(), config, pg_collection, shape_batching=p.shape_batching
+                self.backbone(),
+                config,
+                pg_collection,
+                shape_batching=p.shape_batching,
+                pre_process=pre_process,
+                post_process=post_process,
             )
 
         average = {
             "levjepa_video_v1": EvaluationAverage(0.9999, 32),
             "levjepa_video_v2": EvaluationAverage(0.9998),
         }.get(p.profile)
-        learner = build_learner(
-            config,
-            self.program,
-            encoder_factory=online,
+        options = dict(
             pg_collection=pg_collection,
             roles=self.roles,
             projector_factory=lambda: _projector(p),
@@ -526,6 +575,12 @@ class SharedTraining(Callback):
             },
             evaluation_average=average,
         )
+        if p.pipeline_parallel == 2:
+            learner = PipelineSharedLearner(
+                config, self.program, online, capacity=p.pipeline_capacity, **options
+            )
+        else:
+            learner = build_learner(config, self.program, encoder_factory=online, **options)
         if self.owns_teacher:
             learner.forecast_ema = online().requires_grad_(False).eval()
             for tensor in (*learner.forecast_ema.parameters(), *learner.forecast_ema.buffers()):
@@ -533,6 +588,10 @@ class SharedTraining(Callback):
                     mark_keep_in_fp32(tensor)
         learner.register_buffer("accepted_updates", torch.tensor(0, dtype=torch.int64))
         learner.register_buffer("unproductive_steps", torch.tensor(0, dtype=torch.int64))
+        if learner.heads:
+            learner.register_buffer(
+                "head_successful_updates", torch.zeros(len(self.program.heads), dtype=torch.int64)
+            )
         if self.local_bn and learner.projector is not None:
             for name, value in learner.projector[1].named_buffers():
                 state = value.expand((pg_collection.dp.size(), *value.shape)).clone()
@@ -547,8 +606,15 @@ class SharedTraining(Callback):
         groups = self.model.pg_collection
         self.group = groups.dp
         self.context_group = groups.cp if groups.cp.size() > 1 else None
-        self.loss_owner = self.context_group is None or self.context_group.rank() == 0
+        self.pipeline_group = groups.pp if groups.pp.size() > 1 else None
+        if self.pipeline_group is not None:
+            self.reader_owner = self.pipeline_group.rank() == 0
+            self.loss_owner = not self.reader_owner
+        else:
+            self.loss_owner = self.context_group is None or self.context_group.rank() == 0
+            self.reader_owner = self.loss_owner
         self.loss_group = self.group if self.context_group is None else groups.dp_cp
+        self.io_group = dist.group.WORLD if self.pipeline_group is not None else self.loss_group
         self.device = next(self.model.parameters()).device
         self.model.initialize_from_online()
         if self.local_bn:
@@ -559,15 +625,10 @@ class SharedTraining(Callback):
             self.external_payload = None
         if self.owns_teacher and int(self.model.accepted_updates) == 0:
             copy_ema_state(self.model.online, self.model.forecast_ema, 0)
-        if self.auxiliary:
-            optimizer = context.optimizer.optimizer
-            self._inactive_params = set()
-
-            def skip_inactive(_optimizer, _args, _kwargs):
-                for parameter in self._inactive_params:
-                    parameter.grad = None
-
-            self._optimizer_hook = optimizer.register_step_pre_hook(skip_inactive)
+        if self.auxiliary and (self.pipeline_group is None or self.loss_owner):
+            self.head_clock = ConditionalAdamWHeads(
+                context.optimizer.optimizer, self.program.heads, self.model.head_successful_updates
+            )
 
     def _set_bn_lane(self, lane):
         if self.model.projector is not None:
@@ -726,14 +787,14 @@ class SharedTraining(Callback):
             queries.extend(grid)
         return PublicViews(tuple(samples), tuple(views), tuple(queries))
 
-    def _share_context_batches(self, batches):
-        if self.context_group is None:
-            return batches
-        payload = [batches]
-        dist.broadcast_object_list(
-            payload, group_src=0, group=self.context_group, device=self.device
-        )
-        return [
+    def _share_batches(self, batches, records):
+        group = self.context_group or self.pipeline_group
+        if group is None:
+            return batches, records
+        payload = [(batches, records)]
+        dist.broadcast_object_list(payload, group_src=0, group=group, device=self.device)
+        batches, records = payload[0]
+        batches = [
             replace(
                 batch,
                 views=tuple(
@@ -744,8 +805,21 @@ class SharedTraining(Callback):
                     for view in batch.views
                 ),
             )
-            for batch in payload[0]
+            for batch in batches
         ]
+        return batches, records
+
+    def _pipeline_pass(self, batch):
+        group = self.pipeline_group
+        peer = dist.get_global_rank(group, 1 - group.rank())
+        if self.reader_owner:
+            activation = self.model.encode_stage(batch)
+            dist.send(activation.contiguous(), dst=peer, group=group)
+            return None
+        shape = (sum(self.model.transport.capacities), 1, self.profile.width)
+        activation = torch.empty(shape, device=self.device, dtype=torch.bfloat16)
+        dist.recv(activation, src=peer, group=group)
+        return self.model.finish_stage(batch, activation)
 
     def _targets(self, batch, split):
         if not self.auxiliary:
@@ -858,12 +932,13 @@ class SharedTraining(Callback):
             for key, item in zip(encoded.keys, encoded.outputs, strict=True)
             if key.ordinal == 0
         }
+        queries = tuple(query for query in batch.queries if self._owns_query(query))
         output = {}
         for resolved in self.auxiliary:
             spec = resolved.spec
             term = self.model.terms[spec.name]
             head = self.model.heads[spec.head]
-            prediction = head(readouts, batch.queries)
+            prediction = head(readouts, queries)
             if resolved.target.source == TargetSource.RAW:
                 labels = [records[key][0] for key in prediction.keys]
                 values = (
@@ -901,6 +976,10 @@ class SharedTraining(Callback):
                     prediction.values, labels, (pred_rows, target_rows, target_rows)
                 )
         return output
+
+    def _owns_query(self, query):
+        group = self.context_group
+        return group is None or query.sample.draw % group.size() == group.rank()
 
     def _gather(self, cached):
         local = torch.cat(cached)
@@ -1014,7 +1093,7 @@ class SharedTraining(Callback):
         micro = p.global_batch // (self.group.size() * p.micro_batch)
 
         def read():
-            if not self.loss_owner:
+            if not self.reader_owner:
                 return None, None
             batches = [
                 self._microbatch(
@@ -1025,16 +1104,21 @@ class SharedTraining(Callback):
                     ],
                     epoch,
                     attempt * p.global_batch,
-                    device="cpu" if self.context_group is not None else self.device,
+                    device=(
+                        "cpu"
+                        if self.reader_owner and (self.context_group or self.pipeline_group)
+                        else self.device
+                    ),
                 )
                 for m in range(micro)
             ]
+            if self.pipeline_group is not None:
+                for batch in batches:
+                    model.validate_batch(batch)
             return batches, [self._targets(batch, "train") for batch in batches]
 
-        batches, evidence = synchronized_preflight(read, self.loss_group, self.device)
-        batches = self._share_context_batches(batches)
-        if self.context_group is not None:
-            evidence = [{} for _ in batches]
+        batches, evidence = synchronized_preflight(read, self.io_group, self.device)
+        batches, evidence = self._share_batches(batches, evidence)
         if (self.audit_dir is not None and self.loss_owner) or self.benchmark is not None:
             identities = repr(
                 [[(view.key, view.token_ids) for view in batch.views] for batch in batches]
@@ -1053,7 +1137,8 @@ class SharedTraining(Callback):
                     else int(latent is not None)
                 )
                 for batch in evidence
-                for raw, latent in batch.values()
+                for query, (raw, latent) in batch.items()
+                if self._owns_query(query)
             )
             for term in self.auxiliary
         }
@@ -1072,16 +1157,11 @@ class SharedTraining(Callback):
             device=self.device,
             coupled_names=tuple(t.spec.name for t in self.coupled),
         )
-        if self.auxiliary:
-            active_heads = {
+        if self.auxiliary and (self.pipeline_group is None or self.loss_owner):
+            self.head_clock.active = {
                 term.head
                 for term, denominator in zip(plan.additive_terms, plan.denominators, strict=True)
                 if int(denominator) >= term.min_support and plan.coefficients[term.name] > 0
-            }
-            self._inactive_params = {
-                getattr(parameter, "main_param", parameter)
-                for head in model.heads.keys() - active_heads
-                for parameter in model.heads[head].parameters()
             }
 
         def without_coupling():
@@ -1100,9 +1180,17 @@ class SharedTraining(Callback):
         rng_state, tracked_state = torch.cuda.get_rng_state(self.device), tracker.get_states()
         with torch.no_grad():
             try:
-                cached = tuple(
-                    model.readouts(model.encode_views(batch)).values for batch in batches
-                )
+                if self.pipeline_group is None:
+                    cached = tuple(
+                        model.readouts(model.encode_views(batch)).values for batch in batches
+                    )
+                else:
+                    encoded = tuple(self._pipeline_pass(batch) for batch in batches)
+                    cached = (
+                        tuple(model.readouts(rows).values for rows in encoded)
+                        if self.loss_owner
+                        else ()
+                    )
             finally:
                 torch.cuda.set_rng_state(rng_state, self.device)
                 tracker.set_states(tracked_state)
@@ -1153,6 +1241,8 @@ class SharedTraining(Callback):
 
     def forward_step(self, iterator, model):
         batch, evidence, plan, replay, index, (value, reports, supported) = next(iterator)
+        if self.pipeline_group is not None and not self.loss_owner:
+            return model(batch, project=False), None
         encoded, _ = model(batch, project=False)
         rows = self.model.readouts(encoded).values
         surrogate = (
@@ -1160,6 +1250,8 @@ class SharedTraining(Callback):
             if replay is not None
             else rows.reshape(-1)[:0].sum()
         )
+        if self.pipeline_group is not None:
+            surrogate = surrogate + self.model.incoming.reshape(-1)[:0].sum()
 
         def loss(output):
             total, count, metrics = plan.transport(
@@ -1201,27 +1293,53 @@ class SharedTraining(Callback):
                 )
 
                 def read():
-                    if not self.loss_owner:
-                        return None, {}
-                    batch = self._microbatch(
-                        "validation",
-                        [(i, i) for i in keys],
-                        0,
-                        0,
-                        device="cpu" if self.context_group is not None else self.device,
-                    )
-                    return [batch], self._targets(batch, "validation")
+                    if not self.reader_owner:
+                        return None, None
+                    groups = [[i] for i in keys] if self.pipeline_group is not None else [keys]
+                    host = self.context_group is not None or self.pipeline_group is not None
+                    batches = [
+                        self._microbatch(
+                            "validation",
+                            [(i, i) for i in indices],
+                            0,
+                            0,
+                            device="cpu" if host else self.device,
+                        )
+                        for indices in groups
+                    ]
+                    if self.pipeline_group is not None:
+                        for batch in batches:
+                            model.validate_batch(batch)
+                    return batches, [self._targets(batch, "validation") for batch in batches]
 
-                batches, records = synchronized_preflight(read, self.loss_group, self.device)
-                (batch,) = self._share_context_batches(batches)
-                encoded = model.encode_views(batch)
+                batches, records = synchronized_preflight(read, self.io_group, self.device)
+                batches, records = self._share_batches(batches, records)
+                encoded = [
+                    (
+                        model.encode_views(batch)
+                        if self.pipeline_group is None
+                        else self._pipeline_pass(batch)
+                    )
+                    for batch in batches
+                ]
+                if self.pipeline_group is not None and not self.loss_owner:
+                    continue
+                auxiliary = {
+                    t.spec.name: torch.zeros(2, dtype=torch.float64, device=self.device)
+                    for t in self.auxiliary
+                }
+                for views, batch, supervision in zip(encoded, batches, records, strict=True):
+                    for name, result in self._aux_losses(views, batch, supervision).items():
+                        auxiliary[name] += torch.stack(
+                            (result.total.detach().double(), result.count)
+                        )
+                for name, totals in auxiliary.items():
+                    dist.all_reduce(totals, group=self.loss_group)
+                    collected[name] += totals
                 if not self.loss_owner:
                     continue
-                local = model.readouts(encoded).values
-                for name, result in self._aux_losses(encoded, batch, records).items():
-                    reduced = torch.stack((result.total.detach().double(), result.count))
-                    dist.all_reduce(reduced, group=group)
-                    collected[name] += reduced
+                parts = [model.readouts(views).values for views in encoded]
+                local = torch.cat(parts) if parts else model.readouts(EncodedViews((), ())).values
                 if self.coupled:
                     if p.distributed_stats:
                         values = local

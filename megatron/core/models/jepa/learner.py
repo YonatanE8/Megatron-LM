@@ -46,6 +46,7 @@ class SharedViewLearner(MegatronModule):
         head_factories,
         pg_collection,
         evaluation_average=None,
+        owns_objectives=True,
     ):
         super().__init__(config)
         if pg_collection is None:
@@ -56,9 +57,11 @@ class SharedViewLearner(MegatronModule):
         if not self.roles or ViewRole.GLOBAL not in self.roles:
             raise ValueError("shared views require at least one global role")
         self.online = encoder_factory()
-        self.heads = nn.ModuleDict({name: head_factories[name]() for name in program.heads})
-        self.terms = program.build_terms()
-        if "projected_views" in program.inputs:
+        self.heads = nn.ModuleDict(
+            {name: head_factories[name]() for name in program.heads} if owns_objectives else {}
+        )
+        self.terms = program.build_terms() if owns_objectives else nn.ModuleDict()
+        if owns_objectives and "projected_views" in program.inputs:
             if (
                 projector_factory is None
                 or type(projection_width) is not int

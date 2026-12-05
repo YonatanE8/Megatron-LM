@@ -1,0 +1,9 @@
+extends: levjepa_temporal_ci
+precision: bf16
+global_batch: 4
+micro_batch: 1
+pipeline_parallel: 2
+terms:
+  - {name: agreement, kind: global_to_all_mse, version: 1, input: projected_views, weight: 1}
+  - {name: gaussian, kind: sigreg_n, version: 1, input: projected_views, weight: 0.02, min_support: 2}
+  - {name: forecast_power, kind: raw_mse, version: 1, input: prefix_readout, weight: 0.5, head: power_5m, target: raw_power_5m}

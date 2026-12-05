@@ -20,6 +20,7 @@ def run_dense(
     configure=None,
     tensor_parallel=False,
     context_parallel=False,
+    pipeline_parallel=False,
 ):
     """Launch the normal trainer with recipe-owned data and the counted step gate."""
     args = parse_and_validate_args(
@@ -39,9 +40,17 @@ def run_dense(
     eligible_context = (
         context_parallel and args.context_parallel_size == 2 and args.bf16 and not requested_tensor
     )
+    eligible_pipeline = (
+        pipeline_parallel
+        and args.pipeline_model_parallel_size == 2
+        and args.virtual_pipeline_model_parallel_size is None
+        and args.bf16
+        and not requested_tensor
+        and args.context_parallel_size == 1
+    )
     unsupported = (
         (requested_tensor and not eligible_tensor)
-        or args.pipeline_model_parallel_size > 1
+        or (args.pipeline_model_parallel_size > 1 and not eligible_pipeline)
         or (args.context_parallel_size > 1 and not eligible_context)
         or args.dynamic_context_parallel
         or args.use_torch_fsdp2

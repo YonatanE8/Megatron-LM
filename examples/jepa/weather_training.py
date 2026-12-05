@@ -111,6 +111,14 @@ class WeatherTraining(Callback):
             factories=additive_definitions(),
         )
 
+    def prefix_inventory(self):
+        """Return admitted stable row offsets for a bounded compact run."""
+        return (
+            list(self.source.windows[: self.size])
+            if self.profile.prefix_limit is not None
+            else None
+        )
+
     def model_provider(self, *, config, pg_collection, **_):
         return RegularGridJEPA(
             config,

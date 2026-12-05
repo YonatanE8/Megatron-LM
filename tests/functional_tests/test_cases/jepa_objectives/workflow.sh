@@ -66,7 +66,7 @@ case "$case_name" in
                 --log-dir "$dest/workers" --redirects 3 "$program" --audit-output "$dest" \
                 --num-layers 1 --hidden-size 16 --num-attention-heads 1 --seq-length 2 \
                 --max-position-embeddings 2 --micro-batch-size 1 --global-batch-size 2 \
-                --train-iters 3 --lr .01 --min-lr .01 --lr-decay-style constant \
+                --train-iters 5 --lr .01 --min-lr .01 --lr-decay-style constant \
                 --weight-decay .01 --clip-grad 0 --dataloader-type external \
                 --distributed-timeout-minutes 2 --log-interval 1 --eval-iters 0 > "$dest/launch.log" 2>&1 &
             pids+=("$!")
@@ -127,10 +127,14 @@ case "$case_name" in
     pipeline)
         "${four[@]}" -m pytest -q -o addopts='' \
             tests/unit_tests/jepa_objectives/test_transport.py::test_pipeline_multiview_transport
+        prepare levjepa_temporal "$output/input"
+        restart levjepa_temporal_pp2_raw "$output/input/manifest.json" "$output/restart"
         ;;
     context)
         "${four[@]}" -m pytest -q -o addopts='' \
             tests/unit_tests/jepa_objectives/test_transport.py::test_context_readout_ownership
+        prepare lejepa_temporal "$output/input"
+        restart lejepa_temporal_cp2_raw "$output/input/manifest.json" "$output/restart"
         ;;
     benchmark_full)
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
