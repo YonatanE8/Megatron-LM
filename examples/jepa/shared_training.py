@@ -316,11 +316,11 @@ def build_shared_encoder(
     if mode not in ("lejepa_temporal", "levjepa_temporal", "shared_temporal_forecast"):
         raise ValueError("unknown shared encoder profile")
     spec = get_bert_layer_with_transformer_engine_spec()
+    causal = mode != "lejepa_temporal"
     if config.tensor_model_parallel_size > 1:
         from megatron.core.models.jepa.parallel_te import with_fp32_tensor_reductions
 
-        spec = with_fp32_tensor_reductions(spec)
-    causal = mode != "lejepa_temporal"
+        spec = with_fp32_tensor_reductions(spec, reduce_input_gradient=causal)
     if causal:
         attention = spec.submodules.self_attention
         spec = replace(

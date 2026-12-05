@@ -68,25 +68,33 @@ class FP32ReducingLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear)
         )
 
 
-def with_fp32_tensor_reductions(spec):
+def with_fp32_tensor_reductions(spec, *, reduce_input_gradient=True):
     """Keep dense-compatible parameter names and shard only the reduction arithmetic."""
     layer = spec.submodules
     attention = layer.self_attention
+    attention_modules = attention.submodules
+    qkv = (
+        FP32ReducingLayerNormColumnParallelLinear
+        if reduce_input_gradient
+        else attention_modules.linear_qkv
+    )
     attention = replace(
         attention,
         submodules=replace(
-            attention.submodules,
-            linear_qkv=FP32ReducingLayerNormColumnParallelLinear,
-            linear_proj=FP32ReducingRowParallelLinear,
+            attention_modules, linear_qkv=qkv, linear_proj=FP32ReducingRowParallelLinear
         ),
     )
     mlp = layer.mlp
+    mlp_modules = mlp.keywords["submodules"]
+    fc1 = (
+        FP32ReducingLayerNormColumnParallelLinear
+        if reduce_input_gradient
+        else mlp_modules.linear_fc1
+    )
     options = {
         **mlp.keywords,
         "submodules": replace(
-            mlp.keywords["submodules"],
-            linear_fc1=FP32ReducingLayerNormColumnParallelLinear,
-            linear_fc2=FP32ReducingRowParallelLinear,
+            mlp_modules, linear_fc1=fc1, linear_fc2=FP32ReducingRowParallelLinear
         ),
     }
     return replace(
