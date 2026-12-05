@@ -147,8 +147,12 @@ def _decoder_args(ffmpeg, source):
 
 def _decode_episode(publication, path, *, ffmpeg, limit, shard_frames):
     command = _decoder_args(ffmpeg, path)
+    output = ["-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
     probe = subprocess.run(
-        command + ["-frames:v", "1", "-f", "null", "-"], capture_output=True, check=True
+        command + ["-frames:v", "1"] + output,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        check=True,
     )
     first, timebase = _FRAME.search(probe.stderr), _TIMEBASE.search(probe.stderr)
     if first is None or timebase is None:
@@ -159,7 +163,7 @@ def _decode_episode(publication, path, *, ffmpeg, limit, shard_frames):
     size = width * height * 3
     if limit is not None:
         command += ["-frames:v", str(limit)]
-    command += ["-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+    command += output
     shards = []
     ordinal = 0
     with TemporaryFile(dir=publication.stage) as logs:
