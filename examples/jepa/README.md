@@ -77,4 +77,6 @@ The default recipes use one pipeline stage and one context lane. The BF16 TP2 im
 
 The `shared_temporal_forecast_tp2*_raw_ci.yaml` presets add the five-minute active-power head to the causal TP2 scale test. Each tensor rank executes the replicated head against the same admitted prefix, and data ranks reduce the unique query population. The latent forecasting presets use dense data parallelism.
 
+For the fixed bidirectional CP2 comparison, `context_communication` selects the fused exchange. The `context_fp32_replicated` setting keeps the channel and modality embeddings and their normalization parameters in FP32. Apply the same precision setting to the dense comparator. Use the same exchange and precision settings when restoring a CP2 checkpoint.
+
 Keep the pinned control release `22e0391a7ea5d703e067f694f09c9ddc5b9c56b4` and its checkpoints for rollback. Resume the control with its original CLI. To switch to another training objective, start from a separately exported encoder and create a new run.

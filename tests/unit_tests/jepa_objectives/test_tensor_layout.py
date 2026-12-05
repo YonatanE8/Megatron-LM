@@ -127,6 +127,7 @@ def _run(
     tag,
     context_ranks=1,
     context_communication=None,
+    context_fp32_replicated=False,
     readouts_only=False,
     packed_control=False,
 ):
@@ -152,6 +153,7 @@ def _run(
         )
         description = {
             "profile": profile,
+            "context_fp32_replicated": context_fp32_replicated,
             "patch_size": 8,
             "image_size": 24,
             "features": {
@@ -305,7 +307,20 @@ def test_weight_aligned_context_communication(communication, tmp_path_dist_ckpt)
     )
 
 
-def _compare_context(root, *, packed_control, context_communication=None):
+@pytest.mark.parametrize("communication", ("a2a", "all_gather"))
+def test_weight_aligned_context_fp32_replicated(communication, tmp_path_dist_ckpt):
+    """Compare the fused exchange with FP32 replicated embedding parameters in both arms."""
+    _compare_context(
+        tmp_path_dist_ckpt / f"context-fp32-{communication}",
+        packed_control=False,
+        context_communication=communication,
+        context_fp32_replicated=True,
+    )
+
+
+def _compare_context(
+    root, *, packed_control, context_communication=None, context_fp32_replicated=False
+):
     dense = _run(
         "lejepa_temporal",
         1,
@@ -314,6 +329,7 @@ def _compare_context(root, *, packed_control, context_communication=None):
         tag="dense",
         readouts_only=True,
         packed_control=packed_control,
+        context_fp32_replicated=context_fp32_replicated,
     )
     candidate = _run(
         "lejepa_temporal",
@@ -323,12 +339,25 @@ def _compare_context(root, *, packed_control, context_communication=None):
         tag="cp2",
         context_ranks=2,
         context_communication=context_communication,
+        context_fp32_replicated=context_fp32_replicated,
         readouts_only=True,
     )
-    for i, (actual, expected) in enumerate(zip(candidate[0], dense[0], strict=True)):
-        _close(actual, expected, f"context view {i} readout")
-    _close(candidate[1], dense[1], "context projected views")
-    _close(candidate[2], dense[2], "context counted loss")
     assert candidate[3].keys() == dense[3].keys()
-    for name in sorted(dense[3]):
-        _close(candidate[3][name], dense[3][name], name)
+    rows = [
+        (f"context view {i} readout", actual, expected)
+        for i, (actual, expected) in enumerate(zip(candidate[0], dense[0], strict=True))
+    ]
+    rows.extend(
+        (
+            ("context projected views", candidate[1], dense[1]),
+            ("context counted loss", candidate[2], dense[2]),
+        )
+    )
+    rows.extend((name, candidate[3][name], dense[3][name]) for name in sorted(dense[3]))
+    failures = []
+    for name, actual, expected in rows:
+        try:
+            _close(actual, expected, name)
+        except AssertionError as exc:
+            failures.append(str(exc))
+    assert not failures, "\n".join(failures)

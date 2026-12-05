@@ -8,7 +8,7 @@ import torch
 from torch import nn
 
 from megatron.core.models.jepa.packing import SegmentedTokens, run_block
-from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.transformer_block import TransformerBlock
 
 
@@ -67,16 +67,25 @@ class TemporalPatchEmbedding(nn.Module):
         self.channel = nn.Embedding(channels, hidden)
         self.modality = nn.Embedding(modalities, hidden)
         self.norm = nn.LayerNorm(hidden)
+        self.fp32_replicated = False
+
+    def keep_replicated_gradients_in_fp32(self):
+        """Keep embeddings and normalization precise until context gradients are merged."""
+        for module in (self.channel, self.modality, self.norm):
+            for parameter in module.float().parameters():
+                mark_keep_in_fp32(parameter)
+        self.fp32_replicated = True
 
     def forward(self, view):
         """Project ordered observation slots, time geometry and channel identity."""
         dtype = self.geometry.weight.dtype
-        return self.norm(
-            self.slots(view.slots.flatten(1).to(dtype))
-            + self.geometry(view.geometry.to(dtype))
-            + self.channel(view.channel)
-            + self.modality(view.modality)
+        values = self.slots(view.slots.flatten(1).to(dtype)) + self.geometry(
+            view.geometry.to(dtype)
         )
+        channel = self.channel(view.channel)
+        values = values + (channel.to(dtype) if self.fp32_replicated else channel)
+        modality = self.modality(view.modality)
+        return self.norm(values + (modality.to(dtype) if self.fp32_replicated else modality))
 
 
 class TemporalEncoder(MegatronModule):
@@ -143,10 +152,21 @@ def prefix_attention_mask(ticks, origin, *, device):
 class TemporalPrefixEncoder(TemporalEncoder):
     """Shared-view adapter supporting mean readout or exact physical-time causality."""
 
-    def __init__(self, config, layer_spec, *, causal, batch_views=False, **kwargs):
+    def __init__(
+        self,
+        config,
+        layer_spec,
+        *,
+        causal,
+        batch_views=False,
+        context_fp32_replicated=False,
+        **kwargs,
+    ):
         super().__init__(config, layer_spec, **kwargs)
         self.causal = causal
         self.batch_views = batch_views
+        if context_fp32_replicated and self.embedding is not None:
+            self.embedding.keep_replicated_gradients_in_fp32()
         if causal and self.embedding is not None:
             self.summary = nn.Parameter(torch.empty(1, config.hidden_size))
             nn.init.trunc_normal_(self.summary, std=0.02)

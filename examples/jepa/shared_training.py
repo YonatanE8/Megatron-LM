@@ -131,6 +131,8 @@ class SharedProfile:
     distributed_stats: bool = False
     tensor_parallel: int = 1
     context_parallel: int = 1
+    context_communication: str | None = None
+    context_fp32_replicated: bool = False
     pipeline_parallel: int = 1
     pipeline_capacity: int = 257
     sequence_parallel: bool = False
@@ -228,6 +230,22 @@ class SharedProfile:
             )
         if type(self.context_parallel) is not int or self.context_parallel not in (1, 2):
             raise ValueError("context parallel accepts one or two ranks")
+        if self.context_communication is not None and (
+            self.context_parallel != 2
+            or self.context_communication not in ("p2p", "a2a", "all_gather")
+            or (self.context_communication == "a2a" and self.heads % self.context_parallel)
+        ):
+            raise ValueError("context communication requires compatible fixed CP2 attention")
+        if type(self.context_fp32_replicated) is not bool or (
+            self.context_fp32_replicated
+            and (
+                self.profile != "lejepa_temporal"
+                or self.precision != "bf16"
+                or self.tensor_parallel != 1
+                or self.pipeline_parallel != 1
+            )
+        ):
+            raise ValueError("FP32 context embeddings require the bidirectional BF16 profile")
         if self.context_parallel == 2 and (
             self.profile != "lejepa_temporal"
             or self.tensor_parallel != 1
@@ -368,6 +386,7 @@ def build_shared_encoder(
         spec,
         causal=causal,
         batch_views=shape_batching,
+        context_fp32_replicated=description.get("context_fp32_replicated", False),
         slot_dim=features["slots"] * (4 + 2 * len(registry["flags"])),
         geometry_dim=2 * len(features["period_minutes"])
         + 4
@@ -603,6 +622,8 @@ class SharedTraining(Callback):
             "patch_size": p.patch_size,
             "image_size": p.global_size,
         }
+        if p.context_fp32_replicated:
+            description["context_fp32_replicated"] = True
         if p.modality == "temporal":
             ds = self.temporal
             description["features"] = {

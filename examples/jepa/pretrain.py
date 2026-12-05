@@ -171,6 +171,8 @@ def main():
                 "fused",
             )
         )
+        if profile.context_communication is not None:
+            flags.extend(("--cp-comm-type", profile.context_communication))
     if pipelined:
         flags.extend(("--pipeline-model-parallel-size", "2"))
     sys.argv[1:] = flags
@@ -198,6 +200,10 @@ def main():
             del profile_state["cache_temporal_prefixes"]
         if not weather and not profile.reuse_single_forward:
             del profile_state["reuse_single_forward"]
+        if not weather and profile.context_communication is None:
+            del profile_state["context_communication"]
+        if not weather and not profile.context_fp32_replicated:
+            del profile_state["context_fp32_replicated"]
         if not weather and not profile.reuse_media_source:
             del profile_state["reuse_media_source"]
         if not weather and profile.view_threads == 0:
