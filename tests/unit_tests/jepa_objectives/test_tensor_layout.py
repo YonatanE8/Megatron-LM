@@ -30,6 +30,7 @@ from megatron.core.models.timeseries.encoder import EncodedViewInput, PrefixInpu
 from megatron.core.models.timeseries.regular_grid import RegularGridJEPA
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
@@ -68,10 +69,13 @@ def _inputs(profile, device):
     return tuple(views)
 
 
-def _measure_shared(profile, model, device, group):
+def _measure_shared(profile, model, device, group, *, context_group, readouts_only):
     views = _inputs(profile, device)
     outputs = model.encode_batch(views)
-    representations = tuple(output.tokens.detach().float().cpu() for output in outputs)
+    representations = tuple(
+        (output.readout if readouts_only else output.tokens).detach().float().cpu()
+        for output in outputs
+    )
     readouts = torch.stack([output.readout.float() for output in outputs])
     roles = (ViewRole.GLOBAL, ViewRole.LOCAL)
     projected = GroupedReadouts(model.projector(readouts).reshape(2, 2, 8), roles)
@@ -81,6 +85,8 @@ def _measure_shared(profile, model, device, group):
     regularization = gaussian.finalize(gaussian.statistics(projected, directions=directions))
     assert term.count.item() == 4 and regularization.view_counts.tolist() == [2, 2]
     loss = 0.98 * term.total / term.count + 0.02 * regularization.value
+    if context_group is not None:
+        loss = loss * int(context_group.rank() == 0)
     if hasattr(model, "forecast"):
         prefixes = {
             view.key.sample: result.readout
@@ -88,7 +94,14 @@ def _measure_shared(profile, model, device, group):
             if view.key.role == ViewRole.GLOBAL
         }
         queries = tuple(QueryKey(sample, 1, (0,)) for sample in prefixes)
-        loss = loss + 0.25 * model.forecast(prefixes, queries).values.float().square().mean()
+        if context_group is None:
+            prediction = model.forecast(prefixes, queries).values.float()
+            loss = loss + 0.25 * prediction.square().mean()
+        else:
+            owned = queries[context_group.rank() :: context_group.size()]
+            prediction = model.forecast(prefixes, owned).values.float()
+            assert len(prediction) == 1
+            loss = loss + 0.25 * prediction.square().sum() / len(queries)
     return representations, projected.values.detach().cpu(), loss
 
 
@@ -104,8 +117,10 @@ def _measure_weather(model, device):
     return (target.cpu(),), predicted.detach().cpu(), loss
 
 
-def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
-    Utils.initialize_model_parallel(tensor_ranks, 1)
+def _run(
+    profile, tensor_ranks, sequence_parallel, *, root, tag, context_ranks=1, readouts_only=False
+):
+    Utils.initialize_model_parallel(tensor_ranks, 1, context_parallel_size=context_ranks)
     try:
         torch.manual_seed(17)
         model_parallel_cuda_manual_seed(17)
@@ -115,7 +130,9 @@ def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
             hidden_size=64,
             num_attention_heads=4,
             tensor_model_parallel_size=tensor_ranks,
+            context_parallel_size=context_ranks,
             sequence_parallel=sequence_parallel,
+            attention_backend=AttnBackend.fused if readouts_only else AttnBackend.auto,
             params_dtype=torch.bfloat16,
             bf16=True,
             add_bias_linear=False,
@@ -134,6 +151,7 @@ def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
             },
         }
         groups = ProcessGroupCollection.use_mpu_process_groups()
+        context = groups.cp if context_ranks > 1 else None
         weather = profile == "ts_jepa_weather"
         if weather:
             model = RegularGridJEPA(config, pg_collection=groups, teacher_policy="full_window")
@@ -158,7 +176,7 @@ def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
         metadata = {"dp_cp_group": groups.dp_cp, "non_homogeneous_layers": False}
         initial = root / "initial"
         shards = model.sharded_state_dict(metadata=metadata)
-        if tensor_ranks == 1:
+        if tensor_ranks == context_ranks == 1:
             if dist.get_rank() == 0:
                 initial.mkdir(parents=True)
             dist.barrier()
@@ -169,10 +187,20 @@ def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
         representations, projected, loss = (
             _measure_weather(model, device)
             if weather
-            else _measure_shared(profile, model, device, groups.tp)
+            else _measure_shared(
+                profile,
+                model,
+                device,
+                groups.tp,
+                context_group=context,
+                readouts_only=readouts_only,
+            )
         )
         loss.backward()
         _allreduce_non_tensor_model_parallel_grads([model], config, groups.tp)
+        reported_loss = loss.detach().clone()
+        if context is not None:
+            dist.all_reduce(reported_loss, group=context)
         gradients = {}
         for name, param in model.named_parameters():
             if not param.requires_grad:
@@ -181,6 +209,8 @@ def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
             assert param.grad is not None, name
             shard = shards[name]
             value = param.grad.float()
+            if context is not None:
+                dist.all_reduce(value, group=context)
             if isinstance(shard, ShardedTensorFactory):
                 gradients[name] = replace(shard, data=value)
             else:
@@ -192,7 +222,7 @@ def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
         dist.barrier()
         dist_checkpointing.save(gradients, str(path))
         full = dist_checkpointing.load_plain_tensors(str(path))
-        return representations, projected, loss.detach().cpu(), full
+        return representations, projected, reported_loss.cpu(), full
     finally:
         Utils.destroy_model_parallel()
 
@@ -219,8 +249,12 @@ def _close(actual, expected, name):
 def test_weight_aligned_tensor_layouts(profile, tmp_path_dist_ckpt):
     root = tmp_path_dist_ckpt / profile
     dense = _run(profile, 1, False, root=root, tag="dense")
-    for sequence_parallel in (False, True):
-        candidate = _run(profile, 2, sequence_parallel, root=root, tag=f"tp-sp-{sequence_parallel}")
+    candidates = [
+        _run(profile, 2, sequence_parallel, root=root, tag=f"tp-sp-{sequence_parallel}")
+        for sequence_parallel in (False, True)
+    ]
+    # Complete every collective before assertions can send ranks down different pytest paths.
+    for candidate in candidates:
         for i, (actual, expected) in enumerate(zip(candidate[0], dense[0], strict=True)):
             _close(actual, expected, f"view {i}")
         _close(candidate[1], dense[1], "projected views")
@@ -228,3 +262,18 @@ def test_weight_aligned_tensor_layouts(profile, tmp_path_dist_ckpt):
         assert candidate[3].keys() == dense[3].keys()
         for name in sorted(dense[3]):
             _close(candidate[3][name], dense[3][name], name)
+
+
+def test_weight_aligned_context_layout(tmp_path_dist_ckpt):
+    root = tmp_path_dist_ckpt / "context"
+    dense = _run("lejepa_temporal", 1, False, root=root, tag="dense", readouts_only=True)
+    candidate = _run(
+        "lejepa_temporal", 1, False, root=root, tag="cp2", context_ranks=2, readouts_only=True
+    )
+    for i, (actual, expected) in enumerate(zip(candidate[0], dense[0], strict=True)):
+        _close(actual, expected, f"context view {i} readout")
+    _close(candidate[1], dense[1], "context projected views")
+    _close(candidate[2], dense[2], "context counted loss")
+    assert candidate[3].keys() == dense[3].keys()
+    for name in sorted(dense[3]):
+        _close(candidate[3][name], dense[3][name], name)
