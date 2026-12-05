@@ -24,7 +24,9 @@ def load_generation(root):
         k: v for k, v in load_sharded_metadata(str(path)).items() if v.key != "common_state"
     }
     loaded = dist_checkpointing.load(templates, str(path))
-    keys = set(templates) | {"iteration", "opt_param_scheduler", "optimizer"}
+    keys = set(templates) | {"iteration", "opt_param_scheduler"}
+    if "optimizer" in loaded:
+        keys.add("optimizer")
     state = {k: loaded[k] for k in keys}
     if "train_state_metadata" in loaded:
         state["train_state_metadata"] = loaded["train_state_metadata"]

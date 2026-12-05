@@ -169,6 +169,7 @@ def main():
 
     def configure(megatron_args, config):
         config.optimizer.exclude_bias_norm_from_weight_decay = video
+        config.optimizer.pipeline_local_checkpoint = pipelined
         if runner.program.heads:
             config.optimizer.conditional_head_groups = list(runner.program.heads)
         lanes = megatron_args.data_parallel_size
@@ -202,6 +203,8 @@ def main():
                 "forecast_teacher": not weather and runner.owns_teacher,
             },
         }
+        if pipelined:
+            descriptor["optimizer_layout"] = "pipeline_local_v1"
         if args.ckpt_step is not None and args.load is None:
             raise ValueError("--ckpt-step requires --load")
         chosen = bind_run(

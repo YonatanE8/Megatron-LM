@@ -169,6 +169,9 @@ class OptimizerConfig:
     conditional_head_groups: Optional[list[str]] = None
     """Private head names that require separate groups for conditional AdamW updates."""
 
+    pipeline_local_checkpoint: bool = False
+    """Persist mixed-precision optimizer group structure separately for each fixed pipeline stage."""
+
     rmsnorm_weight_decay_mult: Optional[float] = None
     """Multiplier on scheduled global weight decay for RMSNorm gamma parameters.
 
