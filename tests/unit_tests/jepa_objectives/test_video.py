@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from examples.jepa.video_views import retained_patches
-from megatron.core.models.jepa.multiview import SampleKey, ViewKey, ViewRole
+from megatron.core.models.jepa.multiview import PublicView, SampleKey, ViewKey, ViewRole
 from megatron.core.models.vision.jepa_video import JepaVideoEncoder, video_mask
 
 
@@ -70,3 +70,21 @@ def test_reference_profiles(profile, counts):
             row.append(allow)
         reference.append(row)
     assert mask.tolist() == reference
+
+    other = torch.randn_like(pixels, requires_grad=True)
+    second = tuple(reversed(retained))
+    expected = model.encode_clip(other, second)
+    views = (
+        PublicView(key, tuple((i,) for i in retained), pixels),
+        PublicView(key, tuple((i,) for i in second), other),
+    )
+    model.batch_by_shape = True
+    batched = model.encode_batch(views)
+    for a, b in zip(batched, (actual, expected), strict=True):
+        torch.testing.assert_close(a.tokens, b.tokens, atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(a.readout, b.readout, atol=1e-5, rtol=1e-4)
+    first = model.encode_batch((views[0], PublicView(key, views[1].token_ids, other + 3)))[0]
+    torch.testing.assert_close(first.readout, batched[0].readout, atol=0, rtol=0)
+    g1 = torch.autograd.grad(batched[0].readout[:2].square().sum(), (pixels, other))
+    torch.testing.assert_close(g1[0], gradient, atol=1e-5, rtol=1e-4)
+    assert not g1[1].count_nonzero()

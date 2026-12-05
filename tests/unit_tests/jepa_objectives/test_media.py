@@ -50,6 +50,12 @@ def test_release_round_trip(tmp_path):
     labels = json.loads((clips.parent / "labels.json").read_text())
     assert labels["source_manifest_sha256"] == digest(clips)
     assert len(labels["labels"]) == 32
+    counts = []
+    for dataset in video:
+        keys = (dataset.key(i) for i in range(len(dataset)))
+        split_labels = [labels["labels"][f"{ep}/{ordinal}"] for ep, ordinal in keys]
+        counts.append(np.bincount(split_labels, minlength=2).tolist())
+    assert counts == [[3, 17], [0, 6], [3, 3]]
     (episode, origin), frames, pts = video[-1][0]
     assert origin == 416 and len(pts) == len(frames) == 16
     assert labels["labels"][f"{episode}/{origin}"] == int(frames.mean() >= 128)
