@@ -5,6 +5,7 @@ import argparse
 import json
 import pickle
 import shutil
+from copy import deepcopy
 from pathlib import Path
 
 from examples.jepa.checkpoint import bind_run
@@ -29,16 +30,22 @@ def verify(source, output):
     failures = {}
     for kind, reason in (
         ("tracker", "invalid checkpoint iteration"),
+        ("cursor", "disagrees with iteration"),
         ("shard", "truncated checkpoint"),
         ("bn", "BatchNorm state"),
         ("recipe", "incompatible objective"),
+        ("normalizer", "incompatible objective"),
+        ("layout", "incompatible objective"),
     ):
         trial = output / kind
         shutil.copytree(source, trial)
         terminal = trial / terminal_name
-        descriptor = original
+        descriptor = deepcopy(original)
         if kind == "tracker":
             (trial / tracker).write_text("torn\n")
+        elif kind == "cursor":
+            shutil.copy2(terminal / "train_state.pt", trial / "latest_train_state.pt")
+            (trial / tracker).write_text(f"{final_step + 1}\n")
         elif kind == "shard":
             next(terminal.glob("*.distcp")).write_bytes(b"")
         elif kind == "bn":
@@ -48,8 +55,12 @@ def verify(source, output):
             del metadata.state_dict_metadata["projector.1.running_mean"]
             with path.open("wb") as stream:
                 pickle.dump(metadata, stream)
+        elif kind == "recipe":
+            descriptor["objective_sha256"] = "0" * 64
+        elif kind == "normalizer":
+            descriptor["backbone"]["features"]["normalizer"]["0"]["mean"] += 1
         else:
-            descriptor = {**original, "objective_sha256": "0" * 64}
+            descriptor["topology"]["tp"] *= 2
         destination = output / f"rejected-{kind}"
         try:
             bind_run(destination, descriptor, load=trial, require_teacher=False)

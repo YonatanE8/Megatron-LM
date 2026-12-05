@@ -5,9 +5,11 @@ import argparse
 import importlib.util
 import json
 import sys
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -34,6 +36,20 @@ def measure(name, actual, expected, output):
         actual, expected, atol=1e-5, rtol=1e-4, msg=lambda text: f"{name}: {text}"
     )
     output[name] = error
+
+
+@contextmanager
+def observe_attention(records):
+    """Capture actual Q/K/V and masks at the boundary of the reference and candidate kernel."""
+    sdpa = F.scaled_dot_product_attention
+
+    def observed(query, key, value, *args, **kwargs):
+        mask = kwargs.get("attn_mask", args[0] if args else None)
+        records.append((query.detach(), key.detach(), value.detach(), mask))
+        return sdpa(query, key, value, *args, **kwargs)
+
+    with patch.object(F, "scaled_dot_product_attention", observed):
+        yield
 
 
 def compare_sigreg(refs, result):
@@ -118,6 +134,7 @@ def compare_video(refs, profile, result):
     source_values = values.detach().clone().requires_grad_()
     retained = (0, 3, 8, 10, 12, 15)
     ids = torch.tensor(retained)[None]
+    source_layers, source_attention = [], []
     if profile == "v1":
         upstream = load_source("video_v1_source", refs / "video_v1/module.py")
         source = upstream.VisionTransformer(
@@ -134,12 +151,15 @@ def compare_video(refs, profile, result):
         )
         map_video(source, model, profile)
         raw = source.patch_embed(source_values.transpose(0, 1)[None])
-        hidden = torch.cat((source.cls_token, raw[:, retained]), dim=1)
+        projected = raw[:, retained]
+        hidden = torch.cat((source.cls_token, projected), dim=1)
         mask = upstream.build_block_causal_mask(frames, 2, 2, token_ids=ids)
-        for block in source.blocks:
-            hidden = block(
-                hidden, T=frames, H_patches=2, W_patches=2, token_ids=ids, attn_mask=mask
-            )
+        with observe_attention(source_attention):
+            for block in source.blocks:
+                hidden = block(
+                    hidden, T=frames, H_patches=2, W_patches=2, token_ids=ids, attn_mask=mask
+                )
+                source_layers.append(hidden.detach())
         reference = source.norm(hidden)[0]
         expected_tokens, expected_readout = reference[1:], reference[0]
     else:
@@ -155,11 +175,38 @@ def compare_video(refs, profile, result):
         )
         mask = source.build_mask(frame_ids, readout, window=2)
         rope = source.blocks[0].attn.rope_tables(position)
-        for block in source.blocks:
-            tokens = block(tokens, rope, mask)
+        with observe_attention(source_attention):
+            for block in source.blocks:
+                tokens = block(tokens, rope, mask)
+                source_layers.append(tokens.detach())
         reference = source.norm(tokens)[0]
         expected_tokens, expected_readout = reference[:-1], reference[-1]
-    actual = model.encode_clip(values, retained)
+    candidate_layers, candidate_attention, candidate_patch = [], [], []
+    with ExitStack() as stack:
+        stack.enter_context(observe_attention(candidate_attention))
+        stack.enter_context(
+            model.patch.register_forward_hook(
+                lambda _layer, _args, output: candidate_patch.append(output.detach())
+            )
+        )
+        for block in model.blocks:
+            stack.enter_context(
+                block.register_forward_hook(
+                    lambda _layer, _args, output: candidate_layers.append(output.detach())
+                )
+            )
+        actual = model.encode_clip(values, retained)
+    measure(f"video_{profile}_patch_embedding", candidate_patch[0], projected, result)
+    assert len(candidate_layers) == len(candidate_attention) == depth
+    for i, (ours, reference) in enumerate(zip(candidate_layers, source_layers, strict=True)):
+        measure(f"video_{profile}_block_{i}", ours, reference, result)
+    for i, (ours, reference) in enumerate(zip(candidate_attention, source_attention, strict=True)):
+        for name, actual_tensor, source_tensor in zip(
+            ("q", "k", "v"), ours[:3], reference[:3], strict=True
+        ):
+            measure(f"video_{profile}_block_{i}_{name}", actual_tensor, source_tensor, result)
+        assert torch.equal(ours[3], reference[3])
+    result[f"video_{profile}_exact_masks"] = True
     measure(f"video_{profile}_patch_tokens", actual.tokens, expected_tokens, result)
     measure(f"video_{profile}_readout", actual.readout, expected_readout, result)
     gradient = torch.randn_like(expected_readout)
