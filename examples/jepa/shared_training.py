@@ -282,9 +282,9 @@ def build_shared_encoder(
         grid = description["image_size"] // patch
         spec = get_vit_layer_with_transformer_engine_spec()
         if config.tensor_model_parallel_size > 1:
-            from megatron.core.models.jepa.parallel_te import with_fp32_row_reduction
+            from megatron.core.models.jepa.parallel_te import with_fp32_tensor_reductions
 
-            spec = with_fp32_row_reduction(spec)
+            spec = with_fp32_tensor_reductions(spec)
         if config.sequence_parallel:
             attention = spec.submodules.self_attention
             spec = replace(
@@ -317,9 +317,9 @@ def build_shared_encoder(
         raise ValueError("unknown shared encoder profile")
     spec = get_bert_layer_with_transformer_engine_spec()
     if config.tensor_model_parallel_size > 1:
-        from megatron.core.models.jepa.parallel_te import with_fp32_row_reduction
+        from megatron.core.models.jepa.parallel_te import with_fp32_tensor_reductions
 
-        spec = with_fp32_row_reduction(spec)
+        spec = with_fp32_tensor_reductions(spec)
     causal = mode != "lejepa_temporal"
     if causal:
         attention = spec.submodules.self_attention

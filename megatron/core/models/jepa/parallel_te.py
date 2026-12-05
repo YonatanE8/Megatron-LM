@@ -1,13 +1,18 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""Transformer Engine layer specs with FP32 tensor-parallel row reductions."""
+"""Transformer Engine layer specs with FP32 tensor-parallel reductions."""
 
 from dataclasses import replace
 from functools import partial
 
 from torch.nn import functional as F
 
-from megatron.core.extensions.transformer_engine import TERowParallelLinear
+from megatron.core.extensions.transformer_engine import (
+    TELayerNormColumnParallelLinear,
+    TERowParallelLinear,
+)
 from megatron.core.tensor_parallel.mappings import (
+    copy_to_tensor_model_parallel_region,
+    gather_from_sequence_parallel_region,
     reduce_from_tensor_model_parallel_region,
     reduce_scatter_to_sequence_parallel_region,
 )
@@ -28,18 +33,61 @@ class FP32ReducingRowParallelLinear(TERowParallelLinear):
         return self._bi_finish_bias(output.to(inputs.dtype), bias)
 
 
-def with_fp32_row_reduction(spec):
+class FP32ReducingLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
+    """Accumulate each input's complete gradient before the BF16 cast."""
+
+    def forward(self, inputs):
+        dtype = self.layer_norm_weight.dtype
+        width = (inputs.size(-1),)
+        gamma = self.layer_norm_weight.float()
+        if self.config.layernorm_zero_centered_gamma:
+            gamma = gamma + 1
+        if self.config.normalization == "RMSNorm":
+            norm = F.rms_norm(inputs.float(), width, gamma, self.config.layernorm_epsilon)
+        else:
+            norm = F.layer_norm(
+                inputs.float(),
+                width,
+                gamma,
+                self.layer_norm_bias.float(),
+                self.config.layernorm_epsilon,
+            )
+        norm = norm.to(dtype).float()
+        if self.config.sequence_parallel:
+            norm = gather_from_sequence_parallel_region(norm, group=self._tp_group)
+        else:
+            norm = copy_to_tensor_model_parallel_region(norm, group=self._tp_group)
+        bias = self.bias if self.use_bias else None
+        if self.te_return_bias:
+            return F.linear(norm, self.weight.float()).to(dtype), bias
+        return (
+            F.linear(norm, self.weight.float(), bias.float() if bias is not None else None).to(
+                dtype
+            ),
+            None,
+        )
+
+
+def with_fp32_tensor_reductions(spec):
     """Keep dense-compatible parameter names and shard only the reduction arithmetic."""
     layer = spec.submodules
     attention = layer.self_attention
     attention = replace(
         attention,
-        submodules=replace(attention.submodules, linear_proj=FP32ReducingRowParallelLinear),
+        submodules=replace(
+            attention.submodules,
+            linear_qkv=FP32ReducingLayerNormColumnParallelLinear,
+            linear_proj=FP32ReducingRowParallelLinear,
+        ),
     )
     mlp = layer.mlp
     options = {
         **mlp.keywords,
-        "submodules": replace(mlp.keywords["submodules"], linear_fc2=FP32ReducingRowParallelLinear),
+        "submodules": replace(
+            mlp.keywords["submodules"],
+            linear_fc1=FP32ReducingLayerNormColumnParallelLinear,
+            linear_fc2=FP32ReducingRowParallelLinear,
+        ),
     }
     return replace(
         spec,
