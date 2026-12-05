@@ -276,6 +276,10 @@ def build_shared_encoder(
     if mode == "lejepa_image":
         grid = description["image_size"] // patch
         spec = get_vit_layer_with_transformer_engine_spec()
+        if config.tensor_model_parallel_size > 1:
+            from megatron.core.models.jepa.parallel_te import with_fp32_row_reduction
+
+            spec = with_fp32_row_reduction(spec)
         if config.sequence_parallel:
             attention = spec.submodules.self_attention
             spec = replace(
@@ -307,6 +311,10 @@ def build_shared_encoder(
     if mode not in ("lejepa_temporal", "levjepa_temporal", "shared_temporal_forecast"):
         raise ValueError("unknown shared encoder profile")
     spec = get_bert_layer_with_transformer_engine_spec()
+    if config.tensor_model_parallel_size > 1:
+        from megatron.core.models.jepa.parallel_te import with_fp32_row_reduction
+
+        spec = with_fp32_row_reduction(spec)
     causal = mode != "lejepa_temporal"
     if causal:
         attention = spec.submodules.self_attention

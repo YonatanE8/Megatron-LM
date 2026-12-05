@@ -232,7 +232,8 @@ def _close(actual, expected, name):
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02, msg=lambda m: f"{name}: {m}")
     norm = expected.norm().item()
     if norm >= 1e-2:
-        assert (actual - expected).norm().item() / norm <= 0.03, name
+        error = (actual - expected).norm().item() / norm
+        assert error <= 0.03, f"{name}: relative L2 error {error:.8g} exceeds 0.03"
 
 
 @pytest.mark.parametrize(
@@ -254,14 +255,23 @@ def test_weight_aligned_tensor_layouts(profile, tmp_path_dist_ckpt):
         for sequence_parallel in (False, True)
     ]
     # Complete every collective before assertions can send ranks down different pytest paths.
-    for candidate in candidates:
-        for i, (actual, expected) in enumerate(zip(candidate[0], dense[0], strict=True)):
-            _close(actual, expected, f"view {i}")
-        _close(candidate[1], dense[1], "projected views")
-        _close(candidate[2], dense[2], "objective")
+    failures = []
+    for sequence_parallel, candidate in zip((False, True), candidates, strict=True):
         assert candidate[3].keys() == dense[3].keys()
-        for name in sorted(dense[3]):
-            _close(candidate[3][name], dense[3][name], name)
+        rows = [
+            (f"view {i}", actual, expected)
+            for i, (actual, expected) in enumerate(zip(candidate[0], dense[0], strict=True))
+        ]
+        rows.extend(
+            (("projected views", candidate[1], dense[1]), ("objective", candidate[2], dense[2]))
+        )
+        rows.extend((name, candidate[3][name], dense[3][name]) for name in sorted(dense[3]))
+        for name, actual, expected in rows:
+            try:
+                _close(actual, expected, f"SP={sequence_parallel} {name}")
+            except AssertionError as exc:
+                failures.append(str(exc))
+    assert not failures, "\n".join(sorted(failures))
 
 
 def test_weight_aligned_context_layout(tmp_path_dist_ckpt):
