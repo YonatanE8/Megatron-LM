@@ -1,0 +1,916 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Dense shared online views under the normal Megatron optimizer."""
+
+import hashlib
+import json
+import math
+from dataclasses import dataclass, replace
+
+import torch
+import torch.distributed as dist
+from torch import nn
+
+from examples.jepa.image_views import image_views
+from examples.jepa.media import ClipDataset, ImageDataset
+from examples.jepa.projector import project_global
+from examples.jepa.step import CountedStep, ReadoutReplay, reduce_additive, reduce_statistics
+from examples.jepa.targets import ScalarTarget, latent_interval, scalar_supervision
+from examples.jepa.temporal_views import temporal_views
+from examples.jepa.video_views import video_views
+from examples.timeseries.data import TemporalDataset, digest
+from megatron.core.models.bert.bert_layer_specs import get_bert_layer_with_transformer_engine_spec
+from megatron.core.models.jepa.forecast import OriginForecastHead, detached_encoding
+from megatron.core.models.jepa.learner import EvaluationAverage, build_learner
+from megatron.core.models.jepa.model import copy_ema_state
+from megatron.core.models.jepa.multiview import (
+    GroupedReadouts,
+    PublicView,
+    PublicViews,
+    SampleKey,
+    ViewKey,
+    ViewRole,
+)
+from megatron.core.models.jepa.objectives import (
+    AdapterCapabilities,
+    HeadSpec,
+    Reduction,
+    TargetSource,
+    TargetSpec,
+    TensorSpec,
+    compile_objectives,
+)
+from megatron.core.models.jepa.statistics import sample_directions, statistic_definitions
+from megatron.core.models.jepa.terms import additive_definitions
+from megatron.core.models.timeseries.encoder import (
+    EncodedViewInput,
+    PrefixInput,
+    TemporalPrefixEncoder,
+)
+from megatron.core.models.vision.jepa_image import JepaImageEncoder
+from megatron.core.models.vision.jepa_video import JepaVideoEncoder
+from megatron.core.models.vision.vit_layer_specs import get_vit_layer_with_transformer_engine_spec
+from megatron.core.rerun_state_machine import RerunDataIterator
+from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
+from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.module import mark_keep_in_fp32
+from megatron.core.utils import unwrap_model
+from megatron.temporal_data.features import materialize
+from megatron.temporal_data.patches import PatchPolicy, index_patches
+from megatron.temporal_data.schema import TemporalBatch
+from megatron.temporal_data.views import prefix_visibility
+from megatron.training.callbacks import Callback
+
+MINUTE = 60_000_000
+
+
+@dataclass(frozen=True)
+class SharedProfile:
+    """Resolved dense image, clip or temporal training settings."""
+
+    version: int
+    profile: str
+    layers: int
+    width: int
+    heads: int
+    global_batch: int
+    micro_batch: int
+    seed: int
+    lr: float
+    decay: float
+    precision: str
+    projection_width: int
+    projection_hidden: int
+    epochs: int | None = None
+    updates: int | None = None
+    patch_size: int = 16
+    global_size: int = 224
+    local_size: int = 96
+    frames: int = 16
+    stride: int = 1
+    prefix_limit: int | None = None
+    shape_batching: bool = False
+    distributed_stats: bool = False
+    num_projections: int = 1024
+    replay_bytes: int = 32 * 1024**2
+    terms: tuple | list | None = None
+    latent_source: str = "ema_target"
+
+    def __post_init__(self):
+        if (
+            type(self.version) is not int
+            or self.version != 2
+            or self.profile
+            not in (
+                "lejepa_image",
+                "levjepa_video_v1",
+                "levjepa_video_v2",
+                "lejepa_temporal",
+                "levjepa_temporal",
+                "shared_temporal_forecast",
+            )
+        ):
+            raise ValueError("unsupported shared objective profile")
+        if (self.epochs is None) == (self.updates is None):
+            raise ValueError("choose exactly one epoch or successful-update budget")
+        fields = (
+            self.layers,
+            self.width,
+            self.heads,
+            self.global_batch,
+            self.micro_batch,
+            self.projection_width,
+            self.projection_hidden,
+            self.epochs or self.updates,
+            self.patch_size,
+            self.frames,
+            self.stride,
+            self.num_projections,
+            self.replay_bytes,
+        )
+        if any(type(n) is not int or n < 1 for n in fields) or self.width % self.heads:
+            raise ValueError("invalid shared model geometry or execution budget")
+        if self.precision not in ("fp32", "bf16") or not math.isfinite(self.lr) or self.lr <= 0:
+            raise ValueError("invalid shared precision or learning rate")
+        if self.latent_source not in ("ema_target", "online_detached"):
+            raise ValueError("unsupported future latent source")
+        if self.modality != "temporal" and (
+            self.global_size % self.patch_size or self.local_size % self.patch_size
+        ):
+            raise ValueError("crop size must divide evenly into patches")
+
+    @property
+    def modality(self):
+        if self.profile == "lejepa_image":
+            return "image"
+        if self.profile.startswith("levjepa_video_"):
+            return "video"
+        return "temporal"
+
+
+def _projector(profile):
+    module = nn.Sequential(
+        nn.Linear(profile.width, profile.projection_hidden),
+        nn.BatchNorm1d(profile.projection_hidden),
+        nn.GELU(),
+        nn.Linear(profile.projection_hidden, profile.projection_width),
+    )
+    for tensor in (*module.parameters(), *module.buffers()):
+        if tensor.is_floating_point():
+            mark_keep_in_fp32(tensor)
+    return module
+
+
+def build_shared_encoder(description, config, pg_collection, *, shape_batching=False):
+    """Rebuild a shared backbone from an explicit versioned geometry."""
+    mode = description["profile"]
+    patch = description["patch_size"]
+    if mode == "lejepa_image":
+        grid = description["image_size"] // patch
+        return JepaImageEncoder(
+            config,
+            get_vit_layer_with_transformer_engine_spec(),
+            patch_size=patch,
+            base_grid=(grid, grid),
+            pg_collection=pg_collection,
+            batch_by_shape=shape_batching,
+        )
+    if mode in ("levjepa_video_v1", "levjepa_video_v2"):
+        return JepaVideoEncoder(
+            config, profile=mode[-2:], patch_size=patch, pg_collection=pg_collection
+        )
+    if mode not in ("lejepa_temporal", "levjepa_temporal", "shared_temporal_forecast"):
+        raise ValueError("unknown shared encoder profile")
+    spec = get_bert_layer_with_transformer_engine_spec()
+    causal = mode != "lejepa_temporal"
+    if causal:
+        attention = spec.submodules.self_attention
+        spec = replace(
+            spec,
+            submodules=replace(
+                spec.submodules,
+                self_attention=replace(
+                    attention, params={**attention.params, "attn_mask_type": AttnMaskType.arbitrary}
+                ),
+            ),
+        )
+    features = description["features"]
+    registry, normalizer = features["registry"], features["normalizer"]
+    return TemporalPrefixEncoder(
+        config,
+        spec,
+        causal=causal,
+        slot_dim=features["slots"] * (4 + 2 * len(registry["flags"])),
+        geometry_dim=2 * len(features["period_minutes"])
+        + 4
+        + int(any("fallback_scale" in v for v in normalizer.values())),
+        channels=len(registry["channels"]),
+        modalities=len({c["modality_id"] for c in registry["channels"]}),
+        pg_collection=pg_collection,
+    )
+
+
+class SharedTraining(Callback):
+    """Own compact replay preflight, sample clocks and dense reader admission."""
+
+    def __init__(self, manifest, profile):
+        self.manifest, self.profile = manifest, profile
+        self.source_version = digest(manifest)
+        self.sources = {}
+        self._pending_bn = None
+        self.audit_dir = None
+        self.failures = 0
+        p = profile
+        if p.modality == "image":
+            self.roles = (ViewRole.GLOBAL,) * 2 + (ViewRole.LOCAL,) * 6
+            self.sources = {
+                split: ImageDataset(manifest, split) for split in ("train", "validation")
+            }
+        elif p.modality == "video":
+            locals_ = 10 if p.profile.endswith("v1") else 4
+            self.roles = (ViewRole.GLOBAL,) + (ViewRole.LOCAL,) * locals_
+            self.sources = {
+                split: ClipDataset(
+                    manifest,
+                    split,
+                    frames=p.frames,
+                    stride=p.stride,
+                    start_step=p.frames if p.prefix_limit else 1,
+                )
+                for split in ("train", "validation")
+            }
+        else:
+            self.temporal = TemporalDataset(manifest, lazy_records=True)
+            global_views = 2 if p.profile == "lejepa_temporal" else 1
+            self.roles = (ViewRole.GLOBAL,) * global_views + (ViewRole.LOCAL,) * 2
+            self.sources = {
+                split: [
+                    i for i, window in enumerate(self.temporal.windows) if window.split == split
+                ]
+                for split in ("train", "validation")
+            }
+            self.patches = PatchPolicy({c: 4 * MINUTE for c in self.temporal.channels}, 4, 256)
+        self.size = min(len(self.sources["train"]), p.prefix_limit or len(self.sources["train"]))
+        if self.size < 1 or not len(self.sources["validation"]):
+            raise ValueError("shared training requires owned training and validation inputs")
+        self.epoch_attempts = (
+            math.ceil(self.size / p.global_batch) if p.epochs or p.prefix_limit else 1000
+        )
+        self.attempts = p.epochs * self.epoch_attempts if p.epochs else p.updates * 101
+        self.program = self._program()
+        self.auxiliary = tuple(t for t in self.program.terms if t.spec.head is not None)
+        self.coupled = tuple(t for t in self.program.terms if t.spec.head is None)
+        self.targets_needed = {t.spec.target for t in self.auxiliary}
+        self.owns_teacher = any(t.target.source == TargetSource.EMA for t in self.auxiliary)
+
+    def _program(self):
+        p = self.profile
+        kind, agreement, gaussian = "global_to_all_mse", 1.0, 0.02
+        if p.profile.startswith("lejepa_"):
+            kind, agreement = "global_center_mse", 0.98
+        if p.profile.endswith("v2"):
+            kind, gaussian = "global_to_locals_mse", 0.06
+        terms = (
+            p.terms
+            if p.terms is not None
+            else [
+                {
+                    "name": "agreement",
+                    "kind": kind,
+                    "version": 1,
+                    "input": "projected_views",
+                    "weight": agreement,
+                },
+                {
+                    "name": "gaussian",
+                    "kind": "sigreg_n",
+                    "version": 1,
+                    "input": "projected_views",
+                    "weight": gaussian,
+                    "min_support": 2,
+                },
+            ]
+        )
+        outputs = {"projected_views": TensorSpec("projected", (p.projection_width,), "1")}
+        heads, targets = {}, {}
+        if p.modality == "temporal":
+            outputs["prefix_readout"] = TensorSpec("latent", (p.width,), "1")
+            power = TensorSpec("scalar", (1,), "kW")
+            future = TensorSpec("latent", (p.width,), "1")
+            heads = {
+                "power_5m": HeadSpec("prefix_readout", power),
+                "state_5m": HeadSpec("prefix_readout", future),
+            }
+            targets = {
+                "raw_power_5m": TargetSpec(power, TargetSource.RAW),
+                "ema_future_cell_5m": TargetSpec(future, TargetSource(p.latent_source)),
+            }
+            if p.profile == "shared_temporal_forecast" and p.terms is None:
+                terms += [
+                    {
+                        "name": "forecast_power",
+                        "kind": "raw_mse",
+                        "version": 1,
+                        "input": "prefix_readout",
+                        "head": "power_5m",
+                        "target": "raw_power_5m",
+                        "weight": 0.5,
+                    },
+                    {
+                        "name": "forecast_state",
+                        "kind": "latent_mae",
+                        "version": 1,
+                        "input": "prefix_readout",
+                        "head": "state_5m",
+                        "target": "ema_future_cell_5m",
+                        "weight": 0.25,
+                    },
+                ]
+        return compile_objectives(
+            {
+                "version": 2,
+                "profile": p.profile,
+                "terms": terms,
+                "model": {"projector_width": p.projection_width, "directions": p.num_projections},
+            },
+            adapter_capabilities=AdapterCapabilities(p.modality, outputs, heads, targets),
+            factories={**additive_definitions(), **statistic_definitions()},
+        )
+
+    def backbone(self):
+        """Serialize only the geometry and normalization needed to rebuild the encoder."""
+        p = self.profile
+        description = {
+            "profile": p.profile,
+            "patch_size": p.patch_size,
+            "image_size": p.global_size,
+        }
+        if p.modality == "temporal":
+            ds = self.temporal
+            description["features"] = {
+                "registry": ds.registry,
+                "normalizer": ds.normalizer,
+                "cell_minutes": 4,
+                "slots": 4,
+                "period_minutes": [1, 4, 16, 64],
+            }
+        return description
+
+    def model_provider(self, *, config, pg_collection, **_):
+        p = self.profile
+
+        def online():
+            return build_shared_encoder(
+                self.backbone(), config, pg_collection, shape_batching=p.shape_batching
+            )
+
+        average = {
+            "levjepa_video_v1": EvaluationAverage(0.9999, 32),
+            "levjepa_video_v2": EvaluationAverage(0.9998),
+        }.get(p.profile)
+        learner = build_learner(
+            config,
+            self.program,
+            encoder_factory=online,
+            pg_collection=pg_collection,
+            roles=self.roles,
+            projector_factory=lambda: _projector(p),
+            projection_width=p.projection_width,
+            readout_width=p.width,
+            head_factories={
+                "power_5m": lambda: OriginForecastHead(
+                    p.width,
+                    channels=(0,),
+                    embedding_width=8,
+                    horizon_unit=MINUTE,
+                    output_shape=(1,),
+                ),
+                "state_5m": lambda: OriginForecastHead(
+                    p.width,
+                    channels=(0,),
+                    embedding_width=8,
+                    horizon_unit=MINUTE,
+                    output_shape=(p.width,),
+                ),
+            },
+            evaluation_average=average,
+        )
+        if self.owns_teacher:
+            learner.forecast_ema = online().requires_grad_(False).eval()
+            for tensor in (*learner.forecast_ema.parameters(), *learner.forecast_ema.buffers()):
+                if tensor.is_floating_point():
+                    mark_keep_in_fp32(tensor)
+        learner.register_buffer("accepted_updates", torch.tensor(0, dtype=torch.int64))
+        learner.register_buffer("unproductive_steps", torch.tensor(0, dtype=torch.int64))
+        return learner
+
+    def on_data_init_start(self, context):
+        self.model = unwrap_model(context.model[0])
+        self.group = self.model.pg_collection.dp
+        self.device = next(self.model.parameters()).device
+        self.model.initialize_from_online()
+        if self.owns_teacher and int(self.model.accepted_updates) == 0:
+            copy_ema_state(self.model.online, self.model.forecast_ema, 0)
+        if self.auxiliary:
+            optimizer = context.optimizer.optimizer
+            self._inactive_params = set()
+
+            def skip_inactive(_optimizer, _args, _kwargs):
+                for parameter in self._inactive_params:
+                    parameter.grad = None
+
+            self._optimizer_hook = optimizer.register_step_pre_hook(skip_inactive)
+
+    def _lr(self, attempt, accepted):
+        p = self.profile
+        if p.profile == "lejepa_image":
+            warm = 10 * self.epoch_attempts
+            if attempt < warm:
+                return p.lr * attempt / warm
+            fraction = (attempt - warm) / max(1, self.attempts - warm)
+            return 5e-7 + (p.lr - 5e-7) * (1 + math.cos(math.pi * fraction)) / 2
+        if p.profile.endswith("v1"):
+            return p.lr * (0.25 + 0.75 * min(1, accepted / 1200))
+        if p.profile.endswith("v2"):
+            if accepted < 5000:
+                return p.lr * (0.25 + 0.75 * accepted / 5000)
+            decay_start = p.updates * 0.9
+            return p.lr * (
+                1 - math.sqrt(max(0, (accepted - decay_start) / (p.updates - decay_start)))
+            )
+        return p.lr
+
+    def on_train_step_start(self, context):
+        lr = self._lr(context.train_state.iteration, int(self.model.accepted_updates))
+        for group in context.optimizer.param_groups:
+            group["lr"] = lr
+
+    def on_train_step_end(self, context):
+        if context.skipped_iter:
+            if self._pending_bn is not None:
+                for name, buffer in self.model.projector.named_buffers():
+                    buffer.copy_(self._pending_bn[name])
+            self.model.unproductive_steps.add_(1)
+            if self.model.unproductive_steps.item() >= 100:
+                raise RuntimeError(
+                    "shared profile stalled at 100 consecutive unsupported/overflowed attempts"
+                )
+        else:
+            self.model.accepted_updates.add_(1)
+            self.model.unproductive_steps.zero_()
+            self.model.update_after_success()
+            if self.owns_teacher:
+                copy_ema_state(self.model.online, self.model.forecast_ema, 0.99)
+        self._pending_bn = None
+        if self.audit_dir is not None:
+            path = self.audit_dir / f"rank-{self.group.rank()}.jsonl"
+            with path.open("a") as stream:
+                stream.write(json.dumps({**self._trace, "skipped": context.skipped_iter}) + "\n")
+
+    def _sample(self, split, i, epoch, draw):
+        p, source = self.profile, self.sources[split]
+        if p.modality == "image":
+            key, image, _ = source[i]
+            sample = SampleKey("images", source.version, split, key, key, key, 0, 1, 1, draw)
+            views = image_views(
+                image,
+                sample,
+                seed=p.seed,
+                epoch=epoch,
+                global_size=p.global_size,
+                local_size=p.local_size,
+                patch_size=p.patch_size,
+            )
+        elif p.modality == "video":
+            (episode, start), frames, _ = source[i]
+            stop = start + (p.frames - 1) * p.stride + 1
+            sample = SampleKey(
+                "video",
+                source.version,
+                split,
+                episode,
+                episode,
+                str(start),
+                start,
+                stop,
+                stop - 1,
+                draw,
+            )
+            views = video_views(
+                frames,
+                sample,
+                profile=p.profile[-2:],
+                seed=p.seed,
+                epoch=epoch,
+                global_size=p.global_size,
+                local_size=p.local_size,
+                local_views=len(self.roles) - 1,
+                patch_size=p.patch_size,
+            )
+        else:
+            ds = self.temporal
+            batch = ds[source[i]]
+            sample = SampleKey.from_temporal_window(batch.window, self.source_version, draw=draw)
+            public = temporal_views(
+                batch,
+                sample,
+                ds.channels,
+                ds.normalizer,
+                self.patches,
+                [MINUTE, 4 * MINUTE, 16 * MINUTE, 64 * MINUTE],
+                seed=p.seed,
+                epoch=epoch,
+                global_keep=(0.8, 0.8) if p.profile == "lejepa_temporal" else (1,),
+                local_keep=(0.5, 0.5),
+                causal=p.profile != "lejepa_temporal",
+                future=((5 * MINUTE, 0),) if self.auxiliary else (),
+                device=self.device,
+            )
+            return sample, public.views, public.queries
+        return (
+            sample,
+            tuple(replace(view, payload=view.payload.to(self.device)) for view in views),
+            (),
+        )
+
+    def _microbatch(self, split, indices, epoch, draw_start):
+        samples, views, queries = [], [], []
+        for i, draw in indices:
+            sample, group, grid = self._sample(split, i, epoch, draw_start + draw)
+            samples.append(sample)
+            views.extend(group)
+            queries.extend(grid)
+        return PublicViews(tuple(samples), tuple(views), tuple(queries))
+
+    def _targets(self, batch, split):
+        if not self.auxiliary:
+            return {}
+        ds = self.temporal
+        cutoff = ds.splits["intervals"][split][1]
+        channel = ds.channels[0]
+        scale = ds.normalizer["0"]
+        raw_spec = ScalarTarget(0, 0, channel.unit, scale["mean"], scale["scale"])
+        by_window = {ds.windows[i].window_id: i for i in self.sources[split]}
+        observed_prefix = {
+            view.key.sample for view in batch.views if view.key.ordinal == 0 and view.valid
+        }
+        records = {}
+        for query in batch.queries:
+            if query.sample not in observed_prefix:
+                continue
+            index = by_window[query.sample.window]
+            interval = latent_interval(query, duration=4 * MINUTE, split_end=cutoff)
+            requested = query.sample.origin + query.horizon
+            stop = query.sample.stop
+            if "raw_power_5m" in self.targets_needed and requested < cutoff:
+                stop = max(stop, requested + 1)
+            if "ema_future_cell_5m" in self.targets_needed and interval is not None:
+                stop = max(stop, interval[1])
+            evidence = ds.read_window(index, evidence_end_us=stop)
+            raw = (
+                scalar_supervision(query, evidence.events, raw_spec, split_end=cutoff)
+                if "raw_power_5m" in self.targets_needed
+                else None
+            )
+            target = None
+            if "ema_future_cell_5m" in self.targets_needed and interval is not None:
+                lo, hi = interval
+                events = evidence.events
+                keep = (
+                    (events.event_time_us >= lo)
+                    & (events.event_time_us < hi)
+                    & (events.channel_id == 0)
+                    & events.observed
+                    & events.available_time_known
+                    & (events.available_time_us < cutoff)
+                )
+                if keep.any():
+                    window = replace(evidence.window, a_us=lo, b_us=hi, origin_us=hi)
+                    selected = TemporalBatch(window, events.select(keep))
+                    patches = index_patches(selected.events, window, self.patches)
+                    features = materialize(
+                        selected,
+                        patches,
+                        ds.channels,
+                        ds.normalizer,
+                        self.patches,
+                        [MINUTE, 4 * MINUTE, 16 * MINUTE, 64 * MINUTE],
+                        history_gaps=False,
+                    )
+                    ticks = tuple(
+                        map(int, prefix_visibility(patches, selected.events, ds.channels))
+                    )
+                    target = PublicView(
+                        ViewKey(query.sample, 0, ViewRole.GLOBAL, "target_only"),
+                        tuple(tuple(map(int, row)) for row in patches.keys),
+                        PrefixInput(
+                            EncodedViewInput.from_numpy(features, self.device), ticks, cutoff
+                        ),
+                    )
+            records[query] = (raw, target)
+        return records
+
+    def _aux_losses(self, encoded, batch, records):
+        readouts = {
+            key.sample: item.readout
+            for key, item in zip(encoded.keys, encoded.outputs, strict=True)
+            if key.ordinal == 0
+        }
+        output = {}
+        for resolved in self.auxiliary:
+            spec = resolved.spec
+            term = self.model.terms[spec.name]
+            head = self.model.heads[spec.head]
+            prediction = head(readouts, batch.queries)
+            if resolved.target.source == TargetSource.RAW:
+                labels = [records[key][0] for key in prediction.keys]
+                values = (
+                    torch.cat([y.values for y in labels]).to(self.device)
+                    if labels
+                    else prediction.values.detach()
+                )
+                valid = torch.tensor(
+                    [bool(y.valid[0]) for y in labels], device=self.device, dtype=torch.bool
+                )
+                output[spec.name] = term.additive(prediction.values, values, valid)
+            else:
+                source = (
+                    self.model.forecast_ema
+                    if resolved.target.source == TargetSource.EMA
+                    else self.model.online
+                )
+                rows, targets = [], []
+                for index, key in enumerate(prediction.keys):
+                    evidence = records[key][1]
+                    if evidence is not None:
+                        value = detached_encoding(source, evidence)
+                        rows.append(index)
+                        targets.append(value.tokens.float().mean(0))
+                pred_rows = torch.tensor(rows, device=self.device, dtype=torch.int64)
+                target_rows = torch.arange(len(rows), device=self.device)
+                labels = torch.stack(targets) if targets else prediction.values.detach()[:0]
+                output[spec.name] = term.additive(
+                    prediction.values, labels, (pred_rows, target_rows, target_rows)
+                )
+        return output
+
+    def _gather(self, cached):
+        local = torch.cat(cached)
+        lanes, rank = self.group.size(), self.group.rank()
+        count = torch.tensor(len(local), device=self.device, dtype=torch.int64)
+        counts = [torch.empty_like(count) for _ in range(lanes)]
+        dist.all_gather(counts, count, group=self.group)
+        sizes = [int(n) for n in counts]
+        max_rows = max(sizes)
+        footprint = lanes * max_rows * math.prod(local.shape[1:]) * local.element_size()
+        if footprint > self.profile.replay_bytes:
+            raise ValueError(f"gathered compact readouts require {footprint} bytes")
+        if max_rows == 0:
+            return tuple(local for _ in sizes)
+        padded = local.new_zeros((max_rows, *local.shape[1:]))
+        padded[: len(local)] = local
+        gathered = [torch.empty_like(padded) for _ in sizes]
+        dist.all_gather(gathered, padded, group=self.group)
+        return tuple(
+            None if i == rank else x[:n]
+            for i, (x, n) in enumerate(zip(gathered, sizes, strict=True))
+        )
+
+    def _objective(self, values, coefficients, *, seed):
+        model = self.model
+        views = GroupedReadouts(values.float(), self.roles)
+        distributed = self.profile.distributed_stats
+        projected = (
+            project_global(model.projector, views, self.group)
+            if distributed
+            else model.project_views(views)
+        )
+        total = projected.values.reshape(-1)[:0].sum()
+        reports, supports = {}, []
+        for resolved in self.coupled:
+            spec, definition = resolved.spec, resolved.definition
+            term = model.terms[spec.name]
+            if definition.reduction == Reduction.ADDITIVE:
+                result = term.additive(projected)
+                if distributed:
+                    result = reduce_additive(result, self.group)
+                numerator, count = result.total, result.count
+            else:
+                kwargs = {}
+                if spec.kind.startswith("sigreg_"):
+                    kwargs["directions"] = sample_directions(
+                        self.profile.projection_width,
+                        self.profile.num_projections,
+                        seed=seed + len(reports),
+                        device=self.device,
+                        group=self.group,
+                    )
+                statistics = term.statistics(projected, **kwargs)
+                if distributed:
+                    statistics = reduce_statistics(statistics, self.group)
+                scalar = term.finalize(statistics)
+                numerator, count = scalar.value, (scalar.supported_views > 0).long()
+            weight = coefficients[spec.name]
+            supported = (
+                count >= spec.min_support
+                if definition.reduction == Reduction.ADDITIVE
+                else count > 0
+            )
+            ratio = numerator / count.clamp_min(1)
+            total = total + torch.where(supported & (weight > 0), ratio * weight, 0)
+            reports[spec.name] = torch.stack((numerator.detach().double(), count))
+            supports.append(supported & (weight > 0))
+        return total, reports, any(bool(s) for s in supports)
+
+    def next_train_iterator(self, attempt, _):
+        p, model = self.profile, self.model
+        accepted = int(model.accepted_updates)
+        epoch, within = divmod(attempt, self.epoch_attempts)
+        rng = torch.Generator().manual_seed(
+            p.seed + (epoch if p.epochs or p.prefix_limit else attempt)
+        )
+        if p.epochs or p.prefix_limit:
+            order = torch.randperm(self.size, generator=rng).tolist()
+            ids = order[within * p.global_batch : (within + 1) * p.global_batch]
+        else:
+            ids = torch.randint(self.size, (p.global_batch,), generator=rng).tolist()
+        local = list(enumerate(ids))[self.group.rank() :: self.group.size()]
+        micro = p.global_batch // (self.group.size() * p.micro_batch)
+        batches = [
+            self._microbatch(
+                "train",
+                [
+                    (i, position)
+                    for position, i in local[m * p.micro_batch : (m + 1) * p.micro_batch]
+                ],
+                epoch,
+                attempt * p.global_batch,
+            )
+            for m in range(micro)
+        ]
+        if self.audit_dir is not None:
+            identities = repr(
+                [[(view.key, view.token_ids) for view in batch.views] for batch in batches]
+            )
+            self._trace = {
+                "attempt": attempt,
+                "epoch": epoch,
+                "direction_seed": p.seed + accepted * 1009,
+                "view_digest": hashlib.sha256(identities.encode()).hexdigest(),
+            }
+        evidence = [self._targets(batch, "train") for batch in batches]
+        local_counts = {
+            term.spec.name: sum(
+                (
+                    int(bool(raw.valid[0]))
+                    if term.target.source == TargetSource.RAW
+                    else int(latent is not None)
+                )
+                for batch in evidence
+                for raw, latent in batch.values()
+            )
+            for term in self.auxiliary
+        }
+        plan = CountedStep.preflight(
+            self.program,
+            local_counts=local_counts,
+            local_windows=len(local),
+            successful_updates=accepted,
+            group=self.group,
+            device=self.device,
+            coupled_names=tuple(t.spec.name for t in self.coupled),
+        )
+        if self.auxiliary:
+            active_heads = {
+                term.head
+                for term, denominator in zip(plan.additive_terms, plan.denominators, strict=True)
+                if int(denominator) >= term.min_support and plan.coefficients[term.name] > 0
+            }
+            self._inactive_params = {
+                getattr(parameter, "main_param", parameter)
+                for head in model.heads.keys() - active_heads
+                for parameter in model.heads[head].parameters()
+            }
+        if not self.coupled:
+            result = torch.zeros((), device=self.device), {}, False
+            return RerunDataIterator(
+                iter((batch, evidence[i], plan, None, i, result) for i, batch in enumerate(batches))
+            )
+        tracker = get_cuda_rng_tracker()
+        rng_state, tracked_state = torch.cuda.get_rng_state(self.device), tracker.get_states()
+        with torch.no_grad():
+            try:
+                cached = tuple(
+                    model.readouts(model.encode_views(batch)).values for batch in batches
+                )
+            finally:
+                torch.cuda.set_rng_state(rng_state, self.device)
+                tracker.set_states(tracked_state)
+        lanes = self._gather(cached) if not p.distributed_stats else None
+        self._pending_bn = {n: x.clone() for n, x in model.projector.named_buffers()}
+        result = []
+
+        def objective(leaves):
+            local = torch.cat(leaves)
+            all_values = (
+                local if lanes is None else torch.cat([local if x is None else x for x in lanes])
+            )
+            value, reports, supported = self._objective(
+                all_values, plan.coefficients, seed=p.seed + accepted * 1009
+            )
+            result.append((value.detach(), reports, supported))
+            return value
+
+        replay = ReadoutReplay.differentiate(
+            cached, model.projector.parameters(), objective, max_bytes=p.replay_bytes
+        )
+        if lanes is not None:
+            # Every replica evaluated the same union for projector parameters.
+            replay = replace(
+                replay,
+                parameter_gradients=tuple(
+                    (parameter, grad / self.group.size() if grad is not None else None)
+                    for parameter, grad in replay.parameter_gradients
+                ),
+            )
+        return RerunDataIterator(
+            iter(
+                (batch, evidence[i], plan, replay, i, result[0]) for i, batch in enumerate(batches)
+            )
+        )
+
+    def forward_step(self, iterator, model):
+        batch, evidence, plan, replay, index, (value, reports, supported) = next(iterator)
+        encoded, _ = model(batch, project=False)
+        rows = self.model.readouts(encoded).values
+        surrogate = (
+            replay.surrogate(index, rows, include_parameters=index == 0)
+            if replay is not None
+            else rows.reshape(-1)[:0].sum()
+        )
+
+        def loss(output):
+            total, count, metrics = plan.transport(
+                output,
+                additive=self._aux_losses(encoded, batch, evidence),
+                local_windows=batch.real_count,
+                coupled=output,
+                coupled_value=value,
+                coupled_supported=supported,
+                report_step=index == 0,
+            )
+            for name, report in reports.items():
+                metrics[name] = report if plan.owner and index == 0 else torch.zeros_like(report)
+            return total, count, metrics
+
+        return surrogate, loss
+
+    @torch.no_grad()
+    def run_eval(self, *, prefix, iteration, **_):
+        """Reduce per-term additive totals and supported fixed-batch statistics."""
+        model, group, p = self.model, self.group, self.profile
+        was_training = model.training
+        model.eval()
+        terms = self.program.terms
+        coefficients = {t.spec.name: t.spec.coefficient(int(model.accepted_updates)) for t in terms}
+        collected = {
+            t.spec.name: torch.zeros(2, dtype=torch.float64, device=self.device) for t in terms
+        }
+        try:
+            source = self.sources["validation"]
+            for start in range(0, len(source), p.global_batch):
+                keys = range(
+                    start + group.rank(), min(start + p.global_batch, len(source)), group.size()
+                )
+                batch = self._microbatch("validation", [(i, i) for i in keys], 0, 0)
+                records = self._targets(batch, "validation")
+                encoded = model.encode_views(batch)
+                local = model.readouts(encoded).values
+                for name, result in self._aux_losses(encoded, batch, records).items():
+                    reduced = torch.stack((result.total.detach().double(), result.count))
+                    dist.all_reduce(reduced, group=group)
+                    collected[name] += reduced
+                if self.coupled:
+                    if p.distributed_stats:
+                        values = local
+                    else:
+                        gathered = self._gather((local,))
+                        values = torch.cat([local if x is None else x for x in gathered])
+                    _, report, _ = self._objective(
+                        values, coefficients, seed=p.seed + 10**9 + start
+                    )
+                    for name, metric in report.items():
+                        collected[name] += metric
+        finally:
+            model.train(was_training)
+        if group.rank() == 0:
+            report = {"prefix": prefix, "iteration": iteration, "terms": {}}
+            compose = 0
+            for name, metric in collected.items():
+                numerator, count = metric.tolist()
+                value = numerator / count if count else None
+                report["terms"][name] = {"value": value, "count": int(count)}
+                compose += coefficients[name] * (value if value is not None else 0)
+            report["objective"] = (
+                compose if any(x["count"] for x in report["terms"].values()) else None
+            )
+            print(json.dumps(report), flush=True)

@@ -69,10 +69,22 @@ class CountedStep:
     owner: bool
 
     @classmethod
-    def preflight(cls, program, *, local_counts, local_windows, successful_updates, group, device):
+    def preflight(
+        cls,
+        program,
+        *,
+        local_counts,
+        local_windows,
+        successful_updates,
+        group,
+        device,
+        coupled_names=(),
+    ):
         """Reduce all additive support and real windows before any model forward."""
         additive = tuple(
-            t.spec for t in program.terms if t.definition.reduction == Reduction.ADDITIVE
+            t.spec
+            for t in program.terms
+            if t.definition.reduction == Reduction.ADDITIVE and t.spec.name not in coupled_names
         )
         if set(local_counts) != {term.name for term in additive}:
             raise ValueError("preflight must include counts for every additive term")
@@ -168,3 +180,12 @@ class ReadoutReplay:
                     result = result + (derivative.detach() * parameter).sum()
         # The forward scalar is reserved for the true objective report.
         return result - result.detach()
+
+
+def reduce_additive(result, group):
+    """Reduce an additive term while retaining each owner's local derivative."""
+    from megatron.core.models.jepa.objectives import LocalSumAndCount
+
+    return LocalSumAndCount(
+        _global_sum_local_derivative(result.total, group), _global_sum(result.count, group)
+    )

@@ -98,6 +98,9 @@ class SharedViewLearner(MegatronModule):
         super().train(mode)
         if self.evaluation_average is not None:
             self.eval_ema.eval()
+        teacher = getattr(self, "forecast_ema", None)
+        if teacher is not None:
+            teacher.eval()
         return self
 
     @torch.no_grad()
@@ -138,16 +141,18 @@ class SharedViewLearner(MegatronModule):
             output = output.reshape(batch, views, self.projection_width)
         return GroupedReadouts(output, grouped.roles)
 
-    def forward(self, public):
+    def readouts(self, encoded):
+        """Group independently admitted views by their stable sample identity."""
+        return encoded.group(
+            self.roles, anchor=next(self.online.parameters()), width=self.readout_width
+        )
+
+    def forward(self, public, *, project=True):
         """Emit online features and optional shared projections, without reading targets."""
         encoded = self.encode_views(public)
         projected = None
-        if self.projector is not None:
-            projected = self.project_views(
-                encoded.group(
-                    self.roles, anchor=next(self.online.parameters()), width=self.readout_width
-                )
-            )
+        if project and self.projector is not None:
+            projected = self.project_views(self.readouts(encoded))
         return encoded, projected
 
 

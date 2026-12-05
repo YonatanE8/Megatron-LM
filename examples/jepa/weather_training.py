@@ -1,0 +1,261 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Epoch-driven TS-JEPA training on immutable Weather row grids."""
+
+import json
+import math
+from dataclasses import dataclass
+
+import torch
+import torch.distributed as dist
+
+from examples.jepa.regular import RegularGridDataset, weather_clock
+from examples.jepa.step import CountedStep
+from megatron.core.models.jepa.objectives import (
+    AdapterCapabilities,
+    TargetSource,
+    TargetSpec,
+    TensorSpec,
+    compile_objectives,
+)
+from megatron.core.models.jepa.terms import additive_definitions
+from megatron.core.models.timeseries.regular_grid import RegularGridJEPA
+from megatron.core.rerun_state_machine import RerunDataIterator
+from megatron.core.utils import unwrap_model
+from megatron.training.callbacks import Callback
+
+
+@dataclass(frozen=True)
+class WeatherProfile:
+    """Resolved Weather training and checkpoint compatibility parameters."""
+
+    version: int
+    profile: str
+    epochs: int
+    layers: int
+    width: int
+    heads: int
+    global_batch: int
+    micro_batch: int
+    seed: int
+    lr: float
+    teacher: str
+    precision: str
+    prefix_limit: int | None = None
+
+    def __post_init__(self):
+        if type(self.version) is not int or self.version != 2 or self.profile != "ts_jepa_weather":
+            raise ValueError("Weather profiles require integer version 2 and ts_jepa_weather")
+        fields = (
+            self.epochs,
+            self.layers,
+            self.width,
+            self.heads,
+            self.global_batch,
+            self.micro_batch,
+        )
+        if any(type(v) is not int or v < 1 for v in fields) or self.width % (2 * self.heads):
+            raise ValueError("invalid Weather depth, width, heads or global/local batch")
+        if type(self.seed) is not int or not math.isfinite(self.lr) or self.lr <= 0:
+            raise ValueError("Weather profile requires finite positive LR and an integer seed")
+        if self.teacher not in ("full_window", "masked_only") or self.precision not in (
+            "fp32",
+            "bf16",
+        ):
+            raise ValueError("unsupported Weather teacher policy or precision")
+        if self.prefix_limit is not None and (
+            type(self.prefix_limit) is not int or self.prefix_limit < 1
+        ):
+            raise ValueError("prefix limit must be a positive integer")
+
+
+class WeatherTraining(Callback):
+    """Provide deterministic per-step readers and native row-count evaluation."""
+
+    def __init__(self, manifest, profile):
+        self.profile = profile
+        self.audit_dir = None
+        self.source, self.validation = (
+            RegularGridDataset(manifest, split) for split in ("train", "validation")
+        )
+        self.size = min(len(self.source), profile.prefix_limit or len(self.source))
+        if not self.size or not len(self.validation):
+            raise ValueError("Weather training and validation require nonempty eligible windows")
+        self.epoch_attempts = math.ceil(self.size / profile.global_batch)
+        self.attempts = self.epoch_attempts * profile.epochs
+        space = TensorSpec("latent", (profile.width,), "1")
+        self.program = compile_objectives(
+            {
+                "version": 2,
+                "profile": profile.profile,
+                "model": {"teacher": profile.teacher},
+                "terms": [
+                    {
+                        "name": "prediction",
+                        "kind": "latent_mae",
+                        "version": 1,
+                        "input": "masked_predictions",
+                        "target": "teacher_latents",
+                        "weight": 1,
+                    }
+                ],
+            },
+            adapter_capabilities=AdapterCapabilities(
+                "regular_row_grid",
+                {"masked_predictions": space},
+                {},
+                {"teacher_latents": TargetSpec(space, TargetSource.EMA)},
+            ),
+            factories=additive_definitions(),
+        )
+
+    def model_provider(self, *, config, pg_collection, **_):
+        return RegularGridJEPA(
+            config, pg_collection=pg_collection, teacher_policy=self.profile.teacher
+        )
+
+    def on_data_init_start(self, context):
+        self.model = unwrap_model(context.model[0])
+        self.group = self.model.pg_collection.dp
+        self.device = next(self.model.parameters()).device
+        self.model.initialize_from_online()
+
+    def on_train_step_start(self, context):
+        epoch = context.train_state.iteration // self.epoch_attempts
+        lr, momentum = weather_clock(epoch, epochs=self.profile.epochs, peak_lr=self.profile.lr)
+        self.model.momentum = momentum
+        for group in context.optimizer.param_groups:
+            group["lr"] = lr
+
+    def on_train_step_end(self, context):
+        if not context.skipped_iter:
+            self.model.update_after_success()
+        if self.audit_dir is not None:
+            path = self.audit_dir / f"rank-{self.group.rank()}.jsonl"
+            with path.open("a") as stream:
+                stream.write(json.dumps({**self._trace, "skipped": context.skipped_iter}) + "\n")
+
+    def _records(self, dataset, indices, *, epoch, validation=False):
+        records, visible, masked = [], [], []
+        seed = self.profile.seed
+        for index in indices:
+            origin, patches = dataset[index]
+            # Independent seed domains for the data permutation, masking and validation.
+            local_seed = (
+                seed + origin * 104729 + epoch * 1_000_003 + int(validation) * 2**47
+            ) % 2**63
+            permutation = torch.randperm(10, generator=torch.Generator().manual_seed(local_seed))
+            masked.append(permutation[:7])
+            visible.append(permutation[7:].sort().values)
+            records.append(patches)
+        if records:
+            arrays = tuple(torch.stack(x).to(self.device) for x in (records, visible, masked))
+        else:
+            # The physical fallback keeps every trainable parameter in the graph
+            # on an empty lane. Its targets and windows are cut before the loss.
+            arrays = (
+                torch.zeros(1, 10, 32, device=self.device),
+                torch.arange(3, device=self.device).reshape(1, 3),
+                torch.arange(3, 10, device=self.device).reshape(1, 7),
+            )
+        return arrays, len(records)
+
+    def next_train_iterator(self, attempt, _):
+        """Materialize one finite, replayable logical step before Core dispatch."""
+        epoch, ordinal = divmod(attempt, self.epoch_attempts)
+        batch, local_batch = self.profile.global_batch, self.profile.micro_batch
+        rank, lanes = self.group.rank(), self.group.size()
+        order = torch.randperm(
+            self.size, generator=torch.Generator().manual_seed(self.profile.seed + epoch)
+        ).tolist()
+        ids = order[ordinal * batch : (ordinal + 1) * batch]
+        local = ids[rank::lanes]
+        microbatches = batch // (lanes * local_batch)
+        items, error = [], None
+        try:
+            for i in range(microbatches):
+                items.append(
+                    self._records(
+                        self.source, local[i * local_batch : (i + 1) * local_batch], epoch=epoch
+                    )
+                )
+        except (RuntimeError, ValueError, OSError) as exc:
+            error = f"rank {rank}: {exc}"
+        failed = torch.tensor(int(error is not None), device=self.device, dtype=torch.int32)
+        dist.all_reduce(failed, group=self.group)
+        if failed.item():
+            reasons = [None] * lanes
+            dist.all_gather_object(reasons, error, group=self.group)
+            raise ValueError(f"Weather step preflight failed: {reasons}")
+        if self.audit_dir is not None:
+            self._trace = {
+                "attempt": attempt,
+                "epoch": epoch,
+                "origins": [self.source.windows[i] for i in local],
+                "masked": [item[0][2][: item[1]].cpu().tolist() for item in items],
+            }
+        plan = CountedStep.preflight(
+            self.program,
+            local_counts={"prediction": 7 * len(local)},
+            local_windows=len(local),
+            successful_updates=int(self.model.committed_updates),
+            group=self.group,
+            device=self.device,
+        )
+        return RerunDataIterator(iter((plan, item, i == 0) for i, item in enumerate(items)))
+
+    def forward_step(self, iterator, model):
+        plan, (arrays, count), first = next(iterator)
+        outputs = model(*arrays)
+
+        def loss(results):
+            pred, target = (x[:count].flatten(0, 1) for x in results)
+            # The Weather fixture defines a one-to-one match at every masked ordinal.
+            rows = torch.arange(len(pred), dtype=torch.int64, device=pred.device)
+            result = self.term.additive(pred, target, (rows, rows, rows))
+            return plan.transport(
+                pred, additive={"prediction": result}, local_windows=count, report_step=first
+            )
+
+        return outputs, loss
+
+    def on_train_start(self, _):
+        self.term = self.program.build_terms()["prediction"]
+
+    @torch.no_grad()
+    def run_eval(self, *, prefix, iteration, **_):
+        """Score sparse numerators and integer counts once across all held-out batches."""
+        model = self.model
+        was_training = model.training
+        model.eval()
+        totals = torch.zeros(2, dtype=torch.float64, device=self.device)
+        rank, lanes = self.group.rank(), self.group.size()
+        try:
+            for start in range(0, len(self.validation), self.profile.global_batch):
+                indices = range(
+                    start + rank,
+                    min(start + self.profile.global_batch, len(self.validation)),
+                    lanes,
+                )
+                arrays, count = self._records(self.validation, indices, epoch=0, validation=True)
+                pred, target = model(*arrays)
+                totals[0] += (
+                    (pred[:count].float() - target[:count]).abs().mean(-1).sum(dtype=torch.float64)
+                )
+                totals[1] += count * 7
+            dist.all_reduce(totals, group=self.group)
+        finally:
+            model.train(was_training)
+        if rank == 0:
+            total, count = totals.tolist()
+            print(
+                json.dumps(
+                    {
+                        "prefix": prefix,
+                        "iteration": iteration,
+                        "latent_mae": total / count,
+                        "sum": total,
+                        "queries": int(count),
+                    }
+                ),
+                flush=True,
+            )
