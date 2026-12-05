@@ -10,6 +10,7 @@ projection_width: 256
 updates: 10000
 global_batch: 128
 micro_batch: 4
+view_threads: 4
 lr: 0.0004
 decay: 0.04
 stride: 2

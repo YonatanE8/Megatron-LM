@@ -4,6 +4,8 @@ The objective program combines named losses over a shared image, video or time-s
 
 The [reviewed workplan](../../docs/developer/workplans/jepa-objectives/README.md) defines the public corpora, finite training schedules, required comparisons and release gates. The `*_ci.yaml` profiles are compact engineering runs. The `*_bf16_control.yaml` and `*_bf16_candidate.yaml` files specify matched workloads for qualification. Image and video candidates reuse decoded or converted source pixels across views and batch compatible encoder inputs. Each view retains its own crop, photometric draws and patch IDs. Read the [validation criteria](../../docs/developer/workplans/jepa-objectives/validation.md) before using a candidate or making a performance claim.
 
+Full image and video presets use four CPU threads per data owner for reading and transforming the current microbatch. Threads return views in sampler order, and the owner copies those results to its training device. Compact presets use serial transforms. The optional `--view-workers` flag controls separate ordered reader processes.
+
 ## Prepare the input
 
 Provision the public files named in [the fixture inventory](fixtures/sources.json). Preparation uses Pillow for images and a pinned FFmpeg 7.1 build or a previously verified canonical RGB release for video. Training reads immutable objects from a manifest. The Weather converter fits the normalizer on observed training rows and keeps the stable row ordinal. Use `--sentinel-preserving` for the released reference data control. For irregular series pass the UCI ZIP, or a compatible existing temporal manifest. `--irregular` applies the documented UCI thinning.

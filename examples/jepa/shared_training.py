@@ -4,6 +4,7 @@
 import hashlib
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 import torch
@@ -121,6 +122,7 @@ class SharedProfile:
     pipeline_capacity: int = 257
     sequence_parallel: bool = False
     distributed_optimizer: bool = False
+    view_threads: int = 0
     num_projections: int = 1024
     replay_bytes: int = 32 * 1024**2
     terms: tuple | list | None = None
@@ -167,6 +169,10 @@ class SharedProfile:
             raise ValueError("invalid shared precision or learning rate")
         if self.tensor_parallel not in (1, 2) or type(self.tensor_parallel) is not int:
             raise ValueError("tensor parallel accepts one or two ranks")
+        if type(self.view_threads) is not int or not 0 <= self.view_threads <= 16:
+            raise ValueError("media view thread count requires an integer in [0,16]")
+        if self.view_threads and self.modality == "temporal":
+            raise ValueError("parallel view transforms require an image or video profile")
         if self.tensor_parallel == 2 and (
             self.profile
             not in (
@@ -345,6 +351,9 @@ class SharedTraining(Callback):
         self.audit_dir = None
         self.benchmark = None
         self.reader_pool = None
+        self.transform_pool = (
+            ThreadPoolExecutor(max_workers=profile.view_threads) if profile.view_threads else None
+        )
         self.failures = 0
         p = profile
         if p.modality == "image":
@@ -823,10 +832,25 @@ class SharedTraining(Callback):
                 else {}
             )
             payloads = self.reader_pool.read(p.modality, self.manifest, split, ids, **extra)
-        for (i, draw), payload in zip(indices, payloads, strict=True):
-            sample, group, grid = self._sample(
-                split, i, epoch, draw_start + draw, record=payload, device=device
+        pool = self.transform_pool
+        destination = self.device if device is None else device
+
+        def expand(entry):
+            (index, draw), payload = entry
+            return self._sample(
+                split,
+                index,
+                epoch,
+                draw_start + draw,
+                record=payload,
+                device=destination if pool is None else "cpu",
             )
+
+        scheduled = zip(indices, payloads, strict=True)
+        results = map(expand, scheduled) if pool is None else pool.map(expand, scheduled)
+        for sample, group, grid in results:
+            if pool is not None:
+                group = tuple(replace(view, payload=view.payload.to(destination)) for view in group)
             samples.append(sample)
             views.extend(group)
             queries.extend(grid)

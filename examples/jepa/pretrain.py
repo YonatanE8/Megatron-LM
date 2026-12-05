@@ -171,6 +171,8 @@ def main():
         if profile.global_batch % (profile.micro_batch * lanes):
             raise ValueError("global batch must be divisible by local microbatch times DP")
         profile_state = asdict(profile)
+        if not weather and profile.view_threads == 0:
+            del profile_state["view_threads"]
         if weather and profile.tensor_parallel == 1:
             for option in ("tensor_parallel", "sequence_parallel", "distributed_optimizer"):
                 del profile_state[option]
@@ -241,6 +243,8 @@ def main():
     finally:
         if runner.reader_pool is not None:
             runner.reader_pool.close()
+        if not weather and runner.transform_pool is not None:
+            runner.transform_pool.shutdown(cancel_futures=True)
 
 
 if __name__ == "__main__":

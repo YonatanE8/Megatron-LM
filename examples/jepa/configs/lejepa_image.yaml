@@ -10,6 +10,7 @@ projection_width: 256
 epochs: 100
 global_batch: 128
 micro_batch: 8
+view_threads: 4
 patch_size: 14
 global_size: 224
 local_size: 98
