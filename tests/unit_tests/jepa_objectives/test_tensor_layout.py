@@ -119,7 +119,15 @@ def _measure_weather(model, device):
 
 
 def _run(
-    profile, tensor_ranks, sequence_parallel, *, root, tag, context_ranks=1, readouts_only=False
+    profile,
+    tensor_ranks,
+    sequence_parallel,
+    *,
+    root,
+    tag,
+    context_ranks=1,
+    readouts_only=False,
+    packed_control=False,
 ):
     Utils.initialize_model_parallel(tensor_ranks, 1, context_parallel_size=context_ranks)
     try:
@@ -159,9 +167,9 @@ def _run(
             Float16Module(config, model.to(device))
             model.initialize_from_online()
         else:
-            model = build_shared_encoder(description, config, groups).to(
-                device=device, dtype=torch.bfloat16
-            )
+            model = build_shared_encoder(
+                description, config, groups, shape_batching=packed_control
+            ).to(device=device, dtype=torch.bfloat16)
             model.projector = nn.Sequential(
                 nn.Linear(64, 32), nn.BatchNorm1d(32), nn.GELU(), nn.Linear(32, 8)
             ).to(device)
@@ -276,8 +284,24 @@ def test_weight_aligned_tensor_layouts(profile, tmp_path_dist_ckpt):
 
 
 def test_weight_aligned_context_layout(tmp_path_dist_ckpt):
-    root = tmp_path_dist_ckpt / "context"
-    dense = _run("lejepa_temporal", 1, False, root=root, tag="dense", readouts_only=True)
+    _compare_context(tmp_path_dist_ckpt / "context", packed_control=False)
+
+
+def test_weight_aligned_context_packed_control(tmp_path_dist_ckpt):
+    """Isolate context sharding from the choice between padded and packed attention."""
+    _compare_context(tmp_path_dist_ckpt / "context-packed-control", packed_control=True)
+
+
+def _compare_context(root, *, packed_control):
+    dense = _run(
+        "lejepa_temporal",
+        1,
+        False,
+        root=root,
+        tag="dense",
+        readouts_only=True,
+        packed_control=packed_control,
+    )
     candidate = _run(
         "lejepa_temporal", 1, False, root=root, tag="cp2", context_ranks=2, readouts_only=True
     )
