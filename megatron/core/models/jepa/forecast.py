@@ -39,7 +39,9 @@ class OriginForecastHead(nn.Module):
             size = self.projection.out_features
             values = reference.flatten()[:0].reshape(0, size)
         else:
-            prefix = torch.stack([readouts[key.sample] for key in keys])
+            prefix = torch.stack([readouts[key.sample] for key in keys]).to(
+                dtype=self.projection.weight.dtype
+            )
             channel_ids = torch.tensor(
                 [self.channels[key.coordinate[0]] for key in keys], device=prefix.device
             )
@@ -73,7 +75,7 @@ class FixedQueryForecastHead(nn.Linear):
     def forward(self, readouts, queries):
         keys = tuple(key for key in queries if key.sample in readouts)
         if keys:
-            features = torch.stack([readouts[key.sample] for key in keys])
+            features = torch.stack([readouts[key.sample] for key in keys]).to(self.weight.dtype)
         else:
             features = self.weight.new_empty((0, self.in_features))
         values = super().forward(features)
