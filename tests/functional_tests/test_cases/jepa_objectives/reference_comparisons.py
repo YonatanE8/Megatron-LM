@@ -14,6 +14,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from examples.jepa.regular import RegularGridDataset
+from examples.timeseries.data import digest
 from megatron.core.models.jepa.multiview import GroupedReadouts, ViewRole
 from megatron.core.models.jepa.statistics import SIGReg, sample_directions
 from megatron.core.models.timeseries.regular_grid import RegularGridJEPA, import_reference_weights
@@ -173,7 +174,16 @@ def compare_weather(refs, weather, result):
     from src.models.encoder import Encoder
     from src.models.predictor import Predictor
 
-    release = next((source_root / "weights").glob("*.pt"))
+    release = (
+        source_root
+        / "weights"
+        / (
+            "lr_1e-07_ema_momentum_0.998_mask_ratio_0.7_ratio_patches_10_"
+            "encoder_128_2_1_predictor_128_2_1_epoch_5000.pt"
+        )
+    )
+    if digest(release) != "38bbca45c4a1691aa22d2fefebe6d1a1ea90e09c5b2e0fecd0de93807169f310":
+        raise ValueError("Weather reference weights SHA-256 mismatch")
     state = torch.load(release, map_location="cpu", weights_only=True)
     reference = Encoder(10, 32, 3, 128, True, 2, 1, jepa=True)
     reference.load_state_dict(state["encoder"], strict=True)

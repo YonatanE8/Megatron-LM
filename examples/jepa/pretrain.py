@@ -37,13 +37,13 @@ def main():
     raw = read_profile(args.run_config)
     weather = raw.get("profile") == "ts_jepa_weather"
     profile = WeatherProfile(**raw) if weather else SharedProfile(**raw)
-    if weather:
-        if args.latent_encoder is not None:
-            raise ValueError("Weather uses its own masked teacher")
-        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-        torch.backends.cudnn.benchmark = False
-        torch.backends.cudnn.deterministic = True
-        torch.use_deterministic_algorithms(True)
+    if weather and args.latent_encoder is not None:
+        raise ValueError("Weather uses its own masked teacher")
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    os.environ.setdefault("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    torch.use_deterministic_algorithms(True)
     runner = (
         WeatherTraining(args.data_manifest, profile)
         if weather
