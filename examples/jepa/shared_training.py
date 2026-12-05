@@ -179,17 +179,15 @@ class SharedProfile:
                 "lejepa_image",
                 "lejepa_temporal",
                 "levjepa_temporal",
+                "shared_temporal_forecast",
                 "levjepa_video_v1",
                 "levjepa_video_v2",
             )
             or self.precision != "bf16"
             or self.heads % 2
-            or self.terms is not None
             or (self.profile == "levjepa_video_v2" and int(8 * self.width / 3) % 2)
         ):
-            raise ValueError(
-                "TP2 scale tests require a divisible BF16 shared-view preset without auxiliary terms"
-            )
+            raise ValueError("TP2 scale tests require a divisible BF16 shared-view preset")
         if self.tensor_parallel == 1 and (self.sequence_parallel or self.distributed_optimizer):
             raise ValueError(
                 "sequence sharding and synchronous sharded AdamW require the TP2 scale profile"
@@ -425,6 +423,10 @@ class SharedTraining(Callback):
             t.target.source != TargetSource.RAW for t in self.auxiliary
         ):
             raise ValueError("the fixed temporal scale profiles support live views and raw heads")
+        if p.tensor_parallel == 2 and any(
+            t.target.source != TargetSource.RAW for t in self.auxiliary
+        ):
+            raise ValueError("the TP2 scale profiles support live views and raw forecast heads")
         if uses_frozen != (latent_encoder is not None):
             raise ValueError("provide --latent-encoder exactly when using a frozen latent target")
         self.external_payload = (
