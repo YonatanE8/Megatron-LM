@@ -183,6 +183,9 @@ class OptimizerConfig:
     they have no direction along which to rescale.
     """
 
+    exclude_bias_norm_from_weight_decay: bool = True
+    """Use the standard Megatron bias and vector-parameter decay exemption."""
+
     apply_wd_to_qk_layernorm: bool = False
     """If true, apply weight decay to qk layernorm as a special case."""
 
