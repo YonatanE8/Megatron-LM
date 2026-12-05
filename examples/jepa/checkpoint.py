@@ -26,6 +26,12 @@ def bind_run(save, descriptor, *, load=None, step=None, require_teacher=True):
     iteration = None
     if load is not None:
         root = Path(load)
+        if (
+            step is not None
+            and root.resolve() == Path(save).resolve()
+            and (root / "latest_checkpointed_iteration.txt").read_text().strip() != str(step)
+        ):
+            raise ValueError("resuming an earlier generation requires a separate save directory")
         if (root / "jepa.json").read_bytes() != payload:
             raise ValueError("incompatible objective, source, schedule or parallel resume layout")
         generation = complete_iteration(
@@ -105,7 +111,18 @@ def _write_artifact(destination, filename, payload):
     return artifact
 
 
-def export_encoder(checkpoint, destination, *, source="online"):
+def _generation_digest(path):
+    reader = dcp.FileSystemReader(path)
+    metadata = reader.read_metadata()
+    names = {entry.relative_path for entry in metadata.storage_data.values()}
+    if (path / "train_state.pt").is_file():
+        names.add("train_state.pt")
+    names.update((".metadata", "common.pt"))
+    components = {name: digest(path / name) for name in sorted(names)}
+    return hashlib.sha256(json_bytes(components)).hexdigest()
+
+
+def export_encoder(checkpoint, destination, *, source="online", step=None):
     """Read exactly one dense encoder from a verified Megatron checkpoint."""
     if source not in ("online", "ema"):
         raise ValueError("encoder export source must be online or ema")
@@ -119,7 +136,7 @@ def export_encoder(checkpoint, destination, *, source="online"):
         raise ValueError("expected a JEPA training descriptor v2")
     profile = run["profile"]
     weather = profile["profile"] == "ts_jepa_weather"
-    path = complete_iteration(root, require_teacher=weather, require_cursor=True)
+    path = complete_iteration(root, require_teacher=weather, require_cursor=True, step=step)
     if source == "online":
         prefix = "online."
     elif weather:
@@ -138,6 +155,7 @@ def export_encoder(checkpoint, destination, *, source="online"):
         "layers": profile["layers"],
         "source": source,
         "generation": path.name,
+        "generation_sha256": _generation_digest(path),
         "training_descriptor_sha256": digest(root / "jepa.json"),
     }
     if weather:
@@ -174,12 +192,17 @@ def _read_dense(path, prefix, reference):
     return {key.removeprefix(prefix): value for key, value in weights.items()}
 
 
-def load_encoder(path, *, groups=None):
-    """Instantiate an encoder with strict key/shape validation and no training data."""
+def encoder_payload(path, *, sha256=None):
+    """Read and validate one encoder artifact, optionally binding it to a digest."""
     artifact = Path(path)
     if artifact.is_dir():
         artifact /= "encoder.pt"
-    saved = torch.load(artifact, map_location="cpu", weights_only=True)
+    with artifact.open("rb") as stream:
+        if sha256 is not None:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != sha256:
+                raise ValueError("frozen target encoder SHA-256 mismatch")
+            stream.seek(0)
+        saved = torch.load(stream, map_location="cpu", weights_only=True)
     descriptor = saved["descriptor"]
     if (
         descriptor.get("format") != "jepa_encoder"
@@ -188,9 +211,20 @@ def load_encoder(path, *, groups=None):
         or (descriptor["profile"] == "ts_jepa_weather" and descriptor.get("patch_length") != 32)
     ):
         raise ValueError("unsupported JEPA encoder schema or patch geometry")
+    return saved
+
+
+def restore_encoder(saved, *, groups=None):
+    """Instantiate an encoder with strict key and shape validation."""
+    descriptor = saved["descriptor"]
     model = _encoder(descriptor, groups)
     model.load_state_dict(saved["weights"], strict=True)
     return model, descriptor
+
+
+def load_encoder(path, *, groups=None):
+    """Load an exported encoder without opening any training data."""
+    return restore_encoder(encoder_payload(path), groups=groups)
 
 
 def _forecast_head(descriptor):
@@ -205,7 +239,7 @@ def _forecast_head(descriptor):
     )
 
 
-def export_forecast_head(checkpoint, destination, *, name, encoder):
+def export_forecast_head(checkpoint, destination, *, name, encoder, step=None):
     """Bind one trained forecast head to the exact exported online encoder."""
     if name not in ("power_5m", "state_5m", "rgb_next", "latent_frame"):
         raise ValueError("unknown forecast head")
@@ -215,10 +249,11 @@ def export_forecast_head(checkpoint, destination, *, name, encoder):
     run = json.loads((root / "jepa.json").read_text())
     payload = torch.load(encoder, weights_only=True, map_location="cpu")
     expected = payload["descriptor"]
-    path = complete_iteration(root, require_cursor=True)
+    path = complete_iteration(root, require_cursor=True, step=step)
     if (
         expected.get("source") != "online"
         or expected.get("generation") != path.name
+        or expected.get("generation_sha256") != _generation_digest(path)
         or expected.get("training_descriptor_sha256") != digest(root / "jepa.json")
     ):
         raise ValueError("forecast head requires the matching online encoder export")
@@ -232,6 +267,8 @@ def export_forecast_head(checkpoint, destination, *, name, encoder):
         "channel": 0 if name in ("power_5m", "state_5m") else None,
         "horizon_us": 300_000_000 if name in ("power_5m", "state_5m") else None,
         "horizon_frames": 1 if name in ("rgb_next", "latent_frame") else None,
+        "prefix_frames": run["profile"]["frames"] if name in ("rgb_next", "latent_frame") else None,
+        "prefix_stride": run["profile"]["stride"] if name in ("rgb_next", "latent_frame") else None,
         "output_shape": (
             [3, 16, 16] if name == "rgb_next" else [1] if name == "power_5m" else [width]
         ),
@@ -277,17 +314,21 @@ def main():
     export.add_argument("--checkpoint", type=Path, required=True)
     export.add_argument("--source", choices=("online", "ema"), default="online")
     export.add_argument("--output", type=Path, required=True)
+    export.add_argument("--step", type=int)
     forecast = commands.add_parser("export-forecast-head")
     forecast.add_argument("--checkpoint", type=Path, required=True)
     forecast.add_argument("--head", required=True)
     forecast.add_argument("--encoder", type=Path, required=True)
     forecast.add_argument("--output", type=Path, required=True)
+    forecast.add_argument("--step", type=int)
     args = parser.parse_args()
     if args.command == "export-encoder":
-        print(export_encoder(args.checkpoint, args.output, source=args.source))
+        print(export_encoder(args.checkpoint, args.output, source=args.source, step=args.step))
     else:
         print(
-            export_forecast_head(args.checkpoint, args.output, name=args.head, encoder=args.encoder)
+            export_forecast_head(
+                args.checkpoint, args.output, name=args.head, encoder=args.encoder, step=args.step
+            )
         )
 
 

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from examples.jepa.dataset import DatasetPublication
+from examples.jepa.dataset import DatasetPublication, checked_object
 from examples.timeseries.data import TemporalDataset, digest
 from examples.timeseries.prepare import prepare_uci
 
@@ -83,12 +83,23 @@ def prepare_temporal(source, output, *, irregular=False):
         return prepare_uci(source, Path(output), irregular=irregular)
     TemporalDataset(source)
     manifest = json.loads(source.read_text())
+    descriptors = {}
+    pending = [manifest]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, dict):
+            path = value.get("path")
+            if isinstance(path, str) and Path(path).parent == Path("objects") and "sha256" in value:
+                descriptors[path] = value
+            else:
+                pending.extend(value.values())
     with DatasetPublication(output) as pub:
-        for path in sorted((source.parent / "objects").iterdir()):
-            if not path.is_file():
-                raise ValueError("unexpected non-file in temporal object store")
+        for relative, descriptor in sorted(descriptors.items()):
+            path = checked_object(source, descriptor)
             with path.open("rb") as stream:
                 info = pub.write_object(stream, path.suffix)
-            if Path(info["path"]).name != path.name:
+            if info["path"] != relative:
                 raise ValueError("existing temporal data has a mismatched content address")
         return pub.publish(manifest)
