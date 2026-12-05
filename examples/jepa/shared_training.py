@@ -168,13 +168,21 @@ class SharedProfile:
         if self.tensor_parallel not in (1, 2) or type(self.tensor_parallel) is not int:
             raise ValueError("tensor parallel accepts one or two ranks")
         if self.tensor_parallel == 2 and (
-            self.profile not in ("lejepa_image", "lejepa_temporal")
+            self.profile
+            not in (
+                "lejepa_image",
+                "lejepa_temporal",
+                "levjepa_temporal",
+                "levjepa_video_v1",
+                "levjepa_video_v2",
+            )
             or self.precision != "bf16"
             or self.heads % 2
             or self.terms is not None
+            or (self.profile == "levjepa_video_v2" and int(8 * self.width / 3) % 2)
         ):
             raise ValueError(
-                "TP2 scale tests require BF16 image or bidirectional temporal defaults"
+                "TP2 scale tests require a divisible BF16 shared-view preset without auxiliary terms"
             )
         if self.tensor_parallel == 1 and (self.sequence_parallel or self.distributed_optimizer):
             raise ValueError(

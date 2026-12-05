@@ -10,14 +10,16 @@ from torch import nn
 
 from examples.jepa.shared_training import build_shared_encoder
 from megatron.core import dist_checkpointing
-from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.finalize_model_grads import (
     _allreduce_non_tensor_model_parallel_grads,
 )
+from megatron.core.models.jepa.forecast import FixedQueryForecastHead, OriginForecastHead
 from megatron.core.models.jepa.multiview import (
     GroupedReadouts,
     PublicView,
+    QueryKey,
     SampleKey,
     ViewKey,
     ViewRole,
@@ -46,6 +48,8 @@ def _inputs(profile, device):
                 length = 4 if j else 9
                 pixels = 8 * (2 if j else 3)
                 payload = rand((3, pixels, pixels))
+            elif profile.startswith("levjepa_video_"):
+                payload = rand((4, 3, 16, 16))
             else:
                 payload = PrefixInput(
                     EncodedViewInput(
@@ -97,6 +101,14 @@ def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
         model.projector = nn.Sequential(
             nn.Linear(64, 32), nn.BatchNorm1d(32), nn.GELU(), nn.Linear(32, 8)
         ).to(device)
+        if profile.startswith("levjepa_video_"):
+            model.forecast = FixedQueryForecastHead(64, (3, 2, 2)).to(
+                device=device, dtype=torch.bfloat16
+            )
+        elif profile.endswith("temporal"):
+            model.forecast = OriginForecastHead(
+                64, channels=(0,), embedding_width=4, horizon_unit=1, output_shape=(1,)
+            ).to(device=device, dtype=torch.bfloat16)
         model.ddp_config = DistributedDataParallelConfig()
         metadata = {"dp_cp_group": groups.dp_cp, "non_homogeneous_layers": False}
         initial = root / "initial"
@@ -109,7 +121,8 @@ def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
         else:
             model.load_state_dict(dist_checkpointing.load(shards, str(initial)), strict=True)
 
-        outputs = model.encode_batch(_inputs(profile, device))
+        views = _inputs(profile, device)
+        outputs = model.encode_batch(views)
         representations = tuple(output.tokens.detach().float().cpu() for output in outputs)
         readouts = torch.stack([output.readout.float() for output in outputs])
         roles = (ViewRole.GLOBAL, ViewRole.LOCAL)
@@ -120,15 +133,26 @@ def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
         regularization = gaussian.finalize(gaussian.statistics(projected, directions=directions))
         assert term.count.item() == 4 and regularization.view_counts.tolist() == [2, 2]
         loss = 0.98 * term.total / term.count + 0.02 * regularization.value
+        if hasattr(model, "forecast"):
+            prefixes = {
+                view.key.sample: result.readout
+                for view, result in zip(views, outputs, strict=True)
+                if view.key.role == ViewRole.GLOBAL
+            }
+            queries = tuple(QueryKey(sample, 1, (0,)) for sample in prefixes)
+            loss = loss + 0.25 * model.forecast(prefixes, queries).values.float().square().mean()
         loss.backward()
         _allreduce_non_tensor_model_parallel_grads([model], config, groups.tp)
         gradients = {}
         for name, param in model.named_parameters():
             assert param.grad is not None, name
             shard = shards[name]
-            assert isinstance(shard, ShardedTensor), name
             value = param.grad.float()
-            gradients[name] = replace(shard, data=value, dtype=value.dtype)
+            if isinstance(shard, ShardedTensorFactory):
+                gradients[name] = replace(shard, data=value)
+            else:
+                assert isinstance(shard, ShardedTensor), name
+                gradients[name] = replace(shard, data=value, dtype=value.dtype)
         assert sum(torch.count_nonzero(s.data).item() for s in gradients.values()) > 0
         path = root / tag
         path.mkdir(exist_ok=True)
@@ -148,7 +172,10 @@ def _close(actual, expected, name):
         assert (actual - expected).norm().item() / norm <= 0.03, name
 
 
-@pytest.mark.parametrize("profile", ("lejepa_image", "lejepa_temporal"))
+@pytest.mark.parametrize(
+    "profile",
+    ("lejepa_image", "lejepa_temporal", "levjepa_temporal", "levjepa_video_v1", "levjepa_video_v2"),
+)
 def test_weight_aligned_tensor_layouts(profile, tmp_path_dist_ckpt):
     root = tmp_path_dist_ckpt / profile
     dense = _run(profile, 1, False, root=root, tag="dense")

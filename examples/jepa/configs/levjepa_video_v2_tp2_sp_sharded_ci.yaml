@@ -1,0 +1,5 @@
+extends: levjepa_video_v2_ci
+precision: bf16
+tensor_parallel: 2
+sequence_parallel: true
+distributed_optimizer: true

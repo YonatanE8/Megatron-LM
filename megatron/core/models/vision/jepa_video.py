@@ -3,13 +3,20 @@
 
 import math
 from collections import defaultdict
+from functools import partial
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from megatron.core.models.jepa.multiview import Encoding
+from megatron.core.models.vision.jepa_video_parallel import VideoParallelLinear
+from megatron.core.tensor_parallel.mappings import (
+    gather_from_sequence_parallel_region,
+    scatter_to_sequence_parallel_region,
+)
 from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
 
 
 def video_mask(frame_ids, frames, *, profile, window):
@@ -53,29 +60,38 @@ def _rotate(tensor, cos, sin):
 
 
 class _VideoAttention(nn.Module):
-    def __init__(self, width, heads, profile):
+    def __init__(self, width, heads, profile, parallel, group):
         super().__init__()
-        self.heads = heads
+        self.heads = heads if group is None else heads // group.size()
         self.head_dim = width // heads
-        self.qkv = nn.Linear(width, 3 * width, bias=profile == "v1")
-        self.output = nn.Linear(width, width, bias=profile == "v1")
+        bias = profile == "v1"
+        if parallel is None:
+            self.qkv = nn.Linear(width, 3 * width, bias=bias)
+            self.output = nn.Linear(width, width, bias=bias)
+        else:
+            self.qkv = parallel(width, 3 * width, bias=bias, parts=3)
+            self.output = parallel(width, width, bias=bias, row=True)
         norm = nn.RMSNorm if profile == "v2" else nn.Identity
         self.query_norm = norm(self.head_dim)
         self.key_norm = norm(self.head_dim)
+        if group is not None and profile == "v2":
+            self.query_norm.weight.sum_gradients_across_tp_domain = True
+            self.key_norm.weight.sum_gradients_across_tp_domain = True
 
     def forward(self, x, rope, mask):
-        batch, length, _ = x.shape
-        q, k, v = (
-            self.qkv(x).reshape(batch, length, 3, self.heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        projections = self.qkv(x)
+        batch, length, _ = projections.shape
+        q, k, v = projections.reshape(batch, length, 3, self.heads, self.head_dim).permute(
+            2, 0, 3, 1, 4
         )
         query = _rotate(self.query_norm(q), *rope)
         key = _rotate(self.key_norm(k), *rope)
         values = F.scaled_dot_product_attention(query, key, v, attn_mask=mask)
-        return self.output(values.transpose(1, 2).reshape_as(x))
+        return self.output(values.transpose(1, 2).reshape(batch, length, -1))
 
 
 class _VideoBlock(nn.Module):
-    def __init__(self, width, heads, profile, eps):
+    def __init__(self, width, heads, profile, eps, *, group=None, sequence=False):
         super().__init__()
         norm = (
             (lambda: nn.LayerNorm(width, eps=eps))
@@ -84,16 +100,24 @@ class _VideoBlock(nn.Module):
         )
         self.attention_norm = norm()
         self.mlp_norm = norm()
-        self.attention = _VideoAttention(width, heads, profile)
-        if profile == "v1":
-            self.mlp_input = nn.Linear(width, 4 * width)
-            self.mlp_output = nn.Linear(4 * width, width)
-            self.gate = None
+        parallel = (
+            None if group is None else partial(VideoParallelLinear, group=group, sequence=sequence)
+        )
+        self.attention = _VideoAttention(width, heads, profile, parallel, group)
+        first_profile = profile == "v1"
+        inner = 4 * width if first_profile else int(8 * width / 3)
+        if parallel is None:
+            self.mlp_input = nn.Linear(width, inner, bias=first_profile)
+            self.mlp_output = nn.Linear(inner, width, bias=first_profile)
+            self.gate = None if first_profile else nn.Linear(width, inner, bias=False)
         else:
-            inner = int(8 * width / 3)
-            self.mlp_input = nn.Linear(width, inner, bias=False)
-            self.mlp_output = nn.Linear(inner, width, bias=False)
-            self.gate = nn.Linear(width, inner, bias=False)
+            self.mlp_input = parallel(width, inner, bias=first_profile)
+            self.mlp_output = parallel(inner, width, bias=first_profile, row=True)
+            self.gate = None if first_profile else parallel(width, inner, bias=False)
+        if sequence:
+            for layer in (self.attention_norm, self.mlp_norm):
+                for param in layer.parameters():
+                    param.sequence_parallel = True
 
     def forward(self, inputs, rope, mask):
         x = inputs + self.attention(self.attention_norm(inputs), rope, mask)
@@ -137,10 +161,23 @@ class JepaVideoEncoder(MegatronModule):
         self.patch_size = patch_size
         self.window = attention_window
         self.head_width = width // heads
+        self.tensor_group = (
+            pg_collection.tp if getattr(config, "tensor_model_parallel_size", 1) > 1 else None
+        )
+        self.sequence_parallel = getattr(config, "sequence_parallel", False)
+        if self.sequence_parallel and self.tensor_group is None:
+            raise ValueError("video sequence sharding requires a tensor parallel group")
         self.patch = nn.Linear(3 * patch_size**2, width)
         self.readout = nn.Parameter(torch.empty(1, width))
         self.blocks = nn.ModuleList(
-            _VideoBlock(width, heads, profile, config.layernorm_epsilon)
+            _VideoBlock(
+                width,
+                heads,
+                profile,
+                config.layernorm_epsilon,
+                group=self.tensor_group,
+                sequence=self.sequence_parallel,
+            )
             for _ in range(config.num_layers)
         )
         self.norm = (
@@ -161,10 +198,24 @@ class JepaVideoEncoder(MegatronModule):
 
     @staticmethod
     def _initialize_v1(module):
-        if isinstance(module, nn.Linear):
+        if isinstance(module, VideoParallelLinear):
+            module.initialize(truncated=True)
+        elif isinstance(module, nn.Linear):
             nn.init.trunc_normal_(module.weight, std=0.02)
             if module.bias is not None:
                 nn.init.zeros_(module.bias)
+
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        """Keep the usual dense checkpoint keys for local projection shards."""
+        metadata = ensure_metadata_has_dp_cp_group(metadata)
+        state = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        if self.tensor_group is not None:
+            for name, layer in self.named_modules():
+                if isinstance(layer, VideoParallelLinear):
+                    state.update(
+                        layer.sharded_state_dict(f"{prefix}{name}.", sharded_offsets, metadata)
+                    )
+        return state
 
     def encode_clip(self, pixels, retained):
         """Patchify [frame,C,H,W], gather original coordinates, and execute causal blocks."""
@@ -208,8 +259,24 @@ class JepaVideoEncoder(MegatronModule):
         rope = tuple(
             table[:, None] for table in _rope_tables(positions, self.head_width, self.profile)
         )
+        length = x.size(1)
+        if self.sequence_parallel:
+            group = self.tensor_group
+            padding = -length % group.size()
+            if padding:
+                x = F.pad(x, (0, 0, 0, padding))
+                mask = F.pad(mask, (0, padding, 0, padding), value=False)
+                rope = tuple(F.pad(table, (0, 0, 0, padding)) for table in rope)
+            x = scatter_to_sequence_parallel_region(x.transpose(0, 1).contiguous(), group=group)
+            x = x.transpose(0, 1)
         for block in self.blocks:
             x = block(x, rope, mask)
+        if self.sequence_parallel:
+            x = gather_from_sequence_parallel_region(
+                x.transpose(0, 1).contiguous(),
+                tensor_parallel_output_grad=False,
+                group=self.tensor_group,
+            )[:length].transpose(0, 1)
         x = self.norm(x)
         if self.profile == "v1":
             return x[:, 1:], x[:, 0]

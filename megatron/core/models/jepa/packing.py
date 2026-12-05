@@ -26,7 +26,12 @@ def run_block(block, hidden, mask, packed=None):
         if packed is not None:
             raise ValueError("packed physical layout must be divisible by the tensor group")
         hidden = torch.cat((hidden, hidden.new_zeros(padding, *hidden.shape[1:])), dim=0)
-        mask = torch.nn.functional.pad(mask, (0, padding), value=True)
+        if mask.size(-2) == 1:
+            mask = torch.nn.functional.pad(mask, (0, padding), value=True)
+        else:
+            mask = torch.nn.functional.pad(mask, (0, padding, 0, padding), value=True)
+            rows = torch.arange(length, length + padding, device=mask.device)
+            mask[..., rows, rows] = False
     local = scatter_to_sequence_parallel_region(hidden.contiguous(), group=group)
     encoded = block(local, attention_mask=mask, packed_seq_params=packed)
     return gather_from_sequence_parallel_region(

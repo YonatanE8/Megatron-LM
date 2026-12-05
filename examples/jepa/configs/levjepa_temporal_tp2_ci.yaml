@@ -1,0 +1,3 @@
+extends: levjepa_temporal_ci
+precision: bf16
+tensor_parallel: 2

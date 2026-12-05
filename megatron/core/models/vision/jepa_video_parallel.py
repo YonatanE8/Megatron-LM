@@ -1,0 +1,116 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Tensor-sharded video projections with dense-compatible Q/K/V checkpoint order."""
+
+import math
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
+from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
+from megatron.core.tensor_parallel.mappings import (
+    copy_to_tensor_model_parallel_region,
+    gather_from_sequence_parallel_region,
+    reduce_from_tensor_model_parallel_region,
+    reduce_scatter_to_sequence_parallel_region,
+)
+from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
+
+
+class VideoParallelLinear(nn.Linear):
+    """Map batch-first tokens using Megatron's tensor and sequence collective derivatives."""
+
+    def __init__(self, input_width, output_width, *, bias, group, sequence, row=False, parts=1):
+        ranks = group.size()
+        if (row and (input_width % ranks or parts != 1)) or (
+            not row and output_width % (ranks * parts)
+        ):
+            raise ValueError("video projection geometry is not divisible by the tensor group")
+        super().__init__(
+            input_width // ranks if row else input_width,
+            output_width if row else output_width // ranks,
+            bias=bias,
+        )
+        self.group, self.sequence, self.row, self.parts = group, sequence, row, parts
+        self.source_fan_in = input_width
+        set_tensor_model_parallel_attributes(self.weight, True, int(row), parts)
+        if self.bias is not None:
+            if row:
+                self.bias.sequence_parallel = sequence
+            else:
+                set_tensor_model_parallel_attributes(self.bias, True, 0, parts)
+        draw = int(torch.randint(0, 2**31 - 1, (), device="cpu"))
+        self.init_seed = draw + 2**31 * group.rank()
+        self.initialize()
+
+    @torch.no_grad()
+    def initialize(self, *, truncated=False):
+        """Initialize replicated geometry and distinct actual parameter shards."""
+        generator = torch.Generator(device=self.weight.device).manual_seed(self.init_seed)
+        if truncated:
+            nn.init.trunc_normal_(self.weight, std=0.02, generator=generator)
+        else:
+            bound = 1 / math.sqrt(self.source_fan_in)
+            nn.init.uniform_(self.weight, -bound, bound, generator=generator)
+        if self.bias is not None:
+            # V1 zeroes its biases. V2 projections have no bias.
+            nn.init.zeros_(self.bias)
+
+    def forward(self, inputs):
+        if self.row:
+            partial = F.linear(inputs, self.weight)
+            if self.sequence:
+                result = reduce_scatter_to_sequence_parallel_region(
+                    partial.transpose(0, 1).contiguous(), group=self.group
+                ).transpose(0, 1)
+            else:
+                result = reduce_from_tensor_model_parallel_region(partial, group=self.group)
+            return result if self.bias is None else result + self.bias
+        if self.sequence:
+            inputs = gather_from_sequence_parallel_region(
+                inputs.transpose(0, 1).contiguous(), group=self.group
+            ).transpose(0, 1)
+        else:
+            inputs = copy_to_tensor_model_parallel_region(inputs, group=self.group)
+        return F.linear(inputs, self.weight, self.bias)
+
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        """Save local Q, K and V stripes into their distinct dense row ranges."""
+        axes = {"weight": int(self.row)}
+        if not self.row and self.bias is not None:
+            axes["bias"] = 0
+        state = make_sharded_tensors_for_checkpoint(
+            self.state_dict(keep_vars=True),
+            prefix,
+            axes,
+            sharded_offsets,
+            tp_group=self.group,
+            dp_cp_group=metadata["dp_cp_group"],
+        )
+        if self.parts == 1:
+            return state
+        rank, ranks = self.group.rank(), self.group.size()
+        axis = len(sharded_offsets)
+        parts = self.parts
+
+        @torch.no_grad()
+        def split(key, tensor, replica, flattened_range):
+            if flattened_range is not None:
+                raise ValueError("video QKV requires model-space optimizer sharding")
+            return [
+                ShardedTensor.from_rank_offsets(
+                    key,
+                    chunk,
+                    *sharded_offsets,
+                    (axis, i * ranks + rank, parts * ranks),
+                    replica_id=replica,
+                    prepend_axis_num=axis,
+                )
+                for i, chunk in enumerate(tensor.chunk(parts, dim=0))
+            ]
+
+        return {
+            key: ShardedTensorFactory(key, shard.data, split, torch.cat, shard.replica_id)
+            for key, shard in state.items()
+        }
