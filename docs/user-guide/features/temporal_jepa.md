@@ -50,3 +50,7 @@ The worked example prepares both timelines of the public UCI household-power fix
 It includes runnable commands for eight-update training, a three-plus-five restart,
 encoder export, both forecast fit modes, layout selection and rollback.
 [Public-data example and commands](https://github.com/YonatanE8/Megatron-LM/blob/ye_temporal_release/examples/timeseries/README.md)
+
+## Objective-program recipes
+
+The [JEPA objective examples](../../../examples/jepa/README.md) cover shared image and clip views, regular-grid Weather prediction, and as-of temporal forecasts with independently counted raw and latent targets. Their versioned configurations and public qualification workflows are linked from the example guide.

@@ -38,7 +38,7 @@ restart() {
     mkdir -p "$dest"
     train "$profile" "$input" "$dest/control" --audit-dir "$dest/control-trace"
     train "$profile" "$input" "$dest/split" --save-interval 3 --exit-interval 3 --audit-dir "$dest/split-trace"
-    train "$profile" "$input" "$dest/split" --load "$dest/split" --audit-dir "$dest/split-trace"
+    train "$profile" "$input" "$dest/split" --load "$dest/split" --audit-dir "$dest/split-trace" --view-workers 2
     python -m examples.jepa.verify_resume --control "$dest/control" --resumed "$dest/split" \
         --control-trace "$dest/control-trace" --resumed-trace "$dest/split-trace"
     python -m examples.jepa.checkpoint export-encoder --checkpoint "$dest/control" \
@@ -104,6 +104,59 @@ case "$case_name" in
     dp_packing)
         "${four[@]}" -m pytest -q -o addopts='' tests/unit_tests/jepa_objectives/test_parallel.py \
             tests/unit_tests/jepa_objectives/test_image.py
+        ;;
+    tensor_optimizer)
+        profile=${MEGATRON_JEPA_PROFILE:-lejepa_temporal}
+        prepare "$profile" "$output/input"
+        for mode in tp2 tp2_sp tp2_sp_sharded; do
+            cfg="examples/jepa/configs/${profile}_${mode}_ci.yaml"
+            "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" \
+                --data-manifest "$output/input/manifest.json" --save "$output/$mode" \
+                --audit-dir "$output/$mode-trace"
+        done
+        ;;
+    pipeline)
+        "${four[@]}" -m pytest -q -o addopts='' \
+            tests/unit_tests/jepa_objectives/test_transport.py::test_pipeline_multiview_transport
+        ;;
+    context)
+        "${four[@]}" -m pytest -q -o addopts='' \
+            tests/unit_tests/jepa_objectives/test_transport.py::test_context_readout_ownership
+        ;;
+    benchmark_full)
+        profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
+        prepare "$profile" "$output/input"
+        manifest="$output/input/manifest.json"
+        for variant in control candidate; do
+            cfg="examples/jepa/configs/${profile}_bf16_${variant}.yaml"
+            "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
+                --save "$output/parity-$variant" --audit-dir "$output/trace-$variant" \
+                --exit-interval 8 --save-interval 8
+        done
+        diff -r "$output/trace-control" "$output/trace-candidate"
+        python -m examples.jepa.compare_layouts --control "$output/parity-control" \
+            --candidate "$output/parity-candidate" --precision bf16 > "$output/parity.json"
+        paths=()
+        for pair in 0 1 2; do
+            order=(control candidate)
+            if ((pair == 1)); then order=(candidate control); fi
+            for variant in "${order[@]}"; do
+                cfg="examples/jepa/configs/${profile}_bf16_${variant}.yaml"
+                "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
+                    --save "$output/pair-$pair-$variant" --benchmark-output "$output/pair-$pair-$variant.json"
+            done
+            paths+=("$output/pair-$pair-control.json" "$output/pair-$pair-candidate.json")
+        done
+        python -m examples.jepa.benchmark "${paths[@]}" > "$output/paired.json"
+        winner=$(python -c 'import json,sys; print("candidate" if json.load(open(sys.argv[1]))["performance_threshold_met"] else "control")' "$output/paired.json")
+        cfg="examples/jepa/configs/${profile}_bf16_${winner}.yaml"
+        "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
+            --save "$output/full"
+        python -m examples.jepa.checkpoint export-encoder --checkpoint "$output/full" --output "$output/full-encoder"
+        "${four[@]}" -m examples.jepa.fit --run-config "$cfg" --data-manifest "$manifest" \
+            --encoder "$output/full-encoder" --encoder-mode frozen --save "$output/full-probe"
+        "${four[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
+            --checkpoint "$output/full-probe" --split test --output "$output/full-metrics.json"
         ;;
     *) echo "Unknown JEPA objective case $case_name" >&2; exit 2 ;;
 esac

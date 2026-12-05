@@ -1,0 +1,62 @@
+# JEPA objective recipes
+
+The objective program combines named losses over a shared image, video or time-series encoder. A recipe specifies the views, the target source for each forecast, the reduction and the coefficient. Each additive loss divides by its own count. The optional distribution penalties operate on complete view groups. The original masked temporal recipe retains its [existing entry point](../timeseries/README.md).
+
+The [reviewed workplan](../../docs/developer/workplans/jepa-objectives/README.md) defines the public corpora, finite training schedules, required comparisons and release gates. The `*_ci.yaml` profiles are compact engineering runs. The `*_bf16_control.yaml` and `*_bf16_candidate.yaml` files specify matched workloads for qualification. Read the [validation criteria](../../docs/developer/workplans/jepa-objectives/validation.md) before using a candidate or making a performance claim.
+
+## Prepare the input
+
+Provision the public files named in [the fixture inventory](fixtures/sources.json). Preparation uses Pillow for images and a pinned FFmpeg 7.1 build or a previously verified canonical RGB release for video. Training reads immutable objects from a manifest. The Weather converter fits the normalizer on observed training rows and keeps the stable row ordinal. Use `--sentinel-preserving` for the released reference data control. For irregular series pass the UCI ZIP, or a compatible existing temporal manifest. `--irregular` applies the documented UCI thinning.
+
+```bash
+METHOD=ts_jepa_weather
+INPUT=/path/to/weather.csv
+RUN=/path/to/fresh/run
+python -m examples.jepa.prepare --recipe "$METHOD" --source "$INPUT" --output "$RUN/data"
+SPLIT="$RUN/data/manifest.json"
+CFG="examples/jepa/configs/${METHOD}_ci.yaml"
+```
+
+## Train, resume and export
+
+Run from the fork checkout in a Megatron environment with CUDA, NCCL and Transformer Engine. Supply the same resolved config, data manifest and topology on resume. Use a separate directory for alternate objectives, normalization or layouts. Store run outputs and logs on shared storage when using Slurm.
+
+```bash
+train=(python -m torch.distributed.run --standalone --nproc-per-node=4 -m examples.jepa.pretrain)
+"${train[@]}" --run-config "$CFG" --data-manifest "$SPLIT" \
+  --save "$RUN/control" --audit-dir "$RUN/control-trace"
+"${train[@]}" --run-config "$CFG" --data-manifest "$SPLIT" \
+  --save "$RUN/restart" --audit-dir "$RUN/restart-trace" --exit-interval 3 --save-interval 3
+"${train[@]}" --run-config "$CFG" --data-manifest "$SPLIT" \
+  --load "$RUN/restart" --save "$RUN/restart" --audit-dir "$RUN/restart-trace"
+
+python -m examples.jepa.verify_resume --control "$RUN/control" --resumed "$RUN/restart" \
+  --control-trace "$RUN/control-trace" --resumed-trace "$RUN/restart-trace"
+python -m examples.jepa.checkpoint export-encoder --checkpoint "$RUN/control" \
+  --source online --output "$RUN/encoder"
+```
+
+The run descriptor binds the recipe, model, view and normalization settings to the source and topology. The resume path validates the selected Megatron generation and cursor before reading a sample. Use `--ckpt-step` to select a retained generation and a fresh output directory. The standalone shared encoder exporter uses one GPU. A forecasting experiment can export its trained head by supplying `--checkpoint`, `--head`, `--encoder` and `--output` to `export-forecast-head`. The head carries the digest of the corresponding online encoder.
+
+## Fit and evaluate
+
+```bash
+for mode in frozen full; do
+  python -m torch.distributed.run --standalone --nproc-per-node=4 -m examples.jepa.fit \
+    --run-config "$CFG" --data-manifest "$SPLIT" --encoder "$RUN/encoder" \
+    --encoder-mode "$mode" --save "$RUN/$mode"
+  python -m torch.distributed.run --standalone --nproc-per-node=4 -m examples.jepa.evaluate \
+    --run-config "$CFG" --data-manifest "$SPLIT" --checkpoint "$RUN/$mode" \
+    --split test --output "$RUN/$mode.json"
+done
+```
+
+Weather reports direct prediction from measured history and recursive rollout from a fixed initial prefix. Recursive evaluation feeds back each predicted patch. Image fitting uses the last two CLS activations. Video fitting supports an attentive classifier and a separate `--task pixel_forecast` probe. The public trailer classification scorer uses clip brightness. Supply `--labels` with a labeled corpus for a different classification task. The temporal probe reports native-unit active power error and persistence.
+
+## Qualification
+
+The [functional workflow](../../tests/functional_tests/test_cases/jepa_objectives/workflow.sh) accepts a case, a public input directory and a fresh output directory. Set `MEGATRON_JEPA_PROFILE` to select one family for an individual run. The benchmark case first compares matched same-precision checkpoints and sample traces, then runs three alternating pairs with 20 warmup and 100 measured attempts. A completed timing run includes throughput, allocated memory and coverage. The full-training portion records the finite endpoint through the restored downstream evaluation.
+
+The dense entry point uses one pipeline stage and one context lane. The opt-in BF16 TP2 image and bidirectional temporal files are scale-test profiles. Their sequence-sharded and synchronous optimizer variants require a separate matched-work result. Pipeline and context transport cases exercise device-to-device gradient routing on bounded fixtures. The complete recipe support claims follow the acceptance evidence for each model and layout.
+
+Keep the pinned control release `22e0391a7ea5d703e067f694f09c9ddc5b9c56b4` and its checkpoints for rollback. Resume the control with its original CLI. To switch to another training objective, start from a separately exported encoder and create a new run.

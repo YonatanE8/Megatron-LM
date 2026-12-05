@@ -1,0 +1,30 @@
+type: basic
+format_version: 1
+maintainers: [YonatanE8]
+loggers: [stdout]
+spec:
+  name: "{test_case}_{environment}_{platforms}"
+  model: jepa_objectives
+  build: mcore-pyt-{environment}
+  nodes: 1
+  gpus: 4
+  n_repeat: 1
+  platforms: dgx_gb300
+  time_limit: 1800
+  script: |-
+    set -euo pipefail
+    cd /opt/megatron-lm
+    export PYTHONPATH="$(pwd):${{PYTHONPATH:-}}"
+    bash tests/functional_tests/test_cases/jepa_objectives/workflow.sh "{test_case}" \
+      "${{MEGATRON_JEPA_INPUT_ROOT:-/opt/data}}" "{artifacts_dir}/{test_case}"
+products:
+  - test_case: [step_contract]
+    products:
+      - environment: [dev]
+        scope: [mr-github]
+        platforms: [dgx_gb300]
+  - test_case: [train_profiles, restart_export, probe_rollout, forecast_composition, dp_packing, tensor_optimizer, pipeline, context, release_replay]
+    products:
+      - environment: [dev]
+        scope: [mr-github-broken]
+        platforms: [dgx_gb300]
