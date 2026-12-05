@@ -194,5 +194,24 @@ case "$case_name" in
             --save "$output/full"
         terminal_fit "$cfg" "$manifest" "$output"
         ;;
+    representation_quality)
+        profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
+        terminal=${MEGATRON_JEPA_TERMINAL:?set MEGATRON_JEPA_TERMINAL to the completed full run}
+        cfg=${MEGATRON_JEPA_FULL_CONFIG:-examples/jepa/configs/$profile.yaml}
+        manifest="$terminal/input/manifest.json"
+        quality=tests/functional_tests/test_cases/jepa_objectives/representation_quality.py
+        "${four[@]}" "$quality" --data-manifest "$manifest" --output "$output/initial" initialize \
+            --reference "$terminal/full-encoder" --run-config "$cfg"
+        for source in initial trained; do
+            encoder="$output/initial"
+            if [[ "$source" == trained ]]; then encoder="$terminal/full-encoder"; fi
+            "${four[@]}" "$quality" --data-manifest "$manifest" --output "$output/$source-spectrum.json" \
+                spectrum --encoder "$encoder"
+        done
+        "${four[@]}" -m examples.jepa.fit --run-config "$cfg" --data-manifest "$manifest" \
+            --encoder "$output/initial" --encoder-mode frozen --save "$output/initial-probe"
+        "${four[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
+            --checkpoint "$output/initial-probe" --split test --output "$output/initial-metrics.json"
+        ;;
     *) echo "Unknown JEPA objective case $case_name" >&2; exit 2 ;;
 esac
