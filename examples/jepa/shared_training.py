@@ -115,6 +115,7 @@ class SharedProfile:
     video_drop: str = "iid"
     prefix_limit: int | None = None
     shape_batching: bool = False
+    reuse_temporal_features: bool = False
     distributed_stats: bool = False
     tensor_parallel: int = 1
     context_parallel: int = 1
@@ -173,6 +174,10 @@ class SharedProfile:
             raise ValueError("media view thread count requires an integer in [0,16]")
         if self.view_threads and self.modality == "temporal":
             raise ValueError("parallel view transforms require an image or video profile")
+        if type(self.reuse_temporal_features) is not bool or (
+            self.reuse_temporal_features and self.modality != "temporal"
+        ):
+            raise ValueError("view feature reuse requires a temporal profile")
         if self.tensor_parallel == 2 and (
             self.profile
             not in (
@@ -818,6 +823,7 @@ class SharedTraining(Callback):
                 causal=p.profile != "lejepa_temporal",
                 future=self.future_grid,
                 device=device,
+                reuse_features=p.reuse_temporal_features,
             )
             return sample, public.views, public.queries
         return (

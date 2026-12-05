@@ -13,5 +13,4 @@ micro_batch: 4
 lr: 0.0003
 decay: 0.01
 latent_source: ema_target
-distributed_stats: true
-shape_batching: true
+reuse_temporal_features: true

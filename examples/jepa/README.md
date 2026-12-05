@@ -6,6 +6,8 @@ The [reviewed workplan](../../docs/developer/workplans/jepa-objectives/README.md
 
 Full image and video presets use four CPU threads per data owner for reading and transforming the current microbatch. Threads return views in sampler order, and the owner copies those results to its training device. Compact presets use serial transforms. The optional `--view-workers` flag controls separate ordered reader processes.
 
+The matched UCI candidate prepares normalized features once for the union of the tokens retained across views. Each view keeps its original token IDs, and bidirectional views recompute preceding-observation gaps within their own retained history.
+
 ## Prepare the input
 
 Provision the public files named in [the fixture inventory](fixtures/sources.json). Preparation uses Pillow for images and a pinned FFmpeg 7.1 build or a previously verified canonical RGB release for video. Training reads immutable objects from a manifest. The Weather converter fits the normalizer on observed training rows and keeps the stable row ordinal. Use `--sentinel-preserving` for the released reference data control. For irregular series pass the UCI ZIP, or a compatible existing temporal manifest. `--irregular` applies the documented UCI thinning.

@@ -49,7 +49,7 @@ def test_same_span_asof():
     sample = SampleKey.from_temporal_window(window, "same")
     policy = PatchPolicy({0: 8, 1: 8}, 4, 16)
 
-    def views(events):
+    def views(events, *, causal=True, reuse_features=False, epoch=0):
         return temporal_views(
             TemporalBatch(window, events),
             sample,
@@ -58,12 +58,13 @@ def test_same_span_asof():
             policy,
             [1],
             seed=17,
-            epoch=0,
+            epoch=epoch,
             global_keep=(1,),
             local_keep=(0.5, 0.5),
-            causal=True,
+            causal=causal,
             future=((5, 0),),
             schedule_stop=24,
+            reuse_features=reuse_features,
         )
 
     before = views(data)
@@ -93,6 +94,18 @@ def test_same_span_asof():
         prefix_attention_mask(before.views[0].visibility, 19, device="cpu")[0, 0].tolist()
         == expected
     )
+    for causal in (False, True):
+        for epoch in range(8):
+            dense = views(data, causal=causal, epoch=epoch)
+            shared = views(data, causal=causal, reuse_features=True, epoch=epoch)
+            assert dense.queries == shared.queries
+            for left, right in zip(dense.views, shared.views, strict=True):
+                assert left.key == right.key and left.token_ids == right.token_ids
+                assert left.visibility == right.visibility
+                for field in ("slots", "geometry", "channel", "modality"):
+                    assert torch.equal(
+                        getattr(left.payload.encoded, field), getattr(right.payload.encoded, field)
+                    ), field
 
 
 @pytest.mark.parametrize("mode", ["lejepa_temporal", "levjepa_temporal"])

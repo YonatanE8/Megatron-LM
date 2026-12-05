@@ -67,7 +67,12 @@ def main():
         ):
             raise ValueError("this benchmark measures one data-parallel group")
         identity = asdict(profile)
-        for variant in ("shape_batching", "distributed_stats", "vectorized"):
+        for variant in (
+            "shape_batching",
+            "distributed_stats",
+            "vectorized",
+            "reuse_temporal_features",
+        ):
             identity.pop(variant, None)
         identity = {
             "profile": identity,
@@ -176,6 +181,8 @@ def main():
         if profile.global_batch % (profile.micro_batch * lanes):
             raise ValueError("global batch must be divisible by local microbatch times DP")
         profile_state = asdict(profile)
+        if not weather and not profile.reuse_temporal_features:
+            del profile_state["reuse_temporal_features"]
         if not weather and profile.view_threads == 0:
             del profile_state["view_threads"]
         if weather and profile.tensor_parallel == 1:

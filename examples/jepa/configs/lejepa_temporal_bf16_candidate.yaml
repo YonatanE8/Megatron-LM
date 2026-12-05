@@ -12,5 +12,4 @@ global_batch: 16
 micro_batch: 4
 lr: 0.0003
 decay: 0.01
-distributed_stats: true
-shape_batching: true
+reuse_temporal_features: true

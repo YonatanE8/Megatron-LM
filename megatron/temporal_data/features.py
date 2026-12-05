@@ -48,6 +48,23 @@ def coordinates(keys, channels, periods_us):
     )
 
 
+def history_gap_features(events, index):
+    """Compute preceding-observation timing from the rows of one retained view."""
+    rows, keys = index.rows, index.keys
+    gap = np.zeros((len(keys), 2), dtype="<f4")
+    for c in np.unique(keys[:, 1]):
+        last = None
+        for i in np.flatnonzero(keys[:, 1] == c):
+            selected = rows[i, rows[i] >= 0]
+            first = int(events.event_time_us[selected[0]])
+            gap[i, 0] = np.log1p((first - last) / 1e6) if last is not None else 0
+            gap[i, 1] = last is None
+            observed = selected[events.observed[selected]]
+            if observed.size:
+                last = int(events.event_time_us[observed[-1]])
+    return gap
+
+
 def materialize(batch, index, channels, normalizer, policy, periods_us, *, history_gaps=True):
     """Project only retained source rows to canonical slot values and elapsed-time features."""
     rows = index.rows
@@ -92,15 +109,6 @@ def materialize(batch, index, channels, normalizer, policy, periods_us, *, histo
                         f"range for channel {c}"
                     )
         slots[token[take], slot[take], 0] = values
-        if not history_gaps:
-            continue
-        last = None
-        for i in np.flatnonzero(index.keys[:, 1] == c):
-            selected = rows[i, rows[i] >= 0]
-            first = int(events.event_time_us[selected[0]])
-            gap[i, 0] = np.log1p((first - last) / 1e6) if last is not None else 0
-            gap[i, 1] = last is None
-            observed = selected[events.observed[selected]]
-            if observed.size:
-                last = int(events.event_time_us[observed[-1]])
+    if history_gaps:
+        gap[:, :2] = history_gap_features(events, index)
     return PatchFeatures(slots, np.column_stack((geom, gap)), cid, mid)
