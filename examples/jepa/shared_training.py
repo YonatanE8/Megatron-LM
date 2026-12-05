@@ -331,7 +331,7 @@ def build_shared_encoder(
         if config.tensor_model_parallel_size > 1:
             from megatron.core.models.jepa.parallel_te import with_fp32_tensor_reductions
 
-            spec = with_fp32_tensor_reductions(spec)
+            spec = with_fp32_tensor_reductions(spec, sequence_norm_in_fp32=True)
         if config.sequence_parallel:
             attention = spec.submodules.self_attention
             spec = replace(

@@ -37,17 +37,14 @@ class FP32ReducingRowParallelLinear(TERowParallelLinear):
 class FP32ReducingLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
     """Accumulate each input's complete gradient before the BF16 cast."""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        if self.config.sequence_parallel:
-            # Core sums the independently owned sequence gradients after local backward.
-            for parameter in (self.layer_norm_weight, getattr(self, "layer_norm_bias", None)):
-                if parameter is not None:
-                    parameter.data = parameter.data.float()
-                    mark_keep_in_fp32(parameter)
+    keep_sequence_norm_in_fp32 = False
 
     def forward(self, inputs):
-        dtype = inputs.dtype
+        dtype = (
+            inputs.dtype
+            if self.keep_sequence_norm_in_fp32 and self.config.sequence_parallel
+            else self.layer_norm_weight.dtype
+        )
         width = (inputs.size(-1),)
         gamma = self.layer_norm_weight.float()
         if self.config.layernorm_zero_centered_gamma:
@@ -78,16 +75,31 @@ class FP32ReducingLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear)
         )
 
 
-def with_fp32_tensor_reductions(spec, *, reduce_input_gradient=True):
+class FP32SequenceNormColumnParallelLinear(FP32ReducingLayerNormColumnParallelLinear):
+    """Retain FP32 gradients for normalization across separately owned sequence rows."""
+
+    keep_sequence_norm_in_fp32 = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.config.sequence_parallel:
+            for parameter in (self.layer_norm_weight, getattr(self, "layer_norm_bias", None)):
+                if parameter is not None:
+                    parameter.data = parameter.data.float()
+                    mark_keep_in_fp32(parameter)
+
+
+def with_fp32_tensor_reductions(spec, *, reduce_input_gradient=True, sequence_norm_in_fp32=False):
     """Keep dense-compatible parameter names and shard only the reduction arithmetic."""
     layer = spec.submodules
     attention = layer.self_attention
     attention_modules = attention.submodules
-    qkv = (
-        FP32ReducingLayerNormColumnParallelLinear
-        if reduce_input_gradient
-        else attention_modules.linear_qkv
+    column_type = (
+        FP32SequenceNormColumnParallelLinear
+        if sequence_norm_in_fp32
+        else FP32ReducingLayerNormColumnParallelLinear
     )
+    qkv = column_type if reduce_input_gradient else attention_modules.linear_qkv
     attention = replace(
         attention,
         submodules=replace(
@@ -96,11 +108,7 @@ def with_fp32_tensor_reductions(spec, *, reduce_input_gradient=True):
     )
     mlp = layer.mlp
     mlp_modules = mlp.keywords["submodules"]
-    fc1 = (
-        FP32ReducingLayerNormColumnParallelLinear
-        if reduce_input_gradient
-        else mlp_modules.linear_fc1
-    )
+    fc1 = column_type if reduce_input_gradient else mlp_modules.linear_fc1
     options = {
         **mlp.keywords,
         "submodules": replace(
