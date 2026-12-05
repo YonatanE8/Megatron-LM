@@ -143,6 +143,17 @@ case "$case_name" in
         prepare lejepa_temporal "$output/input"
         restart lejepa_temporal_cp2_raw "$output/input/manifest.json" "$output/restart"
         ;;
+    benchmark_collectives)
+        profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
+        prepare "$profile" "$output/input"
+        manifest="$output/input/manifest.json"
+        for variant in control candidate; do
+            cfg="examples/jepa/configs/${profile}_bf16_${variant}.yaml"
+            "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
+                --save "$output/$variant" --benchmark-output "$output/$variant.json" \
+                --collective-trace "$output/$variant-collectives"
+        done
+        ;;
     benchmark_full)
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
         prepare "$profile" "$output/input"

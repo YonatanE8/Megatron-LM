@@ -31,6 +31,7 @@ def main():
     parser.add_argument("--ckpt-step", type=int)
     parser.add_argument("--audit-dir", type=Path)
     parser.add_argument("--benchmark-output", type=Path)
+    parser.add_argument("--collective-trace", type=Path)
     parser.add_argument("--view-workers", type=int, default=0)
     parser.add_argument("--latent-encoder", type=Path)
     args = parser.parse_args()
@@ -56,6 +57,8 @@ def main():
     video = not weather and profile.modality == "video"
     benchmark = None
     attempts = runner.attempts
+    if args.collective_trace is not None and args.benchmark_output is None:
+        parser.error("--collective-trace requires --benchmark-output")
     if args.benchmark_output is not None:
         if args.load is not None or args.exit_interval is not None:
             raise ValueError("matched timing requires fresh uninterrupted runs")
@@ -71,7 +74,9 @@ def main():
             "manifest_sha256": digest(args.data_manifest),
             "objective_sha256": runner.program.digest,
         }
-        benchmark = Benchmark(args.benchmark_output, identity)
+        benchmark = Benchmark(
+            args.benchmark_output, identity, collective_trace=args.collective_trace
+        )
         runner.benchmark = benchmark
         attempts = benchmark.warmup + benchmark.measured
         if runner.attempts < attempts:

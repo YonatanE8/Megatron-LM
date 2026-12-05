@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import statistics
+import tempfile
 import time
 from pathlib import Path
 
@@ -16,15 +17,48 @@ from megatron.core.utils import unwrap_model
 from megatron.training.callbacks import Callback
 
 
+def collective_activity(events):
+    """Measure NCCL device time and its overlap with other CUDA kernels."""
+    boundaries = []
+    collectives = 0
+    for event in events:
+        if event.get("cat") != "kernel" or event.get("ph") != "X":
+            continue
+        collective = "nccl" in event["name"].lower()
+        start, end = event["ts"], event["ts"] + event["dur"]
+        if end <= start:
+            continue
+        boundaries.extend(((start, collective, 1), (end, collective, -1)))
+        collectives += int(collective)
+    active = [0, 0]
+    previous = 0.0
+    total = uncovered = 0.0
+    for tick, collective, delta in sorted(boundaries):
+        if active[1]:
+            total += tick - previous
+            if not active[0]:
+                uncovered += tick - previous
+        active[collective] += delta
+        previous = tick
+    return {
+        "nccl_kernels": collectives,
+        "nccl_active_us": total,
+        "nccl_without_other_kernel_us": uncovered,
+    }
+
+
 class Benchmark(Callback):
     """Measure the slowest rank from input preparation through a completed update."""
 
-    def __init__(self, destination, descriptor, *, warmup=20, measured=100):
+    def __init__(self, destination, descriptor, *, warmup=20, measured=100, collective_trace=None):
         if warmup < 20 or measured < 100:
             raise ValueError("benchmark requires at least 20 warmup and 100 measured steps")
         self.destination, self.descriptor = destination, descriptor
         self.warmup, self.measured = warmup, measured
         self.steps = []
+        self.collective_trace = collective_trace
+        self.trace_attempt = warmup + 4
+        self.profiler = None
 
     def on_data_init_start(self, context):
         model = unwrap_model(context.model[0])
@@ -35,6 +69,14 @@ class Benchmark(Callback):
         if index >= self.warmup:
             torch.cuda.synchronize(self.device)
             torch.cuda.reset_peak_memory_stats(self.device)
+            if self.collective_trace is not None and index == self.trace_attempt:
+                self.profiler = torch.profiler.profile(
+                    activities=[
+                        torch.profiler.ProfilerActivity.CPU,
+                        torch.profiler.ProfilerActivity.CUDA,
+                    ]
+                )
+                self.profiler.start()
             self.started = time.perf_counter()
         result = build(index, iterator)
         self.prepared = time.perf_counter()
@@ -47,6 +89,8 @@ class Benchmark(Callback):
             raise ValueError("benchmark work includes a skipped optimizer attempt")
         torch.cuda.synchronize(self.device)
         end = time.perf_counter()
+        if self.profiler is not None:
+            self.profiler.stop()
         maxima = torch.tensor(
             [
                 end - self.started,
@@ -77,6 +121,22 @@ class Benchmark(Callback):
                 "work_digest": work_digest,
             }
         )
+        if self.profiler is not None:
+            self.write_collective_trace(attempt)
+
+    def write_collective_trace(self, attempt):
+        """Summarize one steady update before adding any timing-report collectives."""
+        with tempfile.TemporaryDirectory() as temporary:
+            trace = Path(temporary) / "cuda.json"
+            self.profiler.export_chrome_trace(str(trace))
+            activity = collective_activity(json.loads(trace.read_text())["traceEvents"])
+        self.profiler = None
+        if self.group.size() > 1 and activity["nccl_kernels"] == 0:
+            raise ValueError("the requested trace captured no NCCL kernels")
+        self.collective_trace.mkdir(parents=True, exist_ok=True)
+        path = self.collective_trace / f"rank-{dist.get_rank()}.json"
+        with path.open("xb") as stream:
+            stream.write(json_bytes({"attempt": attempt, **activity}) + b"\n")
 
     def on_train_end(self, _context):
         if len(self.steps) != self.measured:
@@ -91,6 +151,7 @@ class Benchmark(Callback):
                             "steps": self.steps,
                             "device": torch.cuda.get_device_name(self.device),
                             "devices": self.group.size(),
+                            "collective_diagnostic": self.collective_trace is not None,
                         }
                     )
                     + b"\n"
@@ -104,6 +165,8 @@ def compare_pairs(paths):
     reports = [json.loads(Path(path).read_text()) for path in paths]
 
     def summarize(report):
+        if report.get("collective_diagnostic"):
+            raise ValueError("collective diagnostics must be run separately from paired timing")
         steps = report["steps"]
         if report["warmup"] < 20 or len(steps) < 100:
             raise ValueError("incomplete paired measurement")
