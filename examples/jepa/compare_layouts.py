@@ -60,15 +60,24 @@ def main():
     parser.add_argument("--control", required=True, type=Path)
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--precision", required=True, choices=("fp32", "bf16"))
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     with TemporaryDirectory() as scratch:
         dist.init_process_group(
             "nccl", rank=0, world_size=1, init_method=f"file://{scratch}/compare"
         )
         try:
-            print(json.dumps(compare_layouts(**vars(args)), sort_keys=True))
+            report = json.dumps(
+                compare_layouts(args.control, args.candidate, precision=args.precision),
+                sort_keys=True,
+            )
         finally:
             dist.destroy_process_group()
+    if args.output is None:
+        print(report)
+    else:
+        with args.output.open("x", encoding="utf-8") as stream:
+            stream.write(report + "\n")
 
 
 if __name__ == "__main__":

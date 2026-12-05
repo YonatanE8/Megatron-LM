@@ -102,7 +102,8 @@ def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
         initial = root / "initial"
         shards = model.sharded_state_dict(metadata=metadata)
         if tensor_ranks == 1:
-            initial.mkdir(exist_ok=True)
+            if dist.get_rank() == 0:
+                initial.mkdir(parents=True)
             dist.barrier()
             dist_checkpointing.save(shards, str(initial))
         else:
@@ -150,7 +151,6 @@ def _close(actual, expected, name):
 @pytest.mark.parametrize("profile", ("lejepa_image", "lejepa_temporal"))
 def test_weight_aligned_tensor_layouts(profile, tmp_path_dist_ckpt):
     root = tmp_path_dist_ckpt / profile
-    root.mkdir(exist_ok=True)
     dense = _run(profile, 1, False, root=root, tag="dense")
     for sequence_parallel in (False, True):
         candidate = _run(profile, 2, sequence_parallel, root=root, tag=f"tp-sp-{sequence_parallel}")

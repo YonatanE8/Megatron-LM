@@ -155,7 +155,7 @@ case "$case_name" in
         done
         diff -r "$output/trace-control" "$output/trace-candidate"
         python -m examples.jepa.compare_layouts --control "$output/parity-control" \
-            --candidate "$output/parity-candidate" --precision bf16 > "$output/parity.json"
+            --candidate "$output/parity-candidate" --precision bf16 --output "$output/parity.json"
         paths=()
         for pair in 0 1 2; do
             order=(control candidate)
