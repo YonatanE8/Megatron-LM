@@ -12,6 +12,49 @@ from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.transformer_block import TransformerBlock
 
 
+def _ema_state(module):
+    state = dict(module.named_parameters())
+    for name, value in module.named_buffers():
+        path, _, leaf = name.rpartition(".")
+        if leaf not in module.get_submodule(path)._non_persistent_buffers_set:
+            state[name] = value
+    return state
+
+
+@torch.no_grad()
+def copy_ema_state(online_encoder, target_encoder, momentum):
+    """Update matching persistent parameters and buffers on local FP32 EMA shards."""
+    online = _ema_state(online_encoder)
+    targets = _ema_state(target_encoder)
+    if online.keys() != targets.keys():
+        raise ValueError("encoder and EMA state keys differ")
+    groups = defaultdict(list)
+    for name, target in targets.items():
+        src = online[name]
+        if src.shape != target.shape:
+            raise ValueError(f"shard shape mismatch for {name}")
+        if target.is_floating_point() and target.dtype != torch.float32:
+            raise ValueError(f"EMA lost FP32 precision: {name}")
+        groups[target.device, target.dtype, src.dtype].append((target, src))
+    for (_, dtype, src_dtype), pairs in groups.items():
+        if not dtype.is_floating_point or momentum == 0:
+            dst, src = zip(*pairs)
+            torch._foreach_copy_(dst, src)
+            continue
+        # Cast only local source shards. Bound temporary FP32 storage to 16 MiB
+        # per group or one larger parameter, including on the distributed optimizer.
+        dst, src, cast_bytes = [], [], 0
+        for target, online_value in pairs:
+            extra = 0 if src_dtype == dtype else target.nbytes
+            if dst and cast_bytes + extra > 16 * 1024**2:
+                torch._foreach_lerp_(dst, src, 1 - momentum)
+                dst, src, cast_bytes = [], [], 0
+            dst.append(target)
+            src.append(online_value.float())
+            cast_bytes += extra
+        torch._foreach_lerp_(dst, src, 1 - momentum)
+
+
 class Predictor(MegatronModule):
     """Predict a whole public query grid, including its currently unsupervised coordinates."""
 
@@ -93,46 +136,11 @@ class JointEmbeddingModel(MegatronModule):
         self.target_ema.eval()
         return self
 
-    @staticmethod
-    def _ema_state(module):
-        state = dict(module.named_parameters())
-        for name, value in module.named_buffers():
-            path, _, leaf = name.rpartition(".")
-            if leaf not in module.get_submodule(path)._non_persistent_buffers_set:
-                state[name] = value
-        return state
+    _ema_state = staticmethod(_ema_state)
 
     @torch.no_grad()
     def _copy_online(self, momentum):
-        online = self._ema_state(self.online)
-        targets = self._ema_state(self.target_ema)
-        if online.keys() != targets.keys():
-            raise ValueError("encoder and EMA state keys differ")
-        groups = defaultdict(list)
-        for name, target in targets.items():
-            src = online[name]
-            if src.shape != target.shape:
-                raise ValueError(f"shard shape mismatch for {name}")
-            if target.is_floating_point() and target.dtype != torch.float32:
-                raise ValueError(f"EMA lost FP32 precision: {name}")
-            groups[target.device, target.dtype, src.dtype].append((target, src))
-        for (_, dtype, src_dtype), pairs in groups.items():
-            if not dtype.is_floating_point or momentum == 0:
-                dst, src = zip(*pairs)
-                torch._foreach_copy_(dst, src)
-                continue
-            # Cast only local source shards. Bound temporary FP32 storage to 16 MiB
-            # per group or one larger parameter, including on the distributed optimizer.
-            dst, src, cast_bytes = [], [], 0
-            for target, online_value in pairs:
-                extra = 0 if src_dtype == dtype else target.nbytes
-                if dst and cast_bytes + extra > 16 * 1024**2:
-                    torch._foreach_lerp_(dst, src, 1 - momentum)
-                    dst, src, cast_bytes = [], [], 0
-                dst.append(target)
-                src.append(online_value.float())
-                cast_bytes += extra
-            torch._foreach_lerp_(dst, src, 1 - momentum)
+        copy_ema_state(self.online, self.target_ema, momentum)
 
     def _shard_layout(self, module):
         if not hasattr(module, "sharded_state_dict"):
