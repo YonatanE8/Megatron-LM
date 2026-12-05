@@ -6,7 +6,9 @@ import json
 import os
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch.nn import functional as F
@@ -14,6 +16,7 @@ from torch.nn import functional as F
 from examples.jepa.config import read_profile
 from examples.jepa.shared_training import MINUTE, SharedProfile, SharedTraining
 from megatron.core import parallel_state
+from megatron.core.models.jepa.multiview import PublicViews
 from megatron.core.models.jepa.objectives import TargetSource
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -47,6 +50,66 @@ def raw_oracle(runner, query):
     latest = max(candidates, key=lambda i: (rows.available_time_us[i], -rows.source_seq[i]))
     stats = dataset.normalizer["0"]
     return torch.tensor([[(float(rows.value[latest]) - stats["mean"]) / stats["scale"]]])
+
+
+@torch.no_grad()
+def check_public_prefix(runner, index, public, query, raw):
+    """Perturb actual excluded values and flags on a prepared UCI timeline."""
+    dataset = runner.temporal
+    sample = query.sample
+    cutoff = dataset.splits["intervals"]["train"][1]
+    actual = dataset.read_window(
+        runner.sources["train"][index], evidence_end_us=min(sample.origin + 9 * MINUTE, cutoff)
+    )
+    events = actual.events
+    outside = (
+        (events.event_time_us >= sample.stop)
+        | (events.event_time_us > sample.origin)
+        | ~events.available_time_known
+        | (events.available_time_us > sample.origin)
+    )
+    changed_power = outside & events.observed & (events.channel_id == 0)
+    assert changed_power.any()
+    values = events.value.copy()
+    values[changed_power] += 0.37
+    flags = events.flag_value.copy()
+    flags[outside] = ~flags[outside]
+    altered = replace(actual, events=replace(events, value=values, flag_value=flags))
+
+    def public_from(record):
+        window, views, queries = runner._sample("train", index, 0, index, record)
+        return PublicViews((window,), views, queries)
+
+    def predict(batch):
+        encoding = runner.model.encode_views(batch)
+        return runner.model.heads["power_5m"](
+            {sample: encoding.outputs[0].readout}, (query,)
+        ).values
+
+    perturbed = public_from(altered)
+    assert public.samples == perturbed.samples and public.queries == perturbed.queries
+    for original, changed in zip(public.views, perturbed.views, strict=True):
+        assert (original.key, original.token_ids, original.visibility) == (
+            changed.key,
+            changed.token_ids,
+            changed.visibility,
+        )
+        for field in ("slots", "geometry", "channel", "modality"):
+            assert torch.equal(
+                getattr(original.payload.encoded, field), getattr(changed.payload.encoded, field)
+            ), field
+    forecast = predict(public)
+    torch.testing.assert_close(predict(perturbed), forecast, atol=0, rtol=0)
+    with patch.object(dataset, "read_window", return_value=altered):
+        changed_raw, _ = runner._targets(perturbed, "train")[query]
+    assert changed_raw.valid.item() and not torch.equal(changed_raw.values, raw.values)
+
+    past = ~outside & events.observed & (events.channel_id == 0)
+    assert np.any(past)
+    values[past] += 1.5
+    positive = public_from(replace(actual, events=replace(events, value=values)))
+    assert not torch.equal(predict(positive), forecast)
+    return {"excluded_rows": int(outside.sum()), "altered_power_rows": int(changed_power.sum())}
 
 
 def check(profile_path, manifest, groups, device):
@@ -151,7 +214,10 @@ def check(profile_path, manifest, groups, device):
                 repeated_terms[name].total, real_terms[name].total, atol=0, rtol=0
             )
     assert all(param.grad is None for param in model.forecast_ema.parameters())
-    return {"profile": profile.profile, "query": list(query.coordinate), "terms": results}
+    report = {"profile": profile.profile, "query": list(query.coordinate), "terms": results}
+    if profile.modality == "temporal":
+        report["asof"] = check_public_prefix(runner, index, public, query, raw)
+    return report
 
 
 def main():
