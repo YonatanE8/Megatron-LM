@@ -54,6 +54,24 @@ terminal_fit() {
         --checkpoint "$dest/full-probe" --split test --output "$dest/full-metrics.json"
 }
 
+verify_video() {
+    local manifest=$1 fit=$2 metrics=$3 result=$4
+    python tests/functional_tests/test_cases/jepa_objectives/verify_video_probe.py \
+        --manifest "$manifest" --checkpoint "$fit" --metrics "$metrics" --output "$result"
+}
+
+fit_video_pixels() {
+    local cfg=$1 manifest=$2 encoder=$3 dest=$4
+    shift 4
+    "${four[@]}" -m examples.jepa.fit --run-config "$cfg" --data-manifest "$manifest" \
+        --encoder "$encoder" --encoder-mode frozen --task pixel_forecast --save "$dest/pixels" "$@"
+    python tests/functional_tests/test_cases/jepa_objectives/verify_fit_state.py \
+        --fit "$dest/pixels" --encoder "$encoder" --mode frozen --output "$dest/pixels-state.json"
+    "${four[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
+        --checkpoint "$dest/pixels" --split test --output "$dest/pixels.json"
+    verify_video "$manifest" "$dest/pixels" "$dest/pixels.json" "$dest/pixels-oracle.json"
+}
+
 case "$case_name" in
     step_contract|step_overflow)
         program=tests/functional_tests/test_cases/jepa_objectives/step_contract.py
@@ -104,7 +122,13 @@ case "$case_name" in
                     --output "$output/$mode-state.json"
                 "${four[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
                     --checkpoint "$output/$mode" --split test --output "$output/$mode.json"
+                if [[ "$profile" == levjepa_video* ]]; then
+                    verify_video "$manifest" "$output/$mode" "$output/$mode.json" "$output/$mode-oracle.json"
+                fi
             done
+            if [[ "$profile" == levjepa_video* ]]; then
+                fit_video_pixels "$cfg" "$manifest" "$output/restart/encoder" "$output" --epochs 2
+            fi
         fi
         ;;
     forecast_composition)
@@ -242,6 +266,14 @@ PY
         "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
             --save "$output/full"
         terminal_fit "$cfg" "$manifest" "$output"
+        ;;
+    video_terminal_audits)
+        terminal=${MEGATRON_JEPA_TERMINAL:?set MEGATRON_JEPA_TERMINAL to the completed full run}
+        read -r cfg < "$terminal/config-name"
+        manifest="$terminal/input/manifest.json"
+        verify_video "$manifest" "$terminal/full-probe" "$terminal/full-metrics.json" "$output/frozen-oracle.json"
+        verify_video "$manifest" "$terminal/full-finetune" "$terminal/full-finetune-metrics.json" "$output/full-oracle.json"
+        fit_video_pixels "$cfg" "$manifest" "$terminal/full-encoder" "$output"
         ;;
     representation_quality)
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}

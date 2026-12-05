@@ -46,6 +46,13 @@ def verify(root, original, mode):
     encoder_moments = [x for key, x in state.items() if "exp_avg.encoder." in key]
     if not any(bool(tensor.count_nonzero()) for tensor in head_moments):
         raise ValueError("fit checkpoint has no observed head update")
+    if binding.get("task") == "video_classification":
+        for parameter in ("query", "attentive.in_proj_weight"):
+            moments = [
+                value for key, value in state.items() if key.endswith(f"exp_avg.{parameter}")
+            ]
+            if len(moments) != 1 or not bool(moments[0].count_nonzero()):
+                raise ValueError(f"video classification fit did not update {parameter}")
     if mode == "frozen":
         if encoder_moments or changed:
             raise ValueError("frozen fit changed encoder weights or optimizer membership")
