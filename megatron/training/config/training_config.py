@@ -14,6 +14,9 @@ class TrainingConfig:
     Globally empty batches consume their samples and skip the optimizer and scheduler.
     """
 
+    report_objective_components: bool = False
+    """Report independently counted losses alongside the optimizer support gate."""
+
     check_optimizer_step_success: bool = True
     """Synchronize optimizer-step success across model-parallel ranks before advancing the scheduler.
     Disabling this uses each rank's local result and requires consistent results across ranks.

@@ -84,6 +84,8 @@ class Fitting(Pretraining):
     """Forecast every scheduled coordinate from the prefix, then join independent labels."""
 
     metric = "supervised"
+    uses_masked_predictor = False
+    supports_tensor_parallel = False
 
     def __init__(self, data, options):
         super().__init__(data)

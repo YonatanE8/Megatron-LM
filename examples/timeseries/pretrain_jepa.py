@@ -73,6 +73,8 @@ class Pretraining:
     """Own the example providers and keep checkpointed sample progress in TrainState."""
 
     metric = "latent_mae"
+    uses_masked_predictor = True
+    supports_tensor_parallel = True
     transfer_fields = staticmethod(share_fields)
     _features = ((torch.float32, 3), (torch.float32, 2), (torch.int64, 1), (torch.int64, 1))
     _pipeline_wire = ((torch.int64, 1), (torch.float32, 2)) + ((torch.int64, 1),) * 3
@@ -418,7 +420,7 @@ def launch(recipe, data, options, rest, *, callbacks):
     )
     recipe.layout = getattr(options, "layout", "dense")
     recipe.micro_batch = args.micro_batch_size
-    if recipe.metric == "latent_mae" and cfg.pool_weights and any(cfg.pool_weights.values()):
+    if recipe.uses_masked_predictor and cfg.pool_weights and any(cfg.pool_weights.values()):
         if (
             recipe.layout != "dense"
             or args.tensor_model_parallel_size != 1
@@ -430,7 +432,7 @@ def launch(recipe, data, options, rest, *, callbacks):
         args.hidden_dropout
         or args.attention_dropout
         or (
-            recipe.metric == "latent_mae"
+            recipe.uses_masked_predictor
             and (
                 cfg.predictor_hidden_dropout is not None
                 or cfg.predictor_attention_dropout is not None
@@ -441,7 +443,7 @@ def launch(recipe, data, options, rest, *, callbacks):
             "encoder_hidden": args.hidden_dropout,
             "encoder_attention": args.attention_dropout,
         }
-        if recipe.metric == "latent_mae":
+        if recipe.uses_masked_predictor:
             data.contract["dropout"].update(
                 predictor_hidden=cfg.predictor_hidden_dropout,
                 predictor_attention=cfg.predictor_attention_dropout,
@@ -483,7 +485,7 @@ def launch(recipe, data, options, rest, *, callbacks):
             )
         data.contract["pipeline_parallel"] = 2
     if args.tensor_model_parallel_size > 1:
-        if recipe.metric != "latent_mae":
+        if not recipe.supports_tensor_parallel:
             raise ValueError("standalone supervised encoder imports require TP1")
         data.contract["tensor_parallel"] = args.tensor_model_parallel_size
         data.contract["sequence_parallel"] = args.sequence_parallel
@@ -540,7 +542,7 @@ def launch(recipe, data, options, rest, *, callbacks):
             data.contract.pop("epoch_schedule")
         generation = complete_iteration(
             args.load,
-            require_teacher=recipe.metric == "latent_mae",
+            require_teacher=recipe.uses_masked_predictor,
             step=full.checkpoint.ckpt_step,
             require_cursor=True,
         )

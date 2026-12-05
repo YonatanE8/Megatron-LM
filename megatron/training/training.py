@@ -3070,7 +3070,9 @@ def _supervision_report(metric, numerator, count):
     }
 
 
-def _reduce_microbatch_losses(losses_reduced, *, is_sft, sft_loss_log_mode, group):
+def _reduce_microbatch_losses(
+    losses_reduced, *, is_sft, sft_loss_log_mode, group, allow_empty_support=False
+):
     """Average the per-microbatch losses of a step for reporting.
 
     ``is_sft`` is the data section's SFT family (``cfg.data.is_sft()``). For the
@@ -3120,7 +3122,8 @@ def _reduce_microbatch_losses(losses_reduced, *, is_sft, sft_loss_log_mode, grou
             else:
                 val = torch.vstack(val).sum(dim=0)
                 torch.distributed.all_reduce(val, group=group)
-                loss_reduced[key] = val[0] / val[1]
+                divisor = val[1].clamp_min(1) if allow_empty_support else val[1]
+                loss_reduced[key] = val[0] / divisor
         elif val[0].numel() == 1:
             # legacy behavior, we average over the number of microbatches
             val = torch.cat(val).mean()
@@ -3456,7 +3459,20 @@ def train_step(
     if is_last_stage and losses_reduced:
         # Average loss across microbatches.
         # Last stage may have no loss (e.g. MIMO encoder-grid ranks).
-        if supervision is not None:
+        if supervision is not None and cfg.train.report_objective_components:
+            component_reports = [
+                {key: value for key, value in report.items() if key != metric}
+                for report in losses_reduced
+            ]
+            loss_reduced = _reduce_microbatch_losses(
+                component_reports,
+                is_sft=False,
+                sft_loss_log_mode="token-weighted",
+                group=dp_cp_group,
+                allow_empty_support=True,
+            )
+            loss_reduced.update(_supervision_report(metric, *supervision))
+        elif supervision is not None:
             loss_reduced = _supervision_report(metric, *supervision)
         else:
             loss_reduced = _reduce_microbatch_losses(
