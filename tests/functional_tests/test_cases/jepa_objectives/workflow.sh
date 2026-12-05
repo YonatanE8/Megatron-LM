@@ -117,6 +117,10 @@ case "$case_name" in
                 --audit-dir "$output/$timeline-trace"
         done
         ;;
+    validation_aggregation)
+        "${four[@]}" --log-dir="$output/ranks" --tee 3 -m pytest -q -o addopts='' \
+            tests/unit_tests/jepa_objectives/test_validation.py::test_fixed_batch_validation_aggregation
+        ;;
     validation_isolation)
         profile=shared_temporal_forecast
         prepare "$profile" "$output/input"

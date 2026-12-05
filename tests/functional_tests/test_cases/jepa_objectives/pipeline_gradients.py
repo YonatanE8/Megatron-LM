@@ -22,6 +22,73 @@ from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 
+class EmptyPipelineTargets(SharedTraining):
+    """Keep one scheduled query batch while removing its owned raw observations."""
+
+    def next_train_iterator(self, attempt, current):
+        self.empty_attempt = attempt == 1
+        return super().next_train_iterator(attempt, current)
+
+    def _targets(self, batch, split):
+        targets = super()._targets(batch, split)
+        if split == "train" and self.empty_attempt:
+            return {
+                query: (replace(raw, valid=torch.zeros_like(raw.valid)), latent)
+                for query, (raw, latent) in targets.items()
+            }
+        return targets
+
+    def on_train_step_start(self, context):
+        super().on_train_step_start(context)
+        if self.empty_attempt and self.loss_owner:
+            self.head_before = {
+                name: value.detach().clone()
+                for name, value in self.model.heads.state_dict().items()
+            }
+            self.clock_before = self.model.head_successful_updates.detach().clone()
+
+    def on_train_step_end(self, context):
+        super().on_train_step_end(context)
+        if self.empty_attempt:
+            assert not context.skipped_iter
+            if self.loss_owner:
+                assert not self.head_clock.active
+                assert torch.equal(self.model.head_successful_updates, self.clock_before)
+                assert all(
+                    torch.equal(value, self.head_before[name])
+                    for name, value in self.model.heads.state_dict().items()
+                )
+            print(
+                f"rank {dist.get_rank()} accepted the shared step with empty raw targets",
+                flush=True,
+            )
+
+
+def check_empty_targets(manifest, output):
+    args = [
+        "pretrain",
+        "--run-config",
+        "examples/jepa/configs/levjepa_temporal_pp2_raw_ci.yaml",
+        "--data-manifest",
+        str(manifest),
+        "--save",
+        str(output),
+        "--exit-interval",
+        "3",
+        "--save-interval",
+        "3",
+    ]
+    with (
+        patch("examples.jepa.pretrain.SharedTraining", EmptyPipelineTargets),
+        patch.object(sys, "argv", args),
+    ):
+        try:
+            pretrain()
+        except SystemExit as exc:
+            assert exc.code == 0
+    assert (output / "latest_checkpointed_iteration.txt").read_text().strip() == "3"
+
+
 def check_reader_failure(manifest, output):
     """Inject one reader's I/O error before the ordinary pipeline schedule."""
     rank = int(os.environ["RANK"])
@@ -105,7 +172,7 @@ def close(actual, expected, name):
     return (actual - expected).abs().max().item()
 
 
-def run(profile, manifest, checkpoint, device):
+def run(profile, manifest, checkpoint, device, *, frozen_downstream=False):
     parallel_state.initialize_model_parallel()
     try:
         dense, batches, dp = model_and_inputs(
@@ -117,6 +184,8 @@ def run(profile, manifest, checkpoint, device):
         dist_checkpointing.save(
             dense.sharded_state_dict(metadata={"dp_cp_group": dp.dp_cp}), str(checkpoint)
         )
+        if frozen_downstream:
+            dense.online.block.layers[-1].requires_grad_(False)
         captured, controls = [], []
 
         def remember(_layer, _args, output):
@@ -156,6 +225,8 @@ def run(profile, manifest, checkpoint, device):
         stage, batches, groups = model_and_inputs(profile, manifest, device)
         scope = stage.sharded_state_dict(metadata={"dp_cp_group": groups.dp_cp})
         stage.load_state_dict(dist_checkpointing.load(scope, str(checkpoint)), strict=True)
+        if frozen_downstream and not stage.first:
+            stage.online.block.layers[-1].requires_grad_(False)
         peer = dist.get_global_rank(groups.pp, 1 - groups.pp.rank())
         measurements = []
         failures = []
@@ -222,10 +293,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--checkpoint", required=True, type=Path)
-    parser.add_argument("--reader-failure", action="store_true")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--reader-failure", action="store_true")
+    scenario.add_argument("--empty-targets", action="store_true")
+    scenario.add_argument("--frozen-downstream", action="store_true")
     args = parser.parse_args()
     if args.reader_failure:
         check_reader_failure(args.manifest, args.checkpoint)
+        return
+    if args.empty_targets:
+        check_empty_targets(args.manifest, args.checkpoint)
         return
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
@@ -234,7 +311,13 @@ def main():
         profile = SharedProfile(
             **read_profile(Path("examples/jepa/configs/levjepa_temporal_pp2_raw_ci.yaml"))
         )
-        run(profile, args.manifest, args.checkpoint, device)
+        run(
+            profile,
+            args.manifest,
+            args.checkpoint,
+            device,
+            frozen_downstream=args.frozen_downstream,
+        )
     finally:
         dist.destroy_process_group()
 

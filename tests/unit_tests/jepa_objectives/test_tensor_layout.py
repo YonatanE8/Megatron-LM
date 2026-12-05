@@ -126,6 +126,7 @@ def _run(
     root,
     tag,
     context_ranks=1,
+    context_communication=None,
     readouts_only=False,
     packed_control=False,
 ):
@@ -140,6 +141,7 @@ def _run(
             num_attention_heads=4,
             tensor_model_parallel_size=tensor_ranks,
             context_parallel_size=context_ranks,
+            cp_comm_type=context_communication,
             sequence_parallel=sequence_parallel,
             attention_backend=AttnBackend.fused if readouts_only else AttnBackend.auto,
             params_dtype=torch.bfloat16,
@@ -293,7 +295,17 @@ def test_weight_aligned_context_packed_control(tmp_path_dist_ckpt):
     _compare_context(tmp_path_dist_ckpt / "context-packed-control", packed_control=True)
 
 
-def _compare_context(root, *, packed_control):
+@pytest.mark.parametrize("communication", ("a2a", "all_gather"))
+def test_weight_aligned_context_communication(communication, tmp_path_dist_ckpt):
+    """Compare the alternative fused attention exchanges with the same dense control."""
+    _compare_context(
+        tmp_path_dist_ckpt / f"context-{communication}",
+        packed_control=False,
+        context_communication=communication,
+    )
+
+
+def _compare_context(root, *, packed_control, context_communication=None):
     dense = _run(
         "lejepa_temporal",
         1,
@@ -304,7 +316,14 @@ def _compare_context(root, *, packed_control):
         packed_control=packed_control,
     )
     candidate = _run(
-        "lejepa_temporal", 1, False, root=root, tag="cp2", context_ranks=2, readouts_only=True
+        "lejepa_temporal",
+        1,
+        False,
+        root=root,
+        tag="cp2",
+        context_ranks=2,
+        context_communication=context_communication,
+        readouts_only=True,
     )
     for i, (actual, expected) in enumerate(zip(candidate[0], dense[0], strict=True)):
         _close(actual, expected, f"context view {i} readout")
