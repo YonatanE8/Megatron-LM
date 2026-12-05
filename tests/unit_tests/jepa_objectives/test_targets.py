@@ -2,8 +2,10 @@
 """X14: loss-only joins with deterministic ties and retained unsupported queries."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
+import torch
 
 from examples.jepa.targets import (
     ScalarTarget,
@@ -11,7 +13,19 @@ from examples.jepa.targets import (
     next_video_query,
     scalar_supervision,
 )
-from megatron.core.models.jepa.multiview import QueryKey, SampleKey
+from megatron.core.models.jepa.forecast import FixedQueryForecastHead
+from megatron.core.models.jepa.multiview import (
+    EncodedViews,
+    Encoding,
+    PublicViews,
+    QueryKey,
+    SampleKey,
+    Supervision,
+    ViewKey,
+    ViewRole,
+)
+from megatron.core.models.jepa.objectives import TargetSource
+from megatron.core.models.jepa.terms import MaskedRegression
 from megatron.temporal_data.schema import EventBatch
 
 
@@ -46,3 +60,56 @@ def test_future_join():
     assert next_video_query(
         replace(sample, origin=30), start=0, frames=16, stride=2
     ).coordinate == (31,)
+
+
+def test_partial_rgb_support_reaches_trainer():
+    from examples.jepa.shared_training import SharedTraining
+
+    origin = SampleKey("clip", "1", "train", "entity", "video", "prefix", 0, 16, 15)
+    samples = (origin, replace(origin, draw=1))
+    queries = tuple(QueryKey(sample, 1, (16,)) for sample in samples)
+    readouts = torch.tensor(((1.0, 2.0), (3.0, -1.0)), dtype=torch.float64, requires_grad=True)
+    encoded = EncodedViews(
+        tuple(ViewKey(sample, 0, ViewRole.GLOBAL, "observed") for sample in samples),
+        tuple(Encoding(row[None], row) for row in readouts),
+    )
+    head = FixedQueryForecastHead(2, (3, 1, 2)).double()
+    with torch.no_grad():
+        head.weight.copy_(torch.arange(12, dtype=torch.float64).reshape(6, 2) / 8)
+        head.bias.zero_()
+    recipe = SharedTraining.__new__(SharedTraining)
+    recipe.context_group = None
+    recipe.device = torch.device("cpu")
+    recipe.target_channels = {}
+    term = SimpleNamespace(name="pixels", head="rgb", kind="raw_mse", target="next_frame")
+    recipe.auxiliary = (
+        SimpleNamespace(spec=term, target=SimpleNamespace(source=TargetSource.RAW)),
+    )
+    recipe.model = SimpleNamespace(
+        terms={"pixels": MaskedRegression("raw_mse")}, heads={"rgb": head}
+    )
+    values = torch.arange(12, dtype=torch.float64).reshape(2, 3, 1, 2) / 3
+    partial = torch.zeros_like(values[:1], dtype=torch.bool)
+    partial[0, 0, 0, 1] = partial[0, 2, 0, 0] = True
+    values[:1][~partial] = float("nan")
+    evidence = {
+        queries[0]: (Supervision(queries[:1], values[:1], partial, "RGB/255", 1), None),
+        queries[1]: (
+            Supervision(queries[1:], values[1:], torch.tensor([True]), "RGB/255", 1),
+            None,
+        ),
+    }
+    batch = PublicViews(samples, (), queries)
+    actual = recipe._aux_losses(encoded, batch, evidence)["pixels"]
+    mask = torch.cat((partial, torch.ones_like(partial)))
+    prediction = (readouts @ head.weight.T + head.bias).reshape_as(values)
+    expected = (prediction[mask] - values[mask]).square().sum()
+    assert actual.count.item() == 8
+    torch.testing.assert_close(actual.total, expected, atol=1e-9, rtol=1e-7)
+    params = [readouts, *head.parameters()]
+    for measured, oracle in zip(
+        torch.autograd.grad(actual.total, params),
+        torch.autograd.grad(expected, params),
+        strict=True,
+    ):
+        torch.testing.assert_close(measured, oracle, atol=1e-9, rtol=1e-7)

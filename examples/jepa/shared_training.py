@@ -1001,8 +1001,10 @@ class SharedTraining(Callback):
                     if labels
                     else prediction.values.detach()
                 )
-                valid = torch.tensor(
-                    [bool(y.valid[0]) for y in labels], device=self.device, dtype=torch.bool
+                valid = (
+                    torch.cat([y.element_validity() for y in labels]).to(self.device)
+                    if labels
+                    else torch.zeros_like(prediction.values, dtype=torch.bool)
                 )
                 delivered = prediction.values
                 if spec.kind == "raw_mae" and spec.target == "raw_power_5m":
@@ -1191,7 +1193,7 @@ class SharedTraining(Callback):
         local_counts = {
             term.spec.name: sum(
                 (
-                    int(bool(raw.valid[0])) * raw.values[0].numel()
+                    int(raw.element_validity().sum())
                     if term.target.source == TargetSource.RAW
                     else int(latent is not None)
                 )

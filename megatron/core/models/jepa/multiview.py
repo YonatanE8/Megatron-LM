@@ -203,6 +203,13 @@ class Supervision:
         if not self.unit or type(self.transform_version) is not int or self.transform_version < 1:
             raise ValueError("target unit and positive integer transform version are required")
 
+    def element_validity(self):
+        """Expand row admission to the exact scalar elements supervised by this target."""
+        shape = self.values.shape
+        if self.valid.shape == shape:
+            return self.valid
+        return self.valid.reshape((len(self.keys),) + (1,) * (len(shape) - 1)).expand(shape)
+
 
 @dataclass(frozen=True)
 class Encoding:
