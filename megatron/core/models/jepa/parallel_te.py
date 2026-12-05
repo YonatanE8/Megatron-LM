@@ -16,6 +16,7 @@ from megatron.core.tensor_parallel.mappings import (
     reduce_from_tensor_model_parallel_region,
     reduce_scatter_to_sequence_parallel_region,
 )
+from megatron.core.transformer.module import mark_keep_in_fp32
 
 
 class FP32ReducingRowParallelLinear(TERowParallelLinear):
@@ -36,8 +37,17 @@ class FP32ReducingRowParallelLinear(TERowParallelLinear):
 class FP32ReducingLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
     """Accumulate each input's complete gradient before the BF16 cast."""
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.config.sequence_parallel:
+            # Core sums the independently owned sequence gradients after local backward.
+            for parameter in (self.layer_norm_weight, getattr(self, "layer_norm_bias", None)):
+                if parameter is not None:
+                    parameter.data = parameter.data.float()
+                    mark_keep_in_fp32(parameter)
+
     def forward(self, inputs):
-        dtype = self.layer_norm_weight.dtype
+        dtype = inputs.dtype
         width = (inputs.size(-1),)
         gamma = self.layer_norm_weight.float()
         if self.config.layernorm_zero_centered_gamma:
