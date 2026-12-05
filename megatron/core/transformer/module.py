@@ -77,6 +77,23 @@ class MegatronModule(torch.nn.Module):
         super().__init__()
         self.config = config
 
+    def _apply(self, fn, recurse=True):
+        # Torch replaces buffer objects on device moves. Retain the precision
+        # annotations that a subsequent Float16Module conversion relies on.
+        marked = tuple(
+            (lookup, name)
+            for items, lookup in (
+                (self.named_parameters(recurse=recurse), self.get_parameter),
+                (self.named_buffers(recurse=recurse), self.get_buffer),
+            )
+            for name, tensor in items
+            if getattr(tensor, 'keep_in_fp32', False)
+        )
+        converted = super()._apply(fn, recurse=recurse)
+        for lookup, name in marked:
+            mark_keep_in_fp32(lookup(name))
+        return converted
+
     @classmethod
     def estimate_flops(
         cls,

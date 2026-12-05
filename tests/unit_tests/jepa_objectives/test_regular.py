@@ -12,6 +12,9 @@ from examples.jepa.evaluate import _accumulate, score_weather
 from examples.jepa.prepare_series import prepare_weather
 from examples.jepa.regular import RegularGridDataset, weather_clock
 from megatron.core.models.timeseries.regular_grid import RegularGridJEPA
+from megatron.core.transformer.module import Float16Module
+from megatron.core.transformer.transformer_config import TransformerConfig
+from tests.unit_tests.test_utilities import Utils
 
 
 def test_weather_reference(tmp_path):
@@ -107,3 +110,36 @@ def test_weather_rollout():
     )
     assert absolute / support == 2
     assert squared / support == 5
+
+
+def test_weather_bf16_preserves_ema_precision():
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=32,
+            num_attention_heads=2,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+        )
+        model = RegularGridJEPA(config, pg_collection=object(), teacher_policy="full_window")
+        original_positions = model.target_ema.positions.clone()
+        Float16Module(config, model.cuda())
+        model.initialize_from_online()
+        assert model.online.tokenizer.conv.weight.dtype == torch.bfloat16
+        assert all(p.dtype == torch.float32 for p in model.target_ema.parameters())
+        for positions in (
+            model.target_ema.positions,
+            model.online.positions,
+            model.predictor.positions,
+        ):
+            torch.testing.assert_close(positions.cpu(), original_positions, atol=0, rtol=0)
+        values = torch.rand(2, 10, 32, device="cuda")
+        visible = torch.tensor([[0, 4, 8], [1, 5, 9]], device="cuda")
+        hidden = torch.tensor([[1, 2, 3, 5, 6, 7, 9], [0, 2, 3, 4, 6, 7, 8]], device="cuda")
+        predicted, target = model(values, visible, hidden)
+        assert predicted.dtype == torch.bfloat16 and target.dtype == torch.float32
+        (predicted.float() - target).abs().mean().backward()
+        assert model.online.tokenizer.conv.weight.grad is not None
+    finally:
+        Utils.destroy_model_parallel()
