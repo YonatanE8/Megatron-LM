@@ -28,7 +28,7 @@ def source_root():
     return Path(path)
 
 
-def test_release_round_trip(tmp_path):
+def test_release_round_trip(tmp_path, monkeypatch):
     root = source_root()
     images = prepare_images(root / "imagenette.tgz", tmp_path / "image")
     datasets = [ImageDataset(images, split) for split in ("train", "validation", "test")]
@@ -87,6 +87,79 @@ def test_release_round_trip(tmp_path):
     assert frames[0].tobytes() == ref
     with pytest.raises(ValueError, match="split boundary"):
         video[-1].read(episode, 510)
+
+    # Cross a shard boundary after striding over original frames. Readers own the same RGB and
+    # PTS, and reuse one open descriptor for the selected frames in each visited shard.
+    fast = ClipDataset(clips, "test", frames=16, stride=2, reuse_shard_handle=True)
+    reference, ref_pts = video[-1].read(episode, 440, stride=2)
+    opened = []
+    original_open = Path.open
+
+    def audit(path, *args, **kwargs):
+        if path.parent == clips.parent / "objects":
+            opened.append(path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", audit)
+    decoded, decoded_pts = fast.read(episode, 440)
+    np.testing.assert_array_equal(decoded, reference)
+    assert decoded_pts == ref_pts
+    assert len(set(opened)) == 2
+    assert len(opened) <= 4  # At most one integrity read and one payload open per shard.
+    opened.clear()
+    fast.read(episode, 440)
+    assert len(opened) == len(set(opened)) == 2
+
+
+def test_image_directory_order_and_payload_ownership(tmp_path, monkeypatch):
+    selected = {}
+    with open_tar(source_root() / "imagenette.tgz", mode="r|*") as archive:
+        for item in archive:
+            relative = Path(*Path(item.name).parts[-3:])
+            if (
+                item.isfile()
+                and relative.parts[0] == "train"
+                and relative.suffix.lower() in {".jpeg", ".jpg", ".png"}
+            ):
+                selected[relative] = archive.extractfile(item).read()
+                if len(selected) == 4:
+                    break
+    assert len(selected) == 4
+    records = tuple(selected.items())
+    manifests = []
+    for i, rows in enumerate((records, records[::-1])):
+        directory = tmp_path / f"source-{i}"
+        for relative, contents in rows:
+            image = directory / relative
+            image.parent.mkdir(parents=True, exist_ok=True)
+            image.write_bytes(contents)
+        relative, contents = records[0]
+        validation = directory / "validation" / relative.parts[-2] / relative.name
+        validation.parent.mkdir(parents=True)
+        validation.write_bytes(contents)
+        manifests.append(prepare_images(directory, tmp_path / f"published-{i}"))
+    assert manifests[0].read_bytes() == manifests[1].read_bytes()
+
+    opened = []
+    original_open = Image.open
+
+    def audit(path, *args, **kwargs):
+        opened.append(path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", audit)
+    readers = [ImageDataset(path, "train") for path in manifests]
+    assert not opened
+    assert [readers[0].key(i) for i in range(4)] == [readers[1].key(i) for i in range(4)]
+    assert not opened
+    for lane, reader in enumerate(readers):
+        before = len(opened)
+        assert [reader[i][0] for i in range(lane, len(reader), 2)] == [
+            reader.key(i) for i in range(lane, len(reader), 2)
+        ]
+        assert opened[before:] == [
+            manifests[lane].parent / reader.records[i]["path"] for i in range(lane, len(reader), 2)
+        ]
 
 
 @pytest.mark.parametrize("modality", ["image", "video"])

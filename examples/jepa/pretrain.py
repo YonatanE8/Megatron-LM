@@ -71,6 +71,7 @@ def main():
             "shape_batching",
             "distributed_stats",
             "vectorized",
+            "reuse_media_source",
             "reuse_temporal_features",
         ):
             identity.pop(variant, None)
@@ -183,6 +184,8 @@ def main():
         profile_state = asdict(profile)
         if not weather and not profile.reuse_temporal_features:
             del profile_state["reuse_temporal_features"]
+        if not weather and not profile.reuse_media_source:
+            del profile_state["reuse_media_source"]
         if not weather and profile.view_threads == 0:
             del profile_state["view_threads"]
         if weather and profile.tensor_parallel == 1:

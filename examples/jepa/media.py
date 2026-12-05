@@ -3,6 +3,7 @@
 
 import json
 from bisect import bisect_right
+from itertools import groupby
 from pathlib import Path
 
 import numpy as np
@@ -70,7 +71,15 @@ class ClipDataset(MediaReader):
     """Read any legal clip by source episode and absolute display ordinal."""
 
     def __init__(
-        self, manifest, split, *, frames, stride=1, start_step=1, max_clip_bytes=512 << 20
+        self,
+        manifest,
+        split,
+        *,
+        frames,
+        stride=1,
+        start_step=1,
+        max_clip_bytes=512 << 20,
+        reuse_shard_handle=False,
     ):
         super().__init__(manifest, "video")
         if split not in SPLITS or any(
@@ -79,6 +88,7 @@ class ClipDataset(MediaReader):
             raise ValueError("clip split and geometry must be valid")
         self.split, self.frames, self.stride, self.start_step = split, frames, stride, start_step
         self.max_clip_bytes = max_clip_bytes
+        self.reuse_shard_handle = reuse_shard_handle
         self.episodes = {}
         self.starts = {}
         self.index_episodes = []
@@ -152,15 +162,30 @@ class ClipDataset(MediaReader):
             raise ValueError("RGB clip exceeds the configured byte limit")
         buffer = np.empty((frames, height, width, 3), dtype=np.uint8)
         pts = []
-        for i, ordinal in enumerate(range(start, start + frames * stride, stride)):
-            shard = entry["shards"][bisect_right(self.starts[episode], ordinal) - 1]
+
+        def read_frame(stream, shard, i, ordinal):
             offset = ordinal - shard["start"]
-            with self.path(shard).open("rb") as stream:
-                stream.seek(offset * size)
-                received = stream.readinto(memoryview(buffer[i]).cast("B"))
-                if received != size:
-                    raise ValueError("RGB shard was truncated after its integrity check")
+            stream.seek(offset * size)
+            received = stream.readinto(memoryview(buffer[i]).cast("B"))
+            if received != size:
+                raise ValueError("RGB shard was truncated after its integrity check")
             pts.append(shard["pts"][offset])
+
+        ordinals = range(start, start + frames * stride, stride)
+        shard_index = self.starts[episode]
+        if self.reuse_shard_handle:
+            for index, rows in groupby(
+                enumerate(ordinals), key=lambda row: bisect_right(shard_index, row[1]) - 1
+            ):
+                shard = entry["shards"][index]
+                with self.path(shard).open("rb") as stream:
+                    for i, ordinal in rows:
+                        read_frame(stream, shard, i, ordinal)
+        else:
+            for i, ordinal in enumerate(ordinals):
+                shard = entry["shards"][bisect_right(shard_index, ordinal) - 1]
+                with self.path(shard).open("rb") as stream:
+                    read_frame(stream, shard, i, ordinal)
         return buffer, tuple(pts)
 
     def __getitem__(self, index):

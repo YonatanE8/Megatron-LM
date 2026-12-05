@@ -6,6 +6,8 @@ The [reviewed workplan](../../docs/developer/workplans/jepa-objectives/README.md
 
 Full image and video presets use four CPU threads per data owner for reading and transforming the current microbatch. Threads return views in sampler order, and the owner copies those results to its training device. Compact presets use serial transforms. The optional `--view-workers` flag controls separate ordered reader processes.
 
+The `*_bf16_input_candidate.yaml` media presets reuse the source image conversion and reuse each video shard handle within a clip. They use the same encoder calls and statistics as the matched control. Select one with `MEGATRON_JEPA_BENCHMARK_CANDIDATE` when running the benchmark and collective diagnostics.
+
 The matched UCI candidate prepares normalized features once for the union of the tokens retained across views. Each view keeps its original token IDs, and bidirectional views recompute preceding-observation gaps within their own retained history.
 
 ## Prepare the input
@@ -63,7 +65,7 @@ Weather reports direct prediction from measured history and recursive rollout fr
 
 The [functional workflow](../../tests/functional_tests/test_cases/jepa_objectives/workflow.sh) accepts a case, a public input directory and a fresh output directory. Set `MEGATRON_JEPA_PROFILE` to select one family for an individual run. The benchmark case first compares matched same-precision checkpoints and sample traces, then runs three alternating pairs with 20 warmup and 100 measured attempts. A completed timing run includes throughput, allocated memory and coverage. The full-training portion records the finite endpoint through the restored downstream evaluation.
 
-The separate `benchmark_collectives` case uses PyTorch's CUDA profiler on one steady update of each arm. It reports per-rank NCCL device time, including the part with no overlapping CUDA compute kernel. The paired timing comparison excludes these separately profiled runs.
+The `config-name` receipt identifies the exact preset used for terminal training. With `MEGATRON_JEPA_REQUIRE_OPTIMIZATION=1`, a comparison below the throughput and memory criteria exits after writing its paired timing results. The separate `benchmark_collectives` case uses PyTorch's CUDA profiler on one steady update of each arm. It reports per-rank NCCL device time, including the part with no overlapping CUDA compute kernel. The paired timing comparison excludes these separately profiled runs.
 
 After full training, set `MEGATRON_JEPA_TERMINAL` to the directory containing `input/manifest.json` and `full-encoder/`. Run the `representation_quality` case with `MEGATRON_JEPA_FULL_CONFIG` set to the exact training preset. The workflow compares test-split covariance rank and per-coordinate variance with a step-zero encoder from the same initializer. It fits the same frozen probe on the step-zero encoder for a held-out comparison.
 

@@ -1,0 +1,2 @@
+extends: levjepa_video_v1_bf16_control
+reuse_media_source: true

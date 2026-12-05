@@ -182,6 +182,9 @@ PY
         manifest="$output/input/manifest.json"
         for variant in control candidate; do
             cfg="examples/jepa/configs/${profile}_bf16_${variant}.yaml"
+            if [[ "$variant" == candidate ]]; then
+                cfg=${MEGATRON_JEPA_BENCHMARK_CANDIDATE:-$cfg}
+            fi
             "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
                 --save "$output/$variant" --benchmark-output "$output/$variant.json" \
                 --collective-trace "$output/$variant-collectives"
@@ -191,8 +194,12 @@ PY
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
         prepare "$profile" "$output/input"
         manifest="$output/input/manifest.json"
+        declare -A configs=(
+            [control]="examples/jepa/configs/${profile}_bf16_control.yaml"
+            [candidate]="${MEGATRON_JEPA_BENCHMARK_CANDIDATE:-examples/jepa/configs/${profile}_bf16_candidate.yaml}"
+        )
         for variant in control candidate; do
-            cfg="examples/jepa/configs/${profile}_bf16_${variant}.yaml"
+            cfg=${configs[$variant]}
             "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
                 --save "$output/parity-$variant" --audit-dir "$output/trace-$variant" \
                 --exit-interval 8 --save-interval 8
@@ -205,7 +212,7 @@ PY
             order=(control candidate)
             if ((pair == 1)); then order=(candidate control); fi
             for variant in "${order[@]}"; do
-                cfg="examples/jepa/configs/${profile}_bf16_${variant}.yaml"
+                cfg=${configs[$variant]}
                 "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
                     --save "$output/pair-$pair-$variant" --benchmark-output "$output/pair-$pair-$variant.json"
             done
@@ -213,7 +220,11 @@ PY
         done
         python -m examples.jepa.benchmark "${paths[@]}" > "$output/paired.json"
         winner=$(python -c 'import json,sys; print("candidate" if json.load(open(sys.argv[1]))["performance_threshold_met"] else "control")' "$output/paired.json")
-        cfg="examples/jepa/configs/${profile}_bf16_${winner}.yaml"
+        if [[ "$winner" == control && ${MEGATRON_JEPA_REQUIRE_OPTIMIZATION:-0} == 1 ]]; then
+            exit 3
+        fi
+        cfg=${configs[$winner]}
+        printf '%s\n' "$cfg" > "$output/config-name"
         "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
             --save "$output/full"
         terminal_fit "$cfg" "$manifest" "$output"
@@ -222,7 +233,8 @@ PY
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
         prepare "$profile" "$output/input"
         manifest="$output/input/manifest.json"
-        cfg="examples/jepa/configs/$profile.yaml"
+        cfg=${MEGATRON_JEPA_FULL_CONFIG:-examples/jepa/configs/$profile.yaml}
+        printf '%s\n' "$cfg" > "$output/config-name"
         "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
             --save "$output/full"
         terminal_fit "$cfg" "$manifest" "$output"

@@ -115,6 +115,7 @@ class SharedProfile:
     video_drop: str = "iid"
     prefix_limit: int | None = None
     shape_batching: bool = False
+    reuse_media_source: bool = False
     reuse_temporal_features: bool = False
     distributed_stats: bool = False
     tensor_parallel: int = 1
@@ -174,6 +175,10 @@ class SharedProfile:
             raise ValueError("media view thread count requires an integer in [0,16]")
         if self.view_threads and self.modality == "temporal":
             raise ValueError("parallel view transforms require an image or video profile")
+        if type(self.reuse_media_source) is not bool or (
+            self.reuse_media_source and self.modality == "temporal"
+        ):
+            raise ValueError("media source reuse requires an image or video profile")
         if type(self.reuse_temporal_features) is not bool or (
             self.reuse_temporal_features and self.modality != "temporal"
         ):
@@ -382,6 +387,7 @@ class SharedTraining(Callback):
                     frames=p.frames,
                     stride=p.stride,
                     start_step=p.frames if p.prefix_limit else 1,
+                    reuse_shard_handle=p.reuse_media_source,
                 )
                 for split in ("train", "validation")
             }
@@ -772,7 +778,7 @@ class SharedTraining(Callback):
                 global_size=p.global_size,
                 local_size=p.local_size,
                 patch_size=p.patch_size,
-                reuse_source=p.shape_batching,
+                reuse_source=p.shape_batching or p.reuse_media_source,
             )
         elif p.modality == "video":
             (episode, start), frames, _ = source[i] if record is None else record
@@ -801,7 +807,7 @@ class SharedTraining(Callback):
                 patch_size=p.patch_size,
                 keep=p.video_keep,
                 per_frame=p.video_drop == "per_frame",
-                reuse_source=p.shape_batching,
+                reuse_source=p.shape_batching or p.reuse_media_source,
             )
             if self.auxiliary:
                 queries = (next_video_query(sample, start=start, frames=p.frames, stride=p.stride),)
@@ -843,6 +849,7 @@ class SharedTraining(Callback):
                     "frames": p.frames,
                     "stride": p.stride,
                     "start_step": p.frames if p.prefix_limit else 1,
+                    "reuse_shard_handle": p.reuse_media_source,
                 }
                 if p.modality == "video"
                 else {}
