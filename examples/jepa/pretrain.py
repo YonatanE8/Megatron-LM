@@ -59,13 +59,8 @@ def main():
     if args.benchmark_output is not None:
         if args.load is not None or args.exit_interval is not None:
             raise ValueError("matched timing requires fresh uninterrupted runs")
-        if not weather and any(
-            group != 1
-            for group in (
-                profile.tensor_parallel,
-                profile.context_parallel,
-                profile.pipeline_parallel,
-            )
+        if profile.tensor_parallel != 1 or (
+            not weather and (profile.context_parallel != 1 or profile.pipeline_parallel != 1)
         ):
             raise ValueError("this benchmark measures one data-parallel group")
         identity = asdict(profile)
@@ -148,7 +143,7 @@ def main():
         flags.extend(("--norm-epsilon", "0.000001"))
     if profile.precision == "bf16":
         flags.append("--bf16")
-    if not weather and profile.tensor_parallel > 1:
+    if profile.tensor_parallel > 1:
         flags.extend(("--tensor-model-parallel-size", str(profile.tensor_parallel)))
         if profile.sequence_parallel:
             flags.append("--sequence-parallel")
@@ -175,10 +170,14 @@ def main():
         lanes = megatron_args.data_parallel_size
         if profile.global_batch % (profile.micro_batch * lanes):
             raise ValueError("global batch must be divisible by local microbatch times DP")
+        profile_state = asdict(profile)
+        if weather and profile.tensor_parallel == 1:
+            for option in ("tensor_parallel", "sequence_parallel", "distributed_optimizer"):
+                del profile_state[option]
         descriptor = {
             "format": "jepa_training",
             "version": 2,
-            "profile": asdict(profile),
+            "profile": profile_state,
             "objective_sha256": runner.program.digest,
             "input_sha256": digest(args.data_manifest),
             "prefix_inventory": runner.prefix_inventory(),
@@ -234,7 +233,7 @@ def main():
             next_train_iterator=timed_iterator if benchmark is not None else iterator,
             run_eval=runner.run_eval,
             configure=configure,
-            tensor_parallel=not weather and profile.tensor_parallel == 2,
+            tensor_parallel=profile.tensor_parallel == 2,
             context_parallel=context_parallel,
             pipeline_parallel=pipelined,
         )

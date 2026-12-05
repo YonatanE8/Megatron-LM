@@ -1,5 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""Tensor-sharded video projections with dense-compatible Q/K/V checkpoint order."""
+"""Tensor-sharded projections for batch-first token streams."""
 
 import math
 
@@ -18,7 +18,7 @@ from megatron.core.tensor_parallel.mappings import (
 from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 
 
-class VideoParallelLinear(nn.Linear):
+class BatchFirstParallelLinear(nn.Linear):
     """Map batch-first tokens using Megatron's tensor and sequence collective derivatives."""
 
     def __init__(self, input_width, output_width, *, bias, group, sequence, row=False, parts=1):
@@ -26,7 +26,7 @@ class VideoParallelLinear(nn.Linear):
         if (row and (input_width % ranks or parts != 1)) or (
             not row and output_width % (ranks * parts)
         ):
-            raise ValueError("video projection geometry is not divisible by the tensor group")
+            raise ValueError("projection geometry is not divisible by the tensor group")
         super().__init__(
             input_width // ranks if row else input_width,
             output_width if row else output_width // ranks,
@@ -54,7 +54,6 @@ class VideoParallelLinear(nn.Linear):
             bound = 1 / math.sqrt(self.source_fan_in)
             nn.init.uniform_(self.weight, -bound, bound, generator=generator)
         if self.bias is not None:
-            # V1 zeroes its biases. V2 projections have no bias.
             nn.init.zeros_(self.bias)
 
     def forward(self, inputs):
@@ -97,7 +96,7 @@ class VideoParallelLinear(nn.Linear):
         @torch.no_grad()
         def split(key, tensor, replica, flattened_range):
             if flattened_range is not None:
-                raise ValueError("video QKV requires model-space optimizer sharding")
+                raise ValueError("grouped QKV requires model-space optimizer sharding")
             return [
                 ShardedTensor.from_rank_offsets(
                     key,

@@ -1,13 +1,22 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Regular-row TS-JEPA tokenizer, masked predictor and detached target encoder."""
 
+from dataclasses import replace
+from functools import partial
+
 import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.func import functional_call
 
 from megatron.core.models.jepa.model import copy_ema_state
+from megatron.core.models.jepa.parallel_linear import BatchFirstParallelLinear
+from megatron.core.tensor_parallel.mappings import (
+    gather_from_sequence_parallel_region,
+    scatter_to_sequence_parallel_region,
+)
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
 
 
 def _positions(count, width):
@@ -19,7 +28,9 @@ def _positions(count, width):
 
 
 def _init_linear(module):
-    if isinstance(module, nn.Linear):
+    if isinstance(module, BatchFirstParallelLinear):
+        module.initialize(truncated=True)
+    elif isinstance(module, nn.Linear):
         nn.init.trunc_normal_(module.weight, std=0.02)
         if module.bias is not None:
             nn.init.zeros_(module.bias)
@@ -28,7 +39,48 @@ def _init_linear(module):
         nn.init.zeros_(module.in_proj_bias)
 
 
-def _block(width, heads):
+class RegularParallelAttention(nn.Module):
+    """Run a bidirectional attention block over local heads."""
+
+    def __init__(self, width, heads, projection, group):
+        super().__init__()
+        self.heads = heads // group.size()
+        self.head_dim = width // heads
+        self.qkv = projection(width, 3 * width, parts=3)
+        self.out_proj = projection(width, width, row=True)
+
+    def forward(self, inputs, mask):
+        qkv = self.qkv(inputs)
+        batch, length, _ = qkv.shape
+        query, key, value = qkv.reshape(batch, length, 3, self.heads, self.head_dim).permute(
+            2, 0, 3, 1, 4
+        )
+        encoded = F.scaled_dot_product_attention(query, key, value, attn_mask=mask)
+        return self.out_proj(encoded.transpose(1, 2).reshape(batch, length, -1))
+
+
+class RegularParallelBlock(nn.Module):
+    """Use the dense Weather residual, normalization and MLP order."""
+
+    def __init__(self, width, heads, group, sequence):
+        super().__init__()
+        projection = partial(BatchFirstParallelLinear, bias=True, group=group, sequence=sequence)
+        self.self_attn = RegularParallelAttention(width, heads, projection, group)
+        self.linear1 = projection(width, 4 * width)
+        self.linear2 = projection(4 * width, width, row=True)
+        self.norm1, self.norm2 = nn.LayerNorm(width), nn.LayerNorm(width)
+        for norm in (self.norm1, self.norm2):
+            for param in norm.parameters():
+                param.sequence_parallel = sequence
+
+    def forward(self, tokens, mask):
+        tokens = tokens + self.self_attn(self.norm1(tokens), mask)
+        return tokens + self.linear2(F.gelu(self.linear1(self.norm2(tokens))))
+
+
+def _block(width, heads, group, sequence):
+    if group is not None:
+        return RegularParallelBlock(width, heads, group, sequence)
     return nn.TransformerEncoderLayer(
         width,
         heads,
@@ -38,6 +90,30 @@ def _block(width, heads):
         batch_first=True,
         norm_first=True,
     )
+
+
+def _encode_blocks(layers, tokens, group, sequence):
+    if group is None:
+        return layers(tokens)
+    mask = None
+    length = tokens.size(1)
+    if sequence:
+        padding = -length % group.size()
+        if padding:
+            tokens = F.pad(tokens, (0, 0, 0, padding))
+            mask = (torch.arange(length + padding, device=tokens.device) < length).reshape(
+                1, 1, 1, -1
+            )
+        tokens = scatter_to_sequence_parallel_region(
+            tokens.transpose(0, 1).contiguous(), group=group
+        ).transpose(0, 1)
+    for layer in layers:
+        tokens = layer(tokens, mask)
+    if sequence:
+        tokens = gather_from_sequence_parallel_region(
+            tokens.transpose(0, 1).contiguous(), tensor_parallel_output_grad=False, group=group
+        )[:length].transpose(0, 1)
+    return tokens
 
 
 class RegularPatchTokenizer(nn.Module):
@@ -61,12 +137,13 @@ class RegularPatchTokenizer(nn.Module):
 class RegularGridEncoder(nn.Module):
     """Regular-grid encoder with a fixed absolute position table."""
 
-    def __init__(self, width, heads, depth, patches=10):
+    def __init__(self, width, heads, depth, patches=10, *, group=None, sequence=False):
         super().__init__()
         self.tokenizer = RegularPatchTokenizer(width)
         self.register_buffer("positions", _positions(patches, width))
         mark_keep_in_fp32(self.positions)
-        self.layers = nn.Sequential(*(_block(width, heads) for _ in range(depth)))
+        self.group, self.sequence = group, sequence
+        self.layers = nn.Sequential(*(_block(width, heads, group, sequence) for _ in range(depth)))
         self.norm = nn.LayerNorm(width)
         self.apply(_init_linear)
 
@@ -78,19 +155,26 @@ class RegularGridEncoder(nn.Module):
             indices = self.positions[positions]
         if indices.shape[-2] != patches.size(1):
             raise ValueError("one absolute position is required for each regular patch")
-        return self.norm(self.layers(tokens + indices.to(tokens.dtype)))
+        return self.norm(
+            _encode_blocks(
+                self.layers, tokens + indices.to(tokens.dtype), self.group, self.sequence
+            )
+        )
 
 
 class RegularMaskPredictor(nn.Module):
     """Coded visible patches followed by learned mask tokens at public positions."""
 
-    def __init__(self, encoder_width, width, heads, depth, patches=10):
+    def __init__(
+        self, encoder_width, width, heads, depth, patches=10, *, group=None, sequence=False
+    ):
         super().__init__()
         self.context = nn.Linear(encoder_width, width)
         self.mask = nn.Parameter(torch.zeros(1, 1, width))
         self.register_buffer("positions", _positions(patches, width))
         mark_keep_in_fp32(self.positions)
-        self.layers = nn.Sequential(*(_block(width, heads) for _ in range(depth)))
+        self.group, self.sequence = group, sequence
+        self.layers = nn.Sequential(*(_block(width, heads, group, sequence) for _ in range(depth)))
         self.norm = nn.LayerNorm(width)
         self.output = nn.Linear(width, encoder_width)
         self.apply(_init_linear)
@@ -100,7 +184,9 @@ class RegularMaskPredictor(nn.Module):
         x = self.context(context)
         x = x + self.positions[visible].to(x.dtype)
         query = self.mask + self.positions[masked].to(x.dtype)
-        tokens = self.norm(self.layers(torch.cat((x, query), dim=1)))
+        tokens = self.norm(
+            _encode_blocks(self.layers, torch.cat((x, query), dim=1), self.group, self.sequence)
+        )
         return self.output(tokens[:, x.size(1) :])
 
 
@@ -122,12 +208,39 @@ class RegularGridJEPA(MegatronModule):
         self.momentum = momentum
         self.vectorized = vectorized
         width, heads, depth = config.hidden_size, config.num_attention_heads, config.num_layers
-        self.online = RegularGridEncoder(width, heads, depth)
-        self.predictor = RegularMaskPredictor(width, width, heads, 1)
-        self.target_ema = RegularGridEncoder(width, heads, depth).requires_grad_(False).eval()
+        self.tensor_group = (
+            pg_collection.tp if getattr(config, "tensor_model_parallel_size", 1) > 1 else None
+        )
+        layout = {
+            "group": self.tensor_group,
+            "sequence": getattr(config, "sequence_parallel", False),
+        }
+        if layout["sequence"] and self.tensor_group is None:
+            raise ValueError("Weather sequence sharding requires a tensor parallel group")
+        self.online = RegularGridEncoder(width, heads, depth, **layout)
+        self.predictor = RegularMaskPredictor(width, width, heads, 1, **layout)
+        self.target_ema = (
+            RegularGridEncoder(width, heads, depth, **layout).requires_grad_(False).eval()
+        )
         for value in (*self.target_ema.parameters(), *self.target_ema.buffers()):
             mark_keep_in_fp32(value)
         self.register_buffer("committed_updates", torch.tensor(-1, dtype=torch.int64))
+
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        """Preserve PyTorch's dense Weather keys in exported model-space shards."""
+        metadata = ensure_metadata_has_dp_cp_group(metadata)
+        state = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        if self.tensor_group is not None:
+            for name, layer in self.named_modules():
+                if isinstance(layer, BatchFirstParallelLinear):
+                    for key, shard in layer.sharded_state_dict(
+                        f"{prefix}{name}.", sharded_offsets, metadata
+                    ).items():
+                        if name.endswith(".self_attn.qkv"):
+                            attention, param = key.split(".qkv.")
+                            shard = replace(shard, key=f"{attention}.in_proj_{param}")
+                        state[key] = shard
+        return state
 
     def set_input_tensor(self, input_tensor):
         """Accept the no-preceding-activation placeholder."""

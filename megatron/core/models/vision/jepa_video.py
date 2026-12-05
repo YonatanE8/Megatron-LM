@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from megatron.core.models.jepa.multiview import Encoding
-from megatron.core.models.vision.jepa_video_parallel import VideoParallelLinear
+from megatron.core.models.jepa.parallel_linear import BatchFirstParallelLinear
 from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
     scatter_to_sequence_parallel_region,
@@ -101,7 +101,9 @@ class _VideoBlock(nn.Module):
         self.attention_norm = norm()
         self.mlp_norm = norm()
         parallel = (
-            None if group is None else partial(VideoParallelLinear, group=group, sequence=sequence)
+            None
+            if group is None
+            else partial(BatchFirstParallelLinear, group=group, sequence=sequence)
         )
         self.attention = _VideoAttention(width, heads, profile, parallel, group)
         first_profile = profile == "v1"
@@ -198,7 +200,7 @@ class JepaVideoEncoder(MegatronModule):
 
     @staticmethod
     def _initialize_v1(module):
-        if isinstance(module, VideoParallelLinear):
+        if isinstance(module, BatchFirstParallelLinear):
             module.initialize(truncated=True)
         elif isinstance(module, nn.Linear):
             nn.init.trunc_normal_(module.weight, std=0.02)
@@ -211,7 +213,7 @@ class JepaVideoEncoder(MegatronModule):
         state = super().sharded_state_dict(prefix, sharded_offsets, metadata)
         if self.tensor_group is not None:
             for name, layer in self.named_modules():
-                if isinstance(layer, VideoParallelLinear):
+                if isinstance(layer, BatchFirstParallelLinear):
                     state.update(
                         layer.sharded_state_dict(f"{prefix}{name}.", sharded_offsets, metadata)
                     )

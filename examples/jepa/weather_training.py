@@ -42,6 +42,9 @@ class WeatherProfile:
     precision: str
     prefix_limit: int | None = None
     vectorized: bool = True
+    tensor_parallel: int = 1
+    sequence_parallel: bool = False
+    distributed_optimizer: bool = False
 
     def __post_init__(self):
         if type(self.version) is not int or self.version != 2 or self.profile != "ts_jepa_weather":
@@ -67,6 +70,12 @@ class WeatherProfile:
             type(self.prefix_limit) is not int or self.prefix_limit < 1
         ):
             raise ValueError("prefix limit must be a positive integer")
+        if type(self.tensor_parallel) is not int or self.tensor_parallel not in (1, 2):
+            raise ValueError("Weather tensor parallel size must be one or two")
+        if self.tensor_parallel == 2 and (self.precision != "bf16" or self.heads % 2):
+            raise ValueError("Weather TP2 requires BF16 and an even head count")
+        if self.tensor_parallel == 1 and (self.sequence_parallel or self.distributed_optimizer):
+            raise ValueError("Weather sequence or optimizer sharding requires TP2")
 
 
 class WeatherTraining(Callback):
@@ -131,6 +140,9 @@ class WeatherTraining(Callback):
         self.state = context.train_state
         self.model = unwrap_model(context.model[0])
         self.group = self.model.pg_collection.dp
+        tp = self.model.pg_collection.tp
+        self.tensor_group = tp if tp.size() > 1 else None
+        self.reader_owner = self.tensor_group is None or self.tensor_group.rank() == 0
         self.device = next(self.model.parameters()).device
         self.model.initialize_from_online()
 
@@ -149,7 +161,7 @@ class WeatherTraining(Callback):
             self.model.update_after_success()
         if self.benchmark is not None:
             self.benchmark.record(context, context.train_state.iteration, self._work, self._trace)
-        if self.audit_dir is not None:
+        if self.audit_dir is not None and self.reader_owner:
             path = self.audit_dir / f"rank-{self.group.rank()}.jsonl"
             with path.open("a") as stream:
                 stream.write(json.dumps({**self._trace, "skipped": context.skipped_iter}) + "\n")
@@ -183,6 +195,27 @@ class WeatherTraining(Callback):
             )
         return arrays, len(records)
 
+    def _replicated_records(self, dataset, indices, *, epoch, validation=False):
+        group = self.tensor_group
+        if group is None:
+            return self._records(dataset, indices, epoch=epoch, validation=validation)
+        total = len(indices)
+
+        def read():
+            if self.reader_owner:
+                return self._records(dataset, indices, epoch=epoch, validation=validation)[0]
+            rows = max(1, total)
+            return (
+                torch.empty(rows, 10, 32, device=self.device),
+                torch.empty(rows, 3, device=self.device, dtype=torch.int64),
+                torch.empty(rows, 7, device=self.device, dtype=torch.int64),
+            )
+
+        arrays = synchronized_preflight(read, dist.group.WORLD, self.device)
+        for value in arrays:
+            dist.broadcast(value, group_src=0, group=group)
+        return arrays, total
+
     def next_train_iterator(self, attempt, _):
         """Materialize one finite, replayable logical step before Core dispatch."""
         epoch, ordinal = divmod(attempt, self.epoch_attempts)
@@ -197,7 +230,7 @@ class WeatherTraining(Callback):
 
         def read():
             return [
-                self._records(
+                self._replicated_records(
                     self.source, local[i * local_batch : (i + 1) * local_batch], epoch=epoch
                 )
                 for i in range(microbatches)
@@ -255,7 +288,9 @@ class WeatherTraining(Callback):
                     min(start + self.profile.global_batch, len(self.validation)),
                     lanes,
                 )
-                arrays, count = self._records(self.validation, indices, epoch=0, validation=True)
+                arrays, count = self._replicated_records(
+                    self.validation, indices, epoch=0, validation=True
+                )
                 pred, target = model(*arrays)
                 totals[0] += (
                     (pred[:count].float() - target[:count]).abs().mean(-1).sum(dtype=torch.float64)
@@ -265,7 +300,7 @@ class WeatherTraining(Callback):
         finally:
             model.train(was_training)
         self.state.consumed_valid_samples += len(self.validation)
-        if rank == 0:
+        if rank == 0 and self.reader_owner:
             total, count = totals.tolist()
             print(
                 json.dumps(

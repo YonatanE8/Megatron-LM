@@ -27,8 +27,10 @@ from megatron.core.models.jepa.multiview import (
 from megatron.core.models.jepa.statistics import SIGReg, sample_directions
 from megatron.core.models.jepa.terms import ViewAgreement
 from megatron.core.models.timeseries.encoder import EncodedViewInput, PrefixInput
+from megatron.core.models.timeseries.regular_grid import RegularGridJEPA
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
@@ -66,9 +68,46 @@ def _inputs(profile, device):
     return tuple(views)
 
 
+def _measure_shared(profile, model, device, group):
+    views = _inputs(profile, device)
+    outputs = model.encode_batch(views)
+    representations = tuple(output.tokens.detach().float().cpu() for output in outputs)
+    readouts = torch.stack([output.readout.float() for output in outputs])
+    roles = (ViewRole.GLOBAL, ViewRole.LOCAL)
+    projected = GroupedReadouts(model.projector(readouts).reshape(2, 2, 8), roles)
+    directions = sample_directions(8, 13, seed=17, device=device, group=group)
+    term = ViewAgreement("global_center_mse").additive(projected)
+    gaussian = SIGReg(multiply_by_n=True, chunk_size=13)
+    regularization = gaussian.finalize(gaussian.statistics(projected, directions=directions))
+    assert term.count.item() == 4 and regularization.view_counts.tolist() == [2, 2]
+    loss = 0.98 * term.total / term.count + 0.02 * regularization.value
+    if hasattr(model, "forecast"):
+        prefixes = {
+            view.key.sample: result.readout
+            for view, result in zip(views, outputs, strict=True)
+            if view.key.role == ViewRole.GLOBAL
+        }
+        queries = tuple(QueryKey(sample, 1, (0,)) for sample in prefixes)
+        loss = loss + 0.25 * model.forecast(prefixes, queries).values.float().square().mean()
+    return representations, projected.values.detach().cpu(), loss
+
+
+def _measure_weather(model, device):
+    generator = torch.Generator().manual_seed(17)
+    windows = torch.randn(2, 10, 32, generator=generator).to(device)
+    visible = torch.tensor(((0, 2, 8), (1, 5, 9)), device=device)
+    masked = torch.tensor(((1, 3, 4, 5, 6, 7, 9), (0, 2, 3, 4, 6, 7, 8)), device=device)
+    predicted, target = model(windows, visible, masked)
+    assert predicted.requires_grad and not target.requires_grad
+    assert predicted.shape == target.shape == (2, 7, 64)
+    loss = (predicted.float() - target).abs().mean()
+    return (target.cpu(),), predicted.detach().cpu(), loss
+
+
 def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
     Utils.initialize_model_parallel(tensor_ranks, 1)
     try:
+        torch.manual_seed(17)
         model_parallel_cuda_manual_seed(17)
         device = torch.device("cuda", torch.cuda.current_device())
         config = TransformerConfig(
@@ -95,20 +134,26 @@ def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
             },
         }
         groups = ProcessGroupCollection.use_mpu_process_groups()
-        model = build_shared_encoder(description, config, groups).to(
-            device=device, dtype=torch.bfloat16
-        )
-        model.projector = nn.Sequential(
-            nn.Linear(64, 32), nn.BatchNorm1d(32), nn.GELU(), nn.Linear(32, 8)
-        ).to(device)
-        if profile.startswith("levjepa_video_"):
-            model.forecast = FixedQueryForecastHead(64, (3, 2, 2)).to(
+        weather = profile == "ts_jepa_weather"
+        if weather:
+            model = RegularGridJEPA(config, pg_collection=groups, teacher_policy="full_window")
+            Float16Module(config, model.to(device))
+            model.initialize_from_online()
+        else:
+            model = build_shared_encoder(description, config, groups).to(
                 device=device, dtype=torch.bfloat16
             )
-        elif profile.endswith("temporal"):
-            model.forecast = OriginForecastHead(
-                64, channels=(0,), embedding_width=4, horizon_unit=1, output_shape=(1,)
-            ).to(device=device, dtype=torch.bfloat16)
+            model.projector = nn.Sequential(
+                nn.Linear(64, 32), nn.BatchNorm1d(32), nn.GELU(), nn.Linear(32, 8)
+            ).to(device)
+            if profile.startswith("levjepa_video_"):
+                model.forecast = FixedQueryForecastHead(64, (3, 2, 2)).to(
+                    device=device, dtype=torch.bfloat16
+                )
+            elif profile.endswith("temporal"):
+                model.forecast = OriginForecastHead(
+                    64, channels=(0,), embedding_width=4, horizon_unit=1, output_shape=(1,)
+                ).to(device=device, dtype=torch.bfloat16)
         model.ddp_config = DistributedDataParallelConfig()
         metadata = {"dp_cp_group": groups.dp_cp, "non_homogeneous_layers": False}
         initial = root / "initial"
@@ -121,30 +166,18 @@ def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
         else:
             model.load_state_dict(dist_checkpointing.load(shards, str(initial)), strict=True)
 
-        views = _inputs(profile, device)
-        outputs = model.encode_batch(views)
-        representations = tuple(output.tokens.detach().float().cpu() for output in outputs)
-        readouts = torch.stack([output.readout.float() for output in outputs])
-        roles = (ViewRole.GLOBAL, ViewRole.LOCAL)
-        projected = GroupedReadouts(model.projector(readouts).reshape(2, 2, 8), roles)
-        directions = sample_directions(8, 13, seed=17, device=device, group=groups.tp)
-        term = ViewAgreement("global_center_mse").additive(projected)
-        gaussian = SIGReg(multiply_by_n=True, chunk_size=13)
-        regularization = gaussian.finalize(gaussian.statistics(projected, directions=directions))
-        assert term.count.item() == 4 and regularization.view_counts.tolist() == [2, 2]
-        loss = 0.98 * term.total / term.count + 0.02 * regularization.value
-        if hasattr(model, "forecast"):
-            prefixes = {
-                view.key.sample: result.readout
-                for view, result in zip(views, outputs, strict=True)
-                if view.key.role == ViewRole.GLOBAL
-            }
-            queries = tuple(QueryKey(sample, 1, (0,)) for sample in prefixes)
-            loss = loss + 0.25 * model.forecast(prefixes, queries).values.float().square().mean()
+        representations, projected, loss = (
+            _measure_weather(model, device)
+            if weather
+            else _measure_shared(profile, model, device, groups.tp)
+        )
         loss.backward()
         _allreduce_non_tensor_model_parallel_grads([model], config, groups.tp)
         gradients = {}
         for name, param in model.named_parameters():
+            if not param.requires_grad:
+                assert param.grad is None, name
+                continue
             assert param.grad is not None, name
             shard = shards[name]
             value = param.grad.float()
@@ -159,7 +192,7 @@ def _run(profile, tensor_ranks, sequence_parallel, *, root, tag):
         dist.barrier()
         dist_checkpointing.save(gradients, str(path))
         full = dist_checkpointing.load_plain_tensors(str(path))
-        return representations, projected.values.detach().cpu(), loss.detach().cpu(), full
+        return representations, projected, loss.detach().cpu(), full
     finally:
         Utils.destroy_model_parallel()
 
@@ -174,7 +207,14 @@ def _close(actual, expected, name):
 
 @pytest.mark.parametrize(
     "profile",
-    ("lejepa_image", "lejepa_temporal", "levjepa_temporal", "levjepa_video_v1", "levjepa_video_v2"),
+    (
+        "lejepa_image",
+        "lejepa_temporal",
+        "levjepa_temporal",
+        "levjepa_video_v1",
+        "levjepa_video_v2",
+        "ts_jepa_weather",
+    ),
 )
 def test_weight_aligned_tensor_layouts(profile, tmp_path_dist_ckpt):
     root = tmp_path_dist_ckpt / profile
