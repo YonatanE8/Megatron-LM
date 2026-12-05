@@ -59,7 +59,11 @@ def _aligned_crop(x, box, size, ratio):
     return F.avg_pool2d(output, ratio, stride=ratio)
 
 
-def _view_pixels(frames, key, *, profile, seed, epoch, size, scale):
+def _float_frames(frames):
+    return torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 255
+
+
+def _view_pixels(frames, key, *, profile, seed, epoch, size, scale, crop_source=None):
     local = key.role == ViewRole.LOCAL
     if profile == "v1":
         crop = draw_crop(
@@ -74,10 +78,11 @@ def _view_pixels(frames, key, *, profile, seed, epoch, size, scale):
         )
         if not local:
             crop = ImageCrop(crop.left, crop.top, crop.right, crop.bottom)
+        source = frames if crop_source is None else crop_source
         rgb = torch.stack(
             [
                 transform(frame, crop, size, normalize=False, resample=Image.Resampling.BICUBIC)
-                for frame in frames
+                for frame in source
             ]
         )
     else:
@@ -87,7 +92,7 @@ def _view_pixels(frames, key, *, profile, seed, epoch, size, scale):
         r = math.exp(geometry.uniform(math.log(3 / 4), math.log(4 / 3)))
         w, h = min(width, math.sqrt(area * r)), min(height, math.sqrt(area / r))
         left, top = geometry.uniform(0, width - w), geometry.uniform(0, height - h)
-        x = torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 255
+        x = _float_frames(frames) if crop_source is None else crop_source
         ratio = max(1, math.ceil(math.sqrt(scale[1] * height * width * (4 / 3)) / size))
         rgb = _aligned_crop(x, (left, top, left + w, top + h), size, ratio)
         photo = np.random.default_rng(key.seed(seed, epoch, "video_photometric"))
@@ -122,6 +127,7 @@ def video_views(
     patch_size=16,
     keep=0.05,
     per_frame=False,
+    reuse_source=False,
 ):
     """Crop one scheduled interval with fixed per-view photometric parameters."""
     if frames.ndim != 4 or frames.shape[-1] != 3 or frames.dtype != np.uint8:
@@ -130,6 +136,13 @@ def video_views(
         size < patch_size or size % patch_size for size in (global_size, local_size)
     ):
         raise ValueError("video crops must be nonempty and divisible by patch size")
+    crop_source = None
+    if reuse_source:
+        crop_source = (
+            tuple(Image.fromarray(frame) for frame in frames)
+            if profile == "v1"
+            else _float_frames(frames)
+        )
     views = []
     for ordinal in range(local_views + 1):
         role = ViewRole.GLOBAL if ordinal == 0 else ViewRole.LOCAL
@@ -149,7 +162,14 @@ def video_views(
         )
         coordinates = tuple((i // grid**2, (i % grid**2) // grid, i % grid) for (i,) in token_ids)
         pixels = _view_pixels(
-            frames, key, profile=profile, seed=seed, epoch=epoch, size=size, scale=scale
+            frames,
+            key,
+            profile=profile,
+            seed=seed,
+            epoch=epoch,
+            size=size,
+            scale=scale,
+            crop_source=crop_source,
         )
         views.append(
             PublicView(

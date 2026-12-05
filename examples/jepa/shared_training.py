@@ -740,6 +740,7 @@ class SharedTraining(Callback):
                 global_size=p.global_size,
                 local_size=p.local_size,
                 patch_size=p.patch_size,
+                reuse_source=p.shape_batching,
             )
         elif p.modality == "video":
             (episode, start), frames, _ = source[i] if record is None else record
@@ -768,6 +769,7 @@ class SharedTraining(Callback):
                 patch_size=p.patch_size,
                 keep=p.video_keep,
                 per_frame=p.video_drop == "per_frame",
+                reuse_source=p.shape_batching,
             )
             if self.auxiliary:
                 queries = (next_video_query(sample, start=start, frames=p.frames, stride=p.stride),)

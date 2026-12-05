@@ -3,10 +3,11 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
-from examples.jepa.video_views import retained_patches
+from examples.jepa.video_views import retained_patches, video_views
 from megatron.core.models.jepa.multiview import PublicView, SampleKey, ViewKey, ViewRole
 from megatron.core.models.vision.jepa_video import JepaVideoEncoder, video_mask
 
@@ -88,3 +89,25 @@ def test_reference_profiles(profile, counts):
     g1 = torch.autograd.grad(batched[0].readout[:2].square().sum(), (pixels, other))
     torch.testing.assert_close(g1[0], gradient, atol=1e-5, rtol=1e-4)
     assert not g1[1].count_nonzero()
+
+
+@pytest.mark.parametrize("profile", ("v1", "v2"))
+def test_reuse_source_pixel_parity(profile):
+    frames = np.random.default_rng(17).integers(0, 256, (4, 35, 33, 3), dtype=np.uint8)
+    sample = SampleKey("clip", "1", "train", "source", "record", "window", 0, 4, 3)
+    options = dict(
+        profile=profile,
+        seed=17,
+        epoch=1,
+        global_size=24,
+        local_size=16,
+        local_views=4,
+        patch_size=8,
+    )
+    for a, b in zip(
+        video_views(frames, sample, **options),
+        video_views(frames, sample, reuse_source=True, **options),
+        strict=True,
+    ):
+        assert (a.key, a.token_ids, a.coordinates) == (b.key, b.token_ids, b.coordinates)
+        torch.testing.assert_close(a.payload, b.payload, atol=0, rtol=0)

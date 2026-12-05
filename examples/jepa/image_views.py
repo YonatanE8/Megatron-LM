@@ -75,8 +75,8 @@ def draw_crop(
 
 
 def transform(image, crop, size, *, normalize=True, resample=Image.Resampling.BILINEAR):
-    """Apply recorded crop/photometric state with bilinear resizing."""
-    pil = Image.fromarray(image)
+    """Apply recorded crop and photometric draws to a byte array or decoded Pillow image."""
+    pil = image if isinstance(image, Image.Image) else Image.fromarray(image)
     pil = pil.crop((crop.left, crop.top, crop.right, crop.bottom)).resize(
         (size, size), resample=resample
     )
@@ -117,12 +117,14 @@ def image_views(
     patch_size,
     global_views=2,
     local_views=6,
+    reuse_source=False,
 ):
     """Make named global and local crops from one image and independently drawn seeds."""
     if any(
         type(size) is not int or size < 1 or size % patch_size for size in (global_size, local_size)
     ):
         raise ValueError("crop resolution must be divisible by patch size")
+    pixels = Image.fromarray(image) if reuse_source else image
     views = []
     for ordinal in range(global_views + local_views):
         global_view = ordinal < global_views
@@ -146,7 +148,7 @@ def image_views(
             PublicView(
                 key,
                 token_ids,
-                transform(image, crop, size),
+                transform(pixels, crop, size),
                 coordinates=coordinates,
                 readout_position=0,
             )

@@ -25,6 +25,19 @@ def test_multicrop_encoder():
     sample = SampleKey("fixture", "1", "train", "image", "image", "image", 0, 1, 1)
     views = image_views(ramp, sample, seed=17, epoch=0, global_size=32, local_size=16, patch_size=8)
     assert len({view.coordinates for view in views}) > 2
+    reused = image_views(
+        ramp,
+        sample,
+        seed=17,
+        epoch=0,
+        global_size=32,
+        local_size=16,
+        patch_size=8,
+        reuse_source=True,
+    )
+    for actual, expected in zip(reused, views, strict=True):
+        assert (actual.key, actual.coordinates) == (expected.key, expected.coordinates)
+        torch.testing.assert_close(actual.payload, expected.payload, atol=0, rtol=0)
     from dataclasses import replace
 
     Utils.initialize_model_parallel(1, 1)
