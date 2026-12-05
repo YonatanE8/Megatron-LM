@@ -117,6 +117,39 @@ case "$case_name" in
                 --audit-dir "$output/$timeline-trace"
         done
         ;;
+    validation_isolation)
+        profile=shared_temporal_forecast
+        prepare "$profile" "$output/input"
+        manifest="$output/input/manifest.json"
+        train "$profile" "$manifest" "$output/train-control" --audit-dir "$output/trace-control" \
+            > "$output/control.log" 2>&1
+        "${four[@]}" tests/functional_tests/test_cases/jepa_objectives/permute_validation.py \
+            --run-config "examples/jepa/configs/${profile}_ci.yaml" --data-manifest "$manifest" \
+            --save "$output/train-perturbed" --audit-dir "$output/trace-perturbed" \
+            > "$output/perturbed.log" 2>&1
+        python -m examples.jepa.verify_resume --control "$output/train-control" \
+            --resumed "$output/train-perturbed" --control-trace "$output/trace-control" \
+            --resumed-trace "$output/trace-perturbed" > "$output/state.log"
+        python - "$output" <<'PY'
+import json
+import math
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+
+
+def metric(path):
+    reports = [json.loads(line) for line in path.read_text().splitlines() if line.startswith("{")]
+    return [row["terms"]["forecast_power"] for row in reports if "forecast_power" in row.get("terms", {})][-1]
+
+control = metric(directory / "control.log")
+perturbed = metric(directory / "perturbed.log")
+assert control["count"] == perturbed["count"] > 0
+assert not math.isclose(control["value"], perturbed["value"], abs_tol=1e-6, rel_tol=0)
+(directory / "validation.json").write_text(json.dumps({"control": control, "permuted": perturbed}) + "\n")
+PY
+        ;;
     dp_packing)
         "${four[@]}" -m pytest -q -o addopts='' tests/unit_tests/jepa_objectives/test_parallel.py \
             tests/unit_tests/jepa_objectives/test_image.py
