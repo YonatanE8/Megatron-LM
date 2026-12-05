@@ -13,10 +13,11 @@ STEP_SUPPORT = "objective_step_support"
 
 
 class ConditionalAdamWHeads:
-    """Keep each private head's AdamW clock tied to its own supported steps."""
+    """Keep each private head's AdamW clock tied to its supported logical steps."""
 
-    def __init__(self, optimizer, names, updates):
+    def __init__(self, optimizer, names, updates, *, shared_updates=None):
         self.updates = updates
+        self.shared_updates = shared_updates
         self.positions = {name: i for i, name in enumerate(names)}
         self.active = set()
         self.groups = [
@@ -34,8 +35,8 @@ class ConditionalAdamWHeads:
         )
         if (
             type(optimizer).__name__ != "FusedAdam"
-            or self.common is None
-            or {name for name, group in self.groups if group["params"]} != set(names)
+            or (self.common is None and shared_updates is None)
+            or {name for name, _ in self.groups} != set(names)
         ):
             raise ValueError(
                 "conditional head clocks require ordinary fused AdamW and private parameter groups"
@@ -55,8 +56,10 @@ class ConditionalAdamWHeads:
             self.updates[self.positions[name]].add_(1)
         # Core's ordinary DCP optimizer representation uses a common group clock.
         # The actual per-head clocks live in the model's replicated int64 buffer.
+        # A distributed optimizer shard can have no local parameters in a head group.
+        step = self.common["step"] if self.shared_updates is None else int(self.shared_updates) + 1
         for _, group in self.groups:
-            group["step"] = self.common["step"]
+            group["step"] = step
 
 
 def _global_sum(value, group):

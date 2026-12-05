@@ -726,8 +726,14 @@ class SharedTraining(Callback):
         if self.owns_teacher and int(self.model.accepted_updates) == 0:
             copy_ema_state(self.model.online, self.model.forecast_ema, 0)
         if self.auxiliary and (self.pipeline_group is None or self.loss_owner):
+            shared_updates = (
+                self.model.accepted_updates if self.profile.distributed_optimizer else None
+            )
             self.head_clock = ConditionalAdamWHeads(
-                context.optimizer.optimizer, self.program.heads, self.model.head_successful_updates
+                context.optimizer.optimizer,
+                self.program.heads,
+                self.model.head_successful_updates,
+                shared_updates=shared_updates,
             )
 
     def _set_bn_lane(self, lane):
