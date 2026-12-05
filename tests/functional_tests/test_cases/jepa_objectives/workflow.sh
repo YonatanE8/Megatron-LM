@@ -95,6 +95,9 @@ case "$case_name" in
             for mode in frozen full; do
                 "${four[@]}" -m examples.jepa.fit --run-config "$cfg" --data-manifest "$manifest" \
                     --encoder "$output/restart/encoder" --encoder-mode "$mode" --save "$output/$mode" --epochs 2
+                python tests/functional_tests/test_cases/jepa_objectives/verify_fit_state.py \
+                    --fit "$output/$mode" --encoder "$output/restart/encoder" --mode "$mode" \
+                    --output "$output/$mode-state.json"
                 "${four[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
                     --checkpoint "$output/$mode" --split test --output "$output/$mode.json"
             done

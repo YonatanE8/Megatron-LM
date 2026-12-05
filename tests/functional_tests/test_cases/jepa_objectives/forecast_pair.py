@@ -46,6 +46,8 @@ def record(options):
     for index in range(reader.size):
         sample, views, queries = reader._sample("train", index, 0, index)
         view = next((v for v in views if v.valid and v.key.ordinal == 0), None)
+        if head["channel"] is not None:
+            queries = tuple(q for q in queries if q.coordinate == (head["channel"],))
         if view is not None and queries:
             break
     else:
@@ -80,6 +82,8 @@ def record(options):
     standard = standard.float().reshape(head["output_shape"])
     normalizer = head["target_normalizer"]
     native = standard if normalizer is None else standard * normalizer["scale"] + normalizer["mean"]
+    if head.get("native_activation") == "sigmoid":
+        native = standard.sigmoid()
     options.output.mkdir(exist_ok=False)
     torch.save(public, options.output / "prefix.pt")
     (options.output / "expected.json").write_text(
