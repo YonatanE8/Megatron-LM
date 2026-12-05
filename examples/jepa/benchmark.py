@@ -123,6 +123,12 @@ def compare_pairs(paths):
             ),
             "median_seconds": statistics.median(times),
             "p95_seconds": sorted(times)[int(len(times) * 0.95) - 1],
+            "median_preflight_seconds": statistics.median(
+                row["preflight_seconds"] for row in steps
+            ),
+            "total_windows": sum(work),
+            "total_kept_tokens": sum(row["kept_tokens"] for row in steps),
+            "total_target_elements": sum(row["target_elements"] for row in steps),
             "peak_allocated": max(row["allocated_bytes"] for row in steps),
             "peak_reserved": max(row["reserved_bytes"] for row in steps),
         }

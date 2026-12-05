@@ -45,6 +45,15 @@ restart() {
         --source online --output "$dest/encoder"
 }
 
+terminal_fit() {
+    local cfg=$1 manifest=$2 dest=$3
+    python -m examples.jepa.checkpoint export-encoder --checkpoint "$dest/full" --output "$dest/full-encoder"
+    "${four[@]}" -m examples.jepa.fit --run-config "$cfg" --data-manifest "$manifest" \
+        --encoder "$dest/full-encoder" --encoder-mode frozen --save "$dest/full-probe"
+    "${four[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
+        --checkpoint "$dest/full-probe" --split test --output "$dest/full-metrics.json"
+}
+
 case "$case_name" in
     step_contract)
         program=tests/functional_tests/test_cases/jepa_objectives/step_contract.py
@@ -152,11 +161,16 @@ case "$case_name" in
         cfg="examples/jepa/configs/${profile}_bf16_${winner}.yaml"
         "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
             --save "$output/full"
-        python -m examples.jepa.checkpoint export-encoder --checkpoint "$output/full" --output "$output/full-encoder"
-        "${four[@]}" -m examples.jepa.fit --run-config "$cfg" --data-manifest "$manifest" \
-            --encoder "$output/full-encoder" --encoder-mode frozen --save "$output/full-probe"
-        "${four[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
-            --checkpoint "$output/full-probe" --split test --output "$output/full-metrics.json"
+        terminal_fit "$cfg" "$manifest" "$output"
+        ;;
+    full_dense)
+        profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
+        prepare "$profile" "$output/input"
+        manifest="$output/input/manifest.json"
+        cfg="examples/jepa/configs/$profile.yaml"
+        "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
+            --save "$output/full"
+        terminal_fit "$cfg" "$manifest" "$output"
         ;;
     *) echo "Unknown JEPA objective case $case_name" >&2; exit 2 ;;
 esac

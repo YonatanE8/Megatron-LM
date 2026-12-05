@@ -4,13 +4,23 @@
 from dataclasses import replace
 
 import numpy as np
+import pytest
 import torch
 
+from examples.jepa.shared_training import build_shared_encoder
 from examples.jepa.temporal_views import temporal_views
-from megatron.core.models.jepa.multiview import SampleKey
-from megatron.core.models.timeseries.encoder import prefix_attention_mask
+from megatron.core.models.jepa.multiview import PublicView, SampleKey, ViewKey, ViewRole
+from megatron.core.models.timeseries.encoder import (
+    EncodedViewInput,
+    PrefixInput,
+    prefix_attention_mask,
+)
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.temporal_data.patches import PatchPolicy
 from megatron.temporal_data.schema import ChannelSpec, EventBatch, TemporalBatch, Window
+from tests.unit_tests.test_utilities import Utils
 
 
 def test_same_span_asof():
@@ -83,3 +93,73 @@ def test_same_span_asof():
         prefix_attention_mask(before.views[0].visibility, 19, device="cpu")[0, 0].tolist()
         == expected
     )
+
+
+@pytest.mark.parametrize("mode", ["lejepa_temporal", "levjepa_temporal"])
+def test_batched_temporal_isolation(mode):
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(17)
+        device = torch.device("cuda", torch.cuda.current_device())
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=64,
+            num_attention_heads=4,
+            params_dtype=torch.bfloat16,
+            bf16=True,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            add_bias_linear=False,
+        )
+        description = {
+            "profile": mode,
+            "patch_size": 16,
+            "image_size": 64,
+            "features": {
+                "slots": 4,
+                "period_minutes": [1, 4, 16, 64],
+                "registry": {"flags": [], "channels": [{"modality_id": 0}]},
+                "normalizer": {"0": {"scale": 1}},
+            },
+        }
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        encoder = build_shared_encoder(description, config, groups, shape_batching=True).to(
+            device=device, dtype=torch.bfloat16
+        )
+        sample = SampleKey("synthetic", "1", "train", "src", "record", "window", 0, 40, 40)
+        views = []
+        for index, ticks in enumerate(((5, 10, 20, 40), (6, 6, 19, 35))):
+            payload = EncodedViewInput(
+                torch.randn(4, 4, 4, device=device, requires_grad=True),
+                torch.randn(4, 12, device=device),
+                torch.zeros(4, device=device, dtype=torch.int64),
+                torch.zeros(4, device=device, dtype=torch.int64),
+            )
+            views.append(
+                PublicView(
+                    ViewKey(sample, index, ViewRole.GLOBAL, mode),
+                    tuple((t,) for t in range(4)),
+                    PrefixInput(payload, ticks, 40),
+                )
+            )
+        dense = encoder(views[0])
+        grouped, _ = encoder.encode_batch(views)
+        torch.testing.assert_close(grouped.tokens, dense.tokens, atol=0.02, rtol=0.02)
+        torch.testing.assert_close(grouped.readout, dense.readout, atol=0.02, rtol=0.02)
+        neighbor = views[1].payload
+        perturbed = replace(
+            views[1],
+            payload=replace(
+                neighbor, encoded=replace(neighbor.encoded, slots=neighbor.encoded.slots + 10)
+            ),
+        )
+        first, _ = encoder.encode_batch((views[0], perturbed))
+        torch.testing.assert_close(first.tokens, grouped.tokens, atol=0, rtol=0)
+        gradient = torch.autograd.grad(
+            grouped.readout[:4].float().square().sum(),
+            [view.payload.encoded.slots for view in views],
+        )
+        assert gradient[0].count_nonzero() > 0
+        assert gradient[1].count_nonzero() == 0
+    finally:
+        Utils.destroy_model_parallel()

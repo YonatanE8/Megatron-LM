@@ -32,11 +32,14 @@ def main():
     parser.add_argument("--audit-dir", type=Path)
     parser.add_argument("--benchmark-output", type=Path)
     parser.add_argument("--view-workers", type=int, default=0)
+    parser.add_argument("--latent-encoder", type=Path)
     args = parser.parse_args()
     raw = read_profile(args.run_config)
     weather = raw.get("profile") == "ts_jepa_weather"
     profile = WeatherProfile(**raw) if weather else SharedProfile(**raw)
     if weather:
+        if args.latent_encoder is not None:
+            raise ValueError("Weather uses its own masked teacher")
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
@@ -44,7 +47,7 @@ def main():
     runner = (
         WeatherTraining(args.data_manifest, profile)
         if weather
-        else SharedTraining(args.data_manifest, profile)
+        else SharedTraining(args.data_manifest, profile, latent_encoder=args.latent_encoder)
     )
     runner.audit_dir = args.audit_dir
     if args.audit_dir is not None:
@@ -56,7 +59,7 @@ def main():
     if args.benchmark_output is not None:
         if args.load is not None or args.exit_interval is not None:
             raise ValueError("matched timing requires fresh uninterrupted runs")
-        if not weather and profile.tensor_parallel != 1:
+        if not weather and (profile.tensor_parallel != 1 or profile.context_parallel != 1):
             raise ValueError("this benchmark measures one data-parallel group")
         identity = asdict(profile)
         for variant in ("shape_batching", "distributed_stats", "vectorized"):
@@ -138,6 +141,15 @@ def main():
             flags.append("--sequence-parallel")
         if profile.distributed_optimizer:
             flags.extend(("--use-distributed-optimizer", "--dist-ckpt-optim-fully-reshardable"))
+    if not weather and profile.context_parallel > 1:
+        flags.extend(
+            (
+                "--context-parallel-size",
+                str(profile.context_parallel),
+                "--attention-backend",
+                "fused",
+            )
+        )
     sys.argv[1:] = flags
 
     def configure(megatron_args, config):
@@ -154,7 +166,7 @@ def main():
             "topology": {
                 "dp": lanes,
                 "tp": megatron_args.tensor_model_parallel_size,
-                "cp": 1,
+                "cp": megatron_args.context_parallel_size,
                 "pp": 1,
             },
             "positions": 10,
@@ -197,6 +209,7 @@ def main():
             run_eval=runner.run_eval,
             configure=configure,
             tensor_parallel=not weather and profile.tensor_parallel == 2,
+            context_parallel=not weather and profile.context_parallel == 2,
         )
 
     finally:

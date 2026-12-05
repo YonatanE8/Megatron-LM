@@ -11,6 +11,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from examples.jepa.checkpoint import encoder_payload, restore_encoder
 from examples.jepa.image_views import image_views
 from examples.jepa.media import ClipDataset, ImageDataset
 from examples.jepa.projector import project_global
@@ -50,7 +51,9 @@ from megatron.core.models.jepa.multiview import (
 from megatron.core.models.jepa.objectives import (
     AdapterCapabilities,
     HeadSpec,
+    ProjectorNormalization,
     Reduction,
+    StatisticsDomain,
     TargetSource,
     TargetSpec,
     TensorSpec,
@@ -104,16 +107,20 @@ class SharedProfile:
     local_size: int = 96
     frames: int = 16
     stride: int = 1
+    video_keep: float = 0.05
+    video_drop: str = "iid"
     prefix_limit: int | None = None
     shape_batching: bool = False
     distributed_stats: bool = False
     tensor_parallel: int = 1
+    context_parallel: int = 1
     sequence_parallel: bool = False
     distributed_optimizer: bool = False
     num_projections: int = 1024
     replay_bytes: int = 32 * 1024**2
     terms: tuple | list | None = None
     latent_source: str = "ema_target"
+    latent_encoder_sha256: str | None = None
     statistics_domain: str = "effective_batch"
     projector_normalization: str = "logical_batch"
 
@@ -168,15 +175,38 @@ class SharedProfile:
             raise ValueError(
                 "sequence sharding and synchronous sharded AdamW require the TP2 scale profile"
             )
-        if (
-            self.statistics_domain != "effective_batch"
+        if type(self.context_parallel) is not int or self.context_parallel not in (1, 2):
+            raise ValueError("context parallel accepts one or two ranks")
+        if self.context_parallel == 2 and (
+            self.profile != "lejepa_temporal"
+            or self.tensor_parallel != 1
+            or self.precision != "bf16"
+            or self.shape_batching
+            or self.terms is not None
             or self.projector_normalization != "logical_batch"
         ):
             raise ValueError(
-                "the current scale profile requires effective-batch statistics and logical BN"
+                "CP2 requires single-view blocks of the default BF16 bidirectional recipe"
             )
-        if self.latent_source not in ("ema_target", "online_detached"):
+        statistics = StatisticsDomain(self.statistics_domain)
+        normalization = ProjectorNormalization(self.projector_normalization)
+        if (
+            statistics == StatisticsDomain.REFERENCE
+            or normalization == ProjectorNormalization.LOCAL
+        ) and not self.distributed_stats:
+            raise ValueError("reference statistics or BN scope requires distributed statistics")
+        if self.latent_source not in ("ema_target", "online_detached", "frozen_encoder"):
             raise ValueError("unsupported future latent source")
+        if (
+            isinstance(self.video_keep, bool)
+            or not isinstance(self.video_keep, (float, int))
+            or not 0 < self.video_keep <= 1
+            or self.video_drop not in ("iid", "per_frame")
+            or (self.video_drop == "per_frame" and self.profile != "levjepa_video_v2")
+        ):
+            raise ValueError("video requires a valid keep fraction and supported dropping mode")
+        if (self.latent_source == "frozen_encoder") != (self.latent_encoder_sha256 is not None):
+            raise ValueError("only a frozen latent encoder requires an encoder digest")
         if self.modality != "temporal" and (
             self.global_size % self.patch_size or self.local_size % self.patch_size
         ):
@@ -233,7 +263,11 @@ def build_shared_encoder(description, config, pg_collection, *, shape_batching=F
         )
     if mode in ("levjepa_video_v1", "levjepa_video_v2"):
         return JepaVideoEncoder(
-            config, profile=mode[-2:], patch_size=patch, pg_collection=pg_collection
+            config,
+            profile=mode[-2:],
+            patch_size=patch,
+            pg_collection=pg_collection,
+            batch_by_shape=shape_batching,
         )
     if mode not in ("lejepa_temporal", "levjepa_temporal", "shared_temporal_forecast"):
         raise ValueError("unknown shared encoder profile")
@@ -256,6 +290,7 @@ def build_shared_encoder(description, config, pg_collection, *, shape_batching=F
         config,
         spec,
         causal=causal,
+        batch_views=shape_batching,
         slot_dim=features["slots"] * (4 + 2 * len(registry["flags"])),
         geometry_dim=2 * len(features["period_minutes"])
         + 4
@@ -269,7 +304,7 @@ def build_shared_encoder(description, config, pg_collection, *, shape_batching=F
 class SharedTraining(Callback):
     """Own compact replay preflight, sample clocks and dense reader admission."""
 
-    def __init__(self, manifest, profile):
+    def __init__(self, manifest, profile, *, latent_encoder=None):
         self.manifest, self.profile = manifest, profile
         self.source_version = digest(manifest)
         self.sources = {}
@@ -307,6 +342,10 @@ class SharedTraining(Callback):
                 ]
                 for split in ("train", "validation")
             }
+            self.window_indices = {
+                split: {self.temporal.windows[i].window_id: i for i in indices}
+                for split, indices in self.sources.items()
+            }
             self.patches = PatchPolicy({c: 4 * MINUTE for c in self.temporal.channels}, 4, 256)
         self.size = min(len(self.sources["train"]), p.prefix_limit or len(self.sources["train"]))
         if self.size < 1 or not len(self.sources["validation"]):
@@ -320,6 +359,24 @@ class SharedTraining(Callback):
         self.coupled = tuple(t for t in self.program.terms if t.spec.head is None)
         self.targets_needed = {t.spec.target for t in self.auxiliary}
         self.owns_teacher = any(t.target.source == TargetSource.EMA for t in self.auxiliary)
+        uses_frozen = any(t.target.source == TargetSource.FROZEN for t in self.auxiliary)
+        if uses_frozen != (latent_encoder is not None):
+            raise ValueError("provide --latent-encoder exactly when using a frozen latent target")
+        self.external_payload = (
+            encoder_payload(latent_encoder, sha256=p.latent_encoder_sha256) if uses_frozen else None
+        )
+        if self.external_payload is not None:
+            descriptor = self.external_payload["descriptor"]
+            if descriptor["backbone"] != self.backbone() or descriptor["width"] != p.width:
+                raise ValueError("frozen target encoder has incompatible input geometry")
+
+    def _latent_target(self, tensor):
+        p = self.profile
+        return TargetSpec(tensor, TargetSource(p.latent_source), p.latent_encoder_sha256)
+
+    @property
+    def local_bn(self):
+        return self.profile.projector_normalization == ProjectorNormalization.LOCAL
 
     def _program(self):
         p = self.profile
@@ -361,7 +418,7 @@ class SharedTraining(Callback):
             }
             targets = {
                 "raw_power_5m": TargetSpec(power, TargetSource.RAW),
-                "ema_future_cell_5m": TargetSpec(future, TargetSource(p.latent_source)),
+                "ema_future_cell_5m": self._latent_target(future),
             }
             if p.profile == "shared_temporal_forecast" and p.terms is None:
                 terms += [
@@ -394,7 +451,7 @@ class SharedTraining(Callback):
             }
             targets = {
                 "raw_next_frame": TargetSpec(rgb, TargetSource.RAW),
-                "ema_next_frame": TargetSpec(future_frame, TargetSource(p.latent_source)),
+                "ema_next_frame": self._latent_target(future_frame),
             }
         return compile_objectives(
             {
@@ -476,14 +533,30 @@ class SharedTraining(Callback):
                     mark_keep_in_fp32(tensor)
         learner.register_buffer("accepted_updates", torch.tensor(0, dtype=torch.int64))
         learner.register_buffer("unproductive_steps", torch.tensor(0, dtype=torch.int64))
+        if self.local_bn and learner.projector is not None:
+            for name, value in learner.projector[1].named_buffers():
+                state = value.expand((pg_collection.dp.size(), *value.shape)).clone()
+                if state.is_floating_point():
+                    mark_keep_in_fp32(state)
+                learner.register_buffer(f"projector_lanes_{name}", state)
         return learner
 
     def on_data_init_start(self, context):
         self.state = context.train_state
         self.model = unwrap_model(context.model[0])
-        self.group = self.model.pg_collection.dp
+        groups = self.model.pg_collection
+        self.group = groups.dp
+        self.context_group = groups.cp if groups.cp.size() > 1 else None
+        self.loss_owner = self.context_group is None or self.context_group.rank() == 0
+        self.loss_group = self.group if self.context_group is None else groups.dp_cp
         self.device = next(self.model.parameters()).device
         self.model.initialize_from_online()
+        if self.local_bn:
+            self._set_bn_lane(self.group.rank())
+        if self.external_payload is not None:
+            external, _ = restore_encoder(self.external_payload, groups=self.model.pg_collection)
+            self.external_encoder = external.to(self.device).requires_grad_(False).eval()
+            self.external_payload = None
         if self.owns_teacher and int(self.model.accepted_updates) == 0:
             copy_ema_state(self.model.online, self.model.forecast_ema, 0)
         if self.auxiliary:
@@ -495,6 +568,16 @@ class SharedTraining(Callback):
                     parameter.grad = None
 
             self._optimizer_hook = optimizer.register_step_pre_hook(skip_inactive)
+
+    def _set_bn_lane(self, lane):
+        if self.model.projector is not None:
+            for name, value in self.model.projector[1].named_buffers():
+                value.copy_(getattr(self.model, f"projector_lanes_{name}")[lane])
+
+    def _save_bn_lanes(self):
+        for name, value in self.model.projector[1].named_buffers():
+            lanes = getattr(self.model, f"projector_lanes_{name}")
+            dist.all_gather_into_tensor(lanes.flatten(), value.flatten(), group=self.group)
 
     def _lr(self, attempt, accepted):
         p = self.profile
@@ -536,16 +619,19 @@ class SharedTraining(Callback):
             self.model.update_after_success()
             if self.owns_teacher:
                 copy_ema_state(self.model.online, self.model.forecast_ema, 0.99)
+            if self.local_bn and self._pending_bn is not None:
+                self._save_bn_lanes()
         self._pending_bn = None
         if self.benchmark is not None:
             self.benchmark.record(context, context.train_state.iteration, self._work, self._trace)
-        if self.audit_dir is not None:
+        if self.audit_dir is not None and self.loss_owner:
             path = self.audit_dir / f"rank-{self.group.rank()}.jsonl"
             with path.open("a") as stream:
                 stream.write(json.dumps({**self._trace, "skipped": context.skipped_iter}) + "\n")
 
-    def _sample(self, split, i, epoch, draw, record=None):
+    def _sample(self, split, i, epoch, draw, record=None, *, device=None):
         p, source = self.profile, self.sources[split]
+        device = self.device if device is None else device
         queries = ()
         if p.modality == "image":
             key, image, _ = source[i] if record is None else record
@@ -584,6 +670,8 @@ class SharedTraining(Callback):
                 local_size=p.local_size,
                 local_views=len(self.roles) - 1,
                 patch_size=p.patch_size,
+                keep=p.video_keep,
+                per_frame=p.video_drop == "per_frame",
             )
             if self.auxiliary:
                 queries = (next_video_query(sample, start=start, frames=p.frames, stride=p.stride),)
@@ -604,16 +692,16 @@ class SharedTraining(Callback):
                 local_keep=(0.5, 0.5),
                 causal=p.profile != "lejepa_temporal",
                 future=((5 * MINUTE, 0),) if self.auxiliary else (),
-                device=self.device,
+                device=device,
             )
             return sample, public.views, public.queries
         return (
             sample,
-            tuple(replace(view, payload=view.payload.to(self.device)) for view in views),
+            tuple(replace(view, payload=view.payload.to(device)) for view in views),
             queries,
         )
 
-    def _microbatch(self, split, indices, epoch, draw_start):
+    def _microbatch(self, split, indices, epoch, draw_start, *, device=None):
         samples, views, queries = [], [], []
         payloads = (None,) * len(indices)
         if self.reader_pool is not None:
@@ -630,11 +718,34 @@ class SharedTraining(Callback):
             )
             payloads = self.reader_pool.read(p.modality, self.manifest, split, ids, **extra)
         for (i, draw), payload in zip(indices, payloads, strict=True):
-            sample, group, grid = self._sample(split, i, epoch, draw_start + draw, record=payload)
+            sample, group, grid = self._sample(
+                split, i, epoch, draw_start + draw, record=payload, device=device
+            )
             samples.append(sample)
             views.extend(group)
             queries.extend(grid)
         return PublicViews(tuple(samples), tuple(views), tuple(queries))
+
+    def _share_context_batches(self, batches):
+        if self.context_group is None:
+            return batches
+        payload = [batches]
+        dist.broadcast_object_list(
+            payload, group_src=0, group=self.context_group, device=self.device
+        )
+        return [
+            replace(
+                batch,
+                views=tuple(
+                    replace(
+                        view,
+                        payload=replace(view.payload, encoded=view.payload.encoded.to(self.device)),
+                    )
+                    for view in batch.views
+                ),
+            )
+            for batch in payload[0]
+        ]
 
     def _targets(self, batch, split):
         if not self.auxiliary:
@@ -646,7 +757,7 @@ class SharedTraining(Callback):
         channel = ds.channels[0]
         scale = ds.normalizer["0"]
         raw_spec = ScalarTarget(0, 0, channel.unit, scale["mean"], scale["scale"])
-        by_window = {ds.windows[i].window_id: i for i in self.sources[split]}
+        by_window = self.window_indices[split]
         observed_prefix = {
             view.key.sample for view in batch.views if view.key.ordinal == 0 and view.valid
         }
@@ -765,11 +876,12 @@ class SharedTraining(Callback):
                 )
                 output[spec.name] = term.additive(prediction.values, values, valid)
             else:
-                source = (
-                    self.model.forecast_ema
-                    if resolved.target.source == TargetSource.EMA
-                    else self.model.online
-                )
+                if resolved.target.source == TargetSource.EMA:
+                    source = self.model.forecast_ema
+                elif resolved.target.source == TargetSource.FROZEN:
+                    source = self.external_encoder
+                else:
+                    source = self.model.online
                 rows, targets = [], []
                 for index, key in enumerate(prediction.keys):
                     evidence = records[key][1]
@@ -812,41 +924,69 @@ class SharedTraining(Callback):
             for i, (x, n) in enumerate(zip(gathered, sizes, strict=True))
         )
 
-    def _objective(self, values, coefficients, *, seed):
+    def _objective(self, values, coefficients, *, seed, microbatches=None):
         model = self.model
         views = GroupedReadouts(values.float(), self.roles)
         distributed = self.profile.distributed_stats
-        projected = (
-            project_global(model.projector, views, self.group)
-            if distributed
-            else model.project_views(views)
+        reference = (
+            microbatches is not None
+            and self.profile.statistics_domain == StatisticsDomain.REFERENCE
         )
-        total = projected.values.reshape(-1)[:0].sum()
+        if self.local_bn and microbatches is not None:
+            parts = tuple(
+                model.project_views(GroupedReadouts(part, self.roles))
+                for part in views.values.split(microbatches)
+            )
+        else:
+            projected = (
+                project_global(model.projector, views, self.group)
+                if distributed
+                else model.project_views(views)
+            )
+            parts = (
+                tuple(
+                    GroupedReadouts(part, self.roles)
+                    for part in projected.values.split(microbatches)
+                )
+                if reference
+                else (projected,)
+            )
+        if not reference and len(parts) > 1:
+            parts = (GroupedReadouts(torch.cat([part.values for part in parts]), self.roles),)
+        total = sum(part.values.reshape(-1)[:0].sum() for part in parts)
         reports, supports = {}, []
         for resolved in self.coupled:
             spec, definition = resolved.spec, resolved.definition
+            weight = coefficients[spec.name]
+            if weight == 0:
+                reports[spec.name] = torch.zeros(2, device=self.device, dtype=torch.float64)
+                continue
             term = model.terms[spec.name]
             if definition.reduction == Reduction.ADDITIVE:
-                result = term.additive(projected)
-                if distributed:
-                    result = reduce_additive(result, self.group)
+                results = [term.additive(part) for part in parts]
+                result = type(results[0])(
+                    sum(row.total for row in results), sum(row.count for row in results)
+                )
+                result = reduce_additive(result, self.group) if distributed else result
                 numerator, count = result.total, result.count
             else:
-                kwargs = {}
-                if spec.kind.startswith("sigreg_"):
-                    kwargs["directions"] = sample_directions(
-                        self.profile.projection_width,
-                        self.profile.num_projections,
-                        seed=seed + len(reports),
-                        device=self.device,
-                        group=self.group,
-                    )
-                statistics = term.statistics(projected, **kwargs)
-                if distributed:
-                    statistics = reduce_statistics(statistics, self.group)
-                scalar = term.finalize(statistics)
-                numerator, count = scalar.value, (scalar.supported_views > 0).long()
-            weight = coefficients[spec.name]
+                scalars = []
+                for domain, part in enumerate(parts):
+                    kwargs = {}
+                    if spec.kind.startswith("sigreg_"):
+                        kwargs["directions"] = sample_directions(
+                            self.profile.projection_width,
+                            self.profile.num_projections,
+                            seed=seed + len(reports) + domain * 1_000_003,
+                            device=self.device,
+                            group=self.group,
+                        )
+                    statistics = term.statistics(part, **kwargs)
+                    if distributed:
+                        statistics = reduce_statistics(statistics, self.group)
+                    scalars.append(term.finalize(statistics))
+                numerator = sum(scalar.value for scalar in scalars)
+                count = sum((scalar.supported_views > 0).long() for scalar in scalars)
             supported = (
                 count >= spec.min_support
                 if definition.reduction == Reduction.ADDITIVE
@@ -874,6 +1014,8 @@ class SharedTraining(Callback):
         micro = p.global_batch // (self.group.size() * p.micro_batch)
 
         def read():
+            if not self.loss_owner:
+                return None, None
             batches = [
                 self._microbatch(
                     "train",
@@ -883,13 +1025,17 @@ class SharedTraining(Callback):
                     ],
                     epoch,
                     attempt * p.global_batch,
+                    device="cpu" if self.context_group is not None else self.device,
                 )
                 for m in range(micro)
             ]
             return batches, [self._targets(batch, "train") for batch in batches]
 
-        batches, evidence = synchronized_preflight(read, self.group, self.device)
-        if self.audit_dir is not None or self.benchmark is not None:
+        batches, evidence = synchronized_preflight(read, self.loss_group, self.device)
+        batches = self._share_context_batches(batches)
+        if self.context_group is not None:
+            evidence = [{} for _ in batches]
+        if (self.audit_dir is not None and self.loss_owner) or self.benchmark is not None:
             identities = repr(
                 [[(view.key, view.token_ids) for view in batch.views] for batch in batches]
             )
@@ -920,9 +1066,9 @@ class SharedTraining(Callback):
         plan = CountedStep.preflight(
             self.program,
             local_counts=local_counts,
-            local_windows=len(local),
+            local_windows=len(local) if self.loss_owner else 0,
             successful_updates=accepted,
-            group=self.group,
+            group=self.loss_group,
             device=self.device,
             coupled_names=tuple(t.spec.name for t in self.coupled),
         )
@@ -937,11 +1083,19 @@ class SharedTraining(Callback):
                 for head in model.heads.keys() - active_heads
                 for parameter in model.heads[head].parameters()
             }
-        if not self.coupled:
-            result = torch.zeros((), device=self.device), {}, False
+
+        def without_coupling():
+            reports = {
+                t.spec.name: torch.zeros(2, device=self.device, dtype=torch.float64)
+                for t in self.coupled
+            }
+            result = torch.zeros((), device=self.device), reports, False
             return RerunDataIterator(
                 iter((batch, evidence[i], plan, None, i, result) for i, batch in enumerate(batches))
             )
+
+        if not any(plan.coefficients[t.spec.name] > 0 for t in self.coupled):
+            return without_coupling()
         tracker = get_cuda_rng_tracker()
         rng_state, tracked_state = torch.cuda.get_rng_state(self.device), tracker.get_states()
         with torch.no_grad():
@@ -952,6 +1106,15 @@ class SharedTraining(Callback):
             finally:
                 torch.cuda.set_rng_state(rng_state, self.device)
                 tracker.set_states(tracked_state)
+        if not self.loss_owner:
+            return without_coupling()
+
+        def verify_replay_size():
+            footprint = sum(value.nbytes for value in cached)
+            if footprint > p.replay_bytes:
+                raise ValueError(f"local compact readouts require {footprint} bytes")
+
+        synchronized_preflight(verify_replay_size, self.group, self.device)
         lanes = self._gather(cached) if not p.distributed_stats else None
         self._pending_bn = {n: x.clone() for n, x in model.projector.named_buffers()}
         result = []
@@ -962,7 +1125,10 @@ class SharedTraining(Callback):
                 local if lanes is None else torch.cat([local if x is None else x for x in lanes])
             )
             value, reports, supported = self._objective(
-                all_values, plan.coefficients, seed=p.seed + accepted * 1009
+                all_values,
+                plan.coefficients,
+                seed=p.seed + accepted * 1009,
+                microbatches=tuple(map(len, leaves)) if lanes is None else None,
             )
             result.append((value.detach(), reports, supported))
             return value
@@ -999,12 +1165,15 @@ class SharedTraining(Callback):
             total, count, metrics = plan.transport(
                 output,
                 additive=self._aux_losses(encoded, batch, evidence),
-                local_windows=batch.real_count,
+                local_windows=batch.real_count if self.loss_owner else 0,
                 coupled=output,
                 coupled_value=value,
                 coupled_supported=supported,
                 report_step=index == 0,
             )
+            if self.context_group is not None:
+                # The trainer reduces the sample cursor over DP, and the transport count over DP x CP.
+                metrics["_samples_seen"] = torch.as_tensor(batch.real_count, device=self.device)
             for name, report in reports.items():
                 metrics[name] = report if plan.owner and index == 0 else torch.zeros_like(report)
             return total, count, metrics
@@ -1017,6 +1186,8 @@ class SharedTraining(Callback):
         model, group, p = self.model, self.group, self.profile
         was_training = model.training
         model.eval()
+        if self.local_bn:
+            self._set_bn_lane(0)
         terms = self.program.terms
         coefficients = {t.spec.name: t.spec.coefficient(int(model.accepted_updates)) for t in terms}
         collected = {
@@ -1030,11 +1201,22 @@ class SharedTraining(Callback):
                 )
 
                 def read():
-                    batch = self._microbatch("validation", [(i, i) for i in keys], 0, 0)
-                    return batch, self._targets(batch, "validation")
+                    if not self.loss_owner:
+                        return None, {}
+                    batch = self._microbatch(
+                        "validation",
+                        [(i, i) for i in keys],
+                        0,
+                        0,
+                        device="cpu" if self.context_group is not None else self.device,
+                    )
+                    return [batch], self._targets(batch, "validation")
 
-                batch, records = synchronized_preflight(read, group, self.device)
+                batches, records = synchronized_preflight(read, self.loss_group, self.device)
+                (batch,) = self._share_context_batches(batches)
                 encoded = model.encode_views(batch)
+                if not self.loss_owner:
+                    continue
                 local = model.readouts(encoded).values
                 for name, result in self._aux_losses(encoded, batch, records).items():
                     reduced = torch.stack((result.total.detach().double(), result.count))
@@ -1053,8 +1235,10 @@ class SharedTraining(Callback):
                         collected[name] += metric
         finally:
             model.train(was_training)
+            if self.local_bn:
+                self._set_bn_lane(self.group.rank())
         self.state.consumed_valid_samples += len(source)
-        if group.rank() == 0:
+        if group.rank() == 0 and self.loss_owner:
             report = {"prefix": prefix, "iteration": iteration, "terms": {}}
             compose = 0
             for name, metric in collected.items():

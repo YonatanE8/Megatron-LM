@@ -1,0 +1,3 @@
+extends: lejepa_temporal_ci
+precision: bf16
+context_parallel: 2

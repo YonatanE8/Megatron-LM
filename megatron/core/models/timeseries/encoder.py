@@ -1,6 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Ordered continuous patches projected into a bidirectional Core TransformerBlock."""
 
+from collections import defaultdict
 from dataclasses import dataclass
 
 import torch
@@ -41,6 +42,18 @@ class EncodedViewInput:
             *(torch.cat([getattr(view, name) for view in views]) for name in fields),
             lengths=tuple(len(view.channel) for view in views),
             layout=layout,
+        )
+
+    def to(self, device):
+        """Transfer one unpartitioned public view to a receiver's device."""
+        from dataclasses import replace
+
+        return replace(
+            self,
+            **{
+                name: getattr(self, name).to(device)
+                for name in ("slots", "geometry", "channel", "modality")
+            },
         )
 
 
@@ -132,12 +145,20 @@ def prefix_attention_mask(ticks, origin, *, device):
 class TemporalPrefixEncoder(TemporalEncoder):
     """Shared-view adapter supporting mean readout or exact physical-time causality."""
 
-    def __init__(self, config, layer_spec, *, causal, **kwargs):
+    def __init__(self, config, layer_spec, *, causal, batch_views=False, **kwargs):
         super().__init__(config, layer_spec, **kwargs)
         self.causal = causal
+        self.batch_views = batch_views
         if causal:
             self.summary = nn.Parameter(torch.empty(1, config.hidden_size))
             nn.init.trunc_normal_(self.summary, std=0.02)
+
+    def _causal_input(self, data):
+        hidden = self.embedding(data.encoded)
+        if len(data.ticks) != len(hidden) or any(tick > data.origin for tick in data.ticks):
+            raise ValueError("causal token visibility exceeds the public prefix")
+        mask = prefix_attention_mask(data.ticks, data.origin, device=hidden.device)
+        return torch.cat((hidden, self.summary)), mask
 
     def forward(self, view):
         """Encode only admissible slots with the configured readout visibility."""
@@ -145,12 +166,40 @@ class TemporalPrefixEncoder(TemporalEncoder):
 
         data = view.payload
         if not self.causal:
+            group = self.pg_collection.cp
+            if group is not None and group.size() > 1:
+                from megatron.core.models.jepa.context import ContextLayout, pool_context
+
+                layout = ContextLayout(len(data.encoded.channel), group, data.encoded.slots.device)
+                local = super().forward(layout.view(data.encoded))
+                semantic = layout.local[layout.owner == group.rank()]
+                rows = local.index_select(0, layout.long(semantic))
+                return Encoding(rows, pool_context(local, layout)[0])
             tokens = super().forward(data.encoded)
             return Encoding(tokens, tokens.mean(dim=0))
-        hidden = self.embedding(data.encoded)
-        if len(data.ticks) != len(hidden) or any(tick > data.origin for tick in data.ticks):
-            raise ValueError("causal token visibility exceeds the public prefix")
-        mask = prefix_attention_mask(data.ticks, data.origin, device=hidden.device)
-        sequence = torch.cat((hidden, self.summary))
+        sequence, mask = self._causal_input(data)
         tokens = run_block(self.block, sequence[:, None].contiguous(), mask)[:, 0]
         return Encoding(tokens[:-1], tokens[-1])
+
+    def encode_batch(self, views):
+        """Use independent segments or equal-length causal batches for several views."""
+        from megatron.core.models.jepa.multiview import Encoding
+
+        if not self.batch_views or len(views) < 2:
+            return tuple(self(view) for view in views)
+        if not self.causal:
+            features = EncodedViewInput.concatenate(
+                [view.payload.encoded for view in views], "auto"
+            )
+            tokens = super().forward(features).split()
+            return tuple(Encoding(rows, rows.mean(dim=0)) for rows in tokens)
+        groups = defaultdict(list)
+        for index, view in enumerate(views):
+            groups[len(view.payload.ticks)].append((index, view.payload))
+        output = [None] * len(views)
+        for group in groups.values():
+            sequences, masks = zip(*(self._causal_input(data) for _, data in group), strict=True)
+            hidden = run_block(self.block, torch.stack(sequences, dim=1), torch.cat(masks))
+            for lane, (index, _) in enumerate(group):
+                output[index] = Encoding(hidden[:-1, lane], hidden[-1, lane])
+        return tuple(output)

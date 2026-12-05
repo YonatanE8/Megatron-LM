@@ -19,6 +19,7 @@ def run_dense(
     run_eval=None,
     configure=None,
     tensor_parallel=False,
+    context_parallel=False,
 ):
     """Launch the normal trainer with recipe-owned data and the counted step gate."""
     args = parse_and_validate_args(
@@ -35,10 +36,13 @@ def run_dense(
         and args.bf16
         and not args.overlap_param_gather
     )
+    eligible_context = (
+        context_parallel and args.context_parallel_size == 2 and args.bf16 and not requested_tensor
+    )
     unsupported = (
         (requested_tensor and not eligible_tensor)
         or args.pipeline_model_parallel_size > 1
-        or args.context_parallel_size > 1
+        or (args.context_parallel_size > 1 and not eligible_context)
         or args.dynamic_context_parallel
         or args.use_torch_fsdp2
         or args.use_megatron_fsdp
@@ -48,7 +52,7 @@ def run_dense(
     )
     if unsupported:
         raise ValueError(
-            "unsupported JEPA layout or optimizer; choose dense DP or an explicit BF16 TP2 profile"
+            "unsupported JEPA layout or optimizer; choose dense DP or an explicit BF16 scale profile"
         )
     args.calculate_per_token_loss = True
     args.ddp_average_in_collective = False

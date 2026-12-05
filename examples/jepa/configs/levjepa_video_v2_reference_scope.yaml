@@ -1,0 +1,4 @@
+extends: levjepa_video_v2
+statistics_domain: reference_minibatch
+projector_normalization: reference_local
+distributed_stats: true
