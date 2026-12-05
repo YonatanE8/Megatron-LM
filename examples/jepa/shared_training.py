@@ -415,7 +415,7 @@ class SharedTraining(Callback):
         )
         if self.external_payload is not None:
             descriptor = self.external_payload["descriptor"]
-            if descriptor["backbone"] != self.backbone() or descriptor["width"] != p.width:
+            if descriptor.get("backbone") != self.backbone() or descriptor["width"] != p.width:
                 raise ValueError("frozen target encoder has incompatible input geometry")
 
     def prefix_inventory(self):

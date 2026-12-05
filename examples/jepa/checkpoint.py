@@ -137,9 +137,12 @@ def _generation_digest(path):
     reader = dcp.FileSystemReader(path)
     metadata = reader.read_metadata()
     names = {entry.relative_path for entry in metadata.storage_data.values()}
-    if (path / "train_state.pt").is_file():
-        names.add("train_state.pt")
-    names.update((".metadata", "common.pt"))
+    names.add(".metadata")
+    names.update(
+        name
+        for name in ("train_state.pt", "common.pt", "metadata.json", "run_config.yaml")
+        if (path / name).is_file()
+    )
     components = {name: digest(path / name) for name in sorted(names)}
     return hashlib.sha256(json_bytes(components)).hexdigest()
 
