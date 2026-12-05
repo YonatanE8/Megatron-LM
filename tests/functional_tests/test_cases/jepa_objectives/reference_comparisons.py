@@ -187,17 +187,24 @@ def compare_weather(refs, weather, result):
     x = torch.stack([data[i][1] for i in range(32)])
     visible = torch.tensor([0, 4, 8]).expand(32, -1)
     mask = torch.tensor([1, 2, 3, 5, 6, 7, 9]).expand(32, -1)
-    reference_context = reference(x, mask=[visible])
+    # The pinned helper iterates the supplied mask tensor and constructs a
+    # batch-one gather index. Evaluate each source sample in its own batch.
+    # This exercises the published call signature and preserves sample ownership.
+    expected = torch.cat(
+        [
+            predictor(reference(row, mask=show), hide, show)
+            for row, show, hide in zip(x.split(1), visible.split(1), mask.split(1), strict=True)
+        ]
+    )
     with torch.no_grad():
         teacher = F.layer_norm(reference(x), (128,))
         reference_target = torch.gather(teacher, 1, mask[..., None].expand(-1, -1, 128))
     ours_prediction, ours_target = model(x, visible, mask)
     measure("weather_teacher", ours_target, reference_target, result)
-    measure(
-        "weather_prediction",
-        ours_prediction,
-        predictor(reference_context, [mask], [visible]),
-        result,
+    measure("weather_prediction", ours_prediction, expected, result)
+    source_batched = predictor(reference(x, mask=visible), mask, visible)
+    result["weather_source_batch_to_isolated_max_absolute_error"] = float(
+        (source_batched - expected).detach().abs().max()
     )
 
 

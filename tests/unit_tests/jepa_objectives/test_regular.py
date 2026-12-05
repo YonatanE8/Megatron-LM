@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from examples.jepa.evaluate import _accumulate, score_weather
 from examples.jepa.prepare_series import prepare_weather
 from examples.jepa.regular import RegularGridDataset, weather_clock
 from megatron.core.models.timeseries.regular_grid import RegularGridJEPA
@@ -59,3 +60,50 @@ def test_weather_reference(tmp_path):
     assert full.online.tokenizer.conv.weight.grad.norm().item() > 0
     with pytest.raises(ValueError, match="expects"):
         full(x[:, :-1], visible, mask)
+    previous = full.target_ema.tokenizer.conv.weight.detach().clone()
+    torch.optim.AdamW(full.online.parameters(), lr=0.01).step()
+    full.update_after_success()
+    torch.testing.assert_close(
+        full.target_ema.tokenizer.conv.weight,
+        previous.lerp(full.online.tokenizer.conv.weight.detach(), 0.002),
+    )
+    assert int(full.committed_updates) == 1
+
+
+def test_weather_rollout():
+    values = torch.zeros(12, 32)
+    values[8:] = torch.arange(4).new_tensor([1, 2, 9, 7])[:, None]
+    observed = torch.ones_like(values, dtype=torch.bool)
+    observed[0, 0] = False
+    observed[10, :2] = False
+    values[10, :2] = 0
+
+    class Grid:
+        document = {"normalizer": {"sample_sd": 1}}
+
+        def forecast_origins(self):
+            return (320, 352)
+
+        def rows(self, start, length):
+            return (
+                values.flatten()[start : start + length],
+                observed.flatten()[start : start + length],
+            )
+
+    def decoder(history):
+        return history[:, -2:].sum(dim=1)
+
+    result = score_weather(decoder, Grid(), device="cpu")
+    assert result["direct"]["origins"] == result["recursive"]["origins"] == 2
+    assert result["direct"]["elements"] == result["recursive"]["elements"] == 62
+    assert result["direct"]["mae"] == (30 * 6 + 30 * 4 + 2 * 5) / 62
+    assert result["recursive"]["mae"] == (30 * 6 + 32 * 2) / 62
+    assert result["recursive"]["mse"] == (30 * 36 + 32 * 4) / 62
+
+    error = torch.tensor([1.0, 3.0])[:, None].expand(2, 32)
+    zero = torch.zeros_like(error)
+    absolute, squared, _, _, support = _accumulate(
+        error, zero, torch.ones_like(error).bool(), zero, 1
+    )
+    assert absolute / support == 2
+    assert squared / support == 5
