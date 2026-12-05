@@ -27,9 +27,9 @@ def test_multicrop_encoder():
     assert len({view.coordinates for view in views}) > 2
     from dataclasses import replace
 
-    views = tuple(replace(view, payload=view.payload.cuda()) for view in views)
     Utils.initialize_model_parallel(1, 1)
     try:
+        views = tuple(replace(view, payload=view.payload.cuda()) for view in views)
         model_parallel_cuda_manual_seed(17)
         groups = ProcessGroupCollection.use_mpu_process_groups()
         config = TransformerConfig(

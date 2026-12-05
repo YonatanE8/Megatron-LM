@@ -29,7 +29,17 @@ class ImageCrop:
     solarize: bool = False
 
 
-def draw_crop(image, key, *, seed, epoch, scale):
+def draw_crop(
+    image,
+    key,
+    *,
+    seed,
+    epoch,
+    scale,
+    jitter_strength=(0.8, 0.8, 0.8, 0.2),
+    blur_probability=0.5,
+    solarize_probability=0.2,
+):
     """Sample geometry and photometric parameters in independent seed domains."""
     height, width = image.shape[:2]
     geometry = np.random.default_rng(key.seed(seed, epoch, "image_crop"))
@@ -53,21 +63,22 @@ def draw_crop(image, key, *, seed, epoch, scale):
     photo = np.random.default_rng(key.seed(seed, epoch, "image_photometric"))
     jitter = ()
     if photo.random() < 0.8:
-        factors = photo.uniform(0.2, 1.8, size=3).tolist() + [photo.uniform(-0.2, 0.2)]
+        factors = [photo.uniform(1 - strength, 1 + strength) for strength in jitter_strength[:3]]
+        factors.append(photo.uniform(-jitter_strength[-1], jitter_strength[-1]))
         jitter = tuple((int(i), float(factors[i])) for i in photo.permutation(4))
     grayscale = photo.random() < 0.2
-    blur = float(photo.uniform(0.1, 2.0)) if photo.random() < 0.5 else None
-    solarize = photo.random() < 0.2
+    blur = float(photo.uniform(0.1, 2.0)) if photo.random() < blur_probability else None
+    solarize = photo.random() < solarize_probability
     return ImageCrop(
         left, top, left + w, top + h, photo.random() < 0.5, jitter, grayscale, blur, solarize
     )
 
 
-def transform(image, crop, size, *, normalize=True):
+def transform(image, crop, size, *, normalize=True, resample=Image.Resampling.BILINEAR):
     """Apply recorded crop/photometric state with bilinear resizing."""
     pil = Image.fromarray(image)
     pil = pil.crop((crop.left, crop.top, crop.right, crop.bottom)).resize(
-        (size, size), resample=Image.Resampling.BILINEAR
+        (size, size), resample=resample
     )
     enhancers = (ImageEnhance.Brightness, ImageEnhance.Contrast, ImageEnhance.Color)
     for operation, factor in crop.jitter:

@@ -6,6 +6,7 @@ import math
 import numpy as np
 import torch
 import torch.nn.functional as F
+from PIL import Image
 
 from examples.jepa.image_views import ImageCrop, draw_crop, transform
 from megatron.core.models.jepa.multiview import PublicView, ViewKey, ViewRole
@@ -61,10 +62,24 @@ def _aligned_crop(x, box, size, ratio):
 def _view_pixels(frames, key, *, profile, seed, epoch, size, scale):
     local = key.role == ViewRole.LOCAL
     if profile == "v1":
-        crop = draw_crop(frames[0], key, seed=seed, epoch=epoch, scale=scale)
+        crop = draw_crop(
+            frames[0],
+            key,
+            seed=seed,
+            epoch=epoch,
+            scale=scale,
+            jitter_strength=(0.4, 0.4, 0.2, 0.1),
+            blur_probability=0,
+            solarize_probability=0,
+        )
         if not local:
             crop = ImageCrop(crop.left, crop.top, crop.right, crop.bottom)
-        rgb = torch.stack([transform(frame, crop, size, normalize=False) for frame in frames])
+        rgb = torch.stack(
+            [
+                transform(frame, crop, size, normalize=False, resample=Image.Resampling.BICUBIC)
+                for frame in frames
+            ]
+        )
     else:
         height, width = frames.shape[1:3]
         geometry = np.random.default_rng(key.seed(seed, epoch, "video_aligned_crop"))
@@ -80,7 +95,8 @@ def _view_pixels(frames, key, *, profile, seed, epoch, size, scale):
             rgb = rgb.flip(-1)
         gray = rgb.new_tensor((0.299, 0.587, 0.114))[None, :, None, None]
         if local and photo.random() < 0.8:
-            brightness, contrast, saturation = photo.uniform(0.6, 1.4, size=3).tolist()
+            brightness, contrast = photo.uniform(0.6, 1.4, size=2).tolist()
+            saturation = photo.uniform(0.8, 1.2)
             rgb = (rgb * brightness).clamp(0, 1)
             mean = rgb.mean(dim=(1, 2, 3), keepdim=True)
             rgb = (mean + contrast * (rgb - mean)).clamp(0, 1)
@@ -119,7 +135,7 @@ def video_views(
         role = ViewRole.GLOBAL if ordinal == 0 else ViewRole.LOCAL
         key = ViewKey(sample, ordinal, role, f"levjepa_video_{profile}")
         size = global_size if ordinal == 0 else local_size
-        scale = (0.7, 1.0) if ordinal == 0 else (0.08, 0.5)
+        scale = (0.8, 1.0) if ordinal == 0 else (0.02, 0.4)
         grid = size // patch_size
         token_ids = retained_patches(
             key,
