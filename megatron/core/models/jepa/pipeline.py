@@ -130,6 +130,9 @@ class PipelineSharedLearner(SharedViewLearner):
         super().__init__(
             config, *args, pg_collection=pg_collection, owns_objectives=not self.first, **kwargs
         )
+        self.pre_process = self.first
+        self.post_process = not self.first
+        self.share_embeddings_and_output_weights = False
         self.transport = MultiviewEnvelope((capacity,) * len(self.roles), config.hidden_size)
         self.incoming = None
 

@@ -77,12 +77,18 @@ def run_dense(
     if next_train_iterator is None:
         provider = partial(recipe.datasets)
         provider.is_distributed = True
+
+    def input_stage(ranks):
+        return ranks[:1]
+
     pretrain(
         config,
         provider,
         ModelType.encoder_or_decoder,
         recipe.forward_step,
         model_provider=recipe.model_provider,
+        get_embedding_ranks=input_stage,
+        get_position_embedding_ranks=input_stage,
         callbacks=list(callbacks),
         build_tokenizer=False,
         next_train_iterator=next_train_iterator,

@@ -85,7 +85,11 @@ def main():
     if type(save_interval) is not int or save_interval < 1:
         raise ValueError("save interval must be positive")
     pipelined = not weather and profile.pipeline_parallel == 2
-    sequence = profile.pipeline_capacity * len(runner.roles) if pipelined else 10
+    context_parallel = not weather and profile.context_parallel == 2
+    if pipelined:
+        sequence = profile.pipeline_capacity * len(runner.roles)
+    else:
+        sequence = 12 if context_parallel else 10
     flags = [
         "--num-layers",
         str(profile.layers),
@@ -150,7 +154,7 @@ def main():
             flags.append("--sequence-parallel")
         if profile.distributed_optimizer:
             flags.extend(("--use-distributed-optimizer", "--dist-ckpt-optim-fully-reshardable"))
-    if not weather and profile.context_parallel > 1:
+    if context_parallel:
         flags.extend(
             (
                 "--context-parallel-size",
@@ -228,7 +232,7 @@ def main():
             run_eval=runner.run_eval,
             configure=configure,
             tensor_parallel=not weather and profile.tensor_parallel == 2,
-            context_parallel=not weather and profile.context_parallel == 2,
+            context_parallel=context_parallel,
             pipeline_parallel=pipelined,
         )
 
