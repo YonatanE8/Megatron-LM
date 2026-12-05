@@ -106,8 +106,9 @@ class ContractModel(MegatronModule):
 class ContractRecipe:
     """Distinct sample and target populations on two data lanes."""
 
-    def __init__(self):
+    def __init__(self, *, overflow=False):
         self.program = build_program()
+        self.overflow = overflow
 
     def model_provider(self, *, config, pg_collection, **_):
         return ContractModel(config, pg_collection, self.program)
@@ -150,7 +151,12 @@ class ContractRecipe:
                 "power": terms["power"].additive(pred_raw, target, valid),
                 "extension": terms["extension"].additive(pred_raw, target, valid),
             }
-            return plan.transport(pred_latent, additive=additive, local_windows=1, report_step=True)
+            value, count, metrics = plan.transport(
+                pred_latent, additive=additive, local_windows=1, report_step=True
+            )
+            if self.overflow and ordinal == 0:
+                value.register_hook(lambda grad: torch.full_like(grad, float("inf")))
+            return value, count, metrics
 
         return outputs, loss
 
@@ -222,19 +228,51 @@ class CompareUpdates(Callback):
             )
 
 
+class CompareOverflow(CompareUpdates):
+    """Drive the real FP16 scaler through failure and retry of the same support."""
+
+    def on_train_step_start(self, context):
+        self.previous_scale = context.optimizer.get_loss_scale().item()
+
+    def on_train_step_end(self, context):
+        model = unwrap_model(context.model[0])
+        attempt = context.train_state.iteration
+        assert context.loss_dict["objective"].item() == 6.5
+        optimizer = context.optimizer
+        scale = optimizer.get_loss_scale().item()
+        if attempt == 0:
+            assert context.skipped_iter and scale < self.previous_scale
+            assert torch.equal(model.encoder.weight, torch.ones_like(model.encoder.weight))
+            assert torch.equal(
+                model.heads["power"].weight, torch.ones_like(model.heads["power"].weight)
+            )
+            assert int(model.head_steps[0]) == 0
+        else:
+            assert not context.skipped_iter and scale == self.previous_scale
+            assert (model.encoder.weight < 1).all() and (model.heads["power"].weight < 1).all()
+            assert int(model.head_steps[0]) == 1
+            assert context.train_state.consumed_train_samples == 2
+        with (self.output / f"overflow-rank-{torch.distributed.get_rank()}.log").open(
+            "a"
+        ) as stream:
+            stream.write(f"attempt={attempt} skipped={int(context.skipped_iter)} scale={scale}\n")
+
+
 def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--audit-output", type=Path, required=True)
+    parser.add_argument("--force-overflow", action="store_true")
     options, tail = parser.parse_known_args()
     import sys
 
     sys.argv[1:] = tail
-    recipe = ContractRecipe()
+    recipe = ContractRecipe(overflow=options.force_overflow)
 
     def configure(_args, config):
         config.optimizer.conditional_head_groups = ["power"]
 
-    run_dense(recipe, callbacks=[CompareUpdates(options.audit_output, recipe)], configure=configure)
+    verify = CompareOverflow if options.force_overflow else CompareUpdates
+    run_dense(recipe, callbacks=[verify(options.audit_output, recipe)], configure=configure)
 
 
 if __name__ == "__main__":

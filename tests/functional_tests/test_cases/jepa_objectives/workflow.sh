@@ -55,8 +55,12 @@ terminal_fit() {
 }
 
 case "$case_name" in
-    step_contract)
+    step_contract|step_overflow)
         program=tests/functional_tests/test_cases/jepa_objectives/step_contract.py
+        options=(--train-iters 5)
+        if [[ "$case_name" == step_overflow ]]; then
+            options=(--train-iters 2 --force-overflow --fp16 --initial-loss-scale 32 --hysteresis 1)
+        fi
         pids=()
         for lane in 0 1; do
             dest="$output/pair-$lane"
@@ -66,7 +70,7 @@ case "$case_name" in
                 --log-dir "$dest/workers" --redirects 3 "$program" --audit-output "$dest" \
                 --num-layers 1 --hidden-size 16 --num-attention-heads 1 --seq-length 2 \
                 --max-position-embeddings 2 --micro-batch-size 1 --global-batch-size 2 \
-                --train-iters 5 --lr .01 --min-lr .01 --lr-decay-style constant \
+                "${options[@]}" --lr .01 --min-lr .01 --lr-decay-style constant \
                 --weight-decay .01 --clip-grad 0 --dataloader-type external \
                 --distributed-timeout-minutes 2 --log-interval 1 --eval-iters 0 > "$dest/launch.log" 2>&1 &
             pids+=("$!")
