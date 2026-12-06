@@ -7,6 +7,7 @@ from functools import partial
 from torch.nn import functional as F
 
 from megatron.core.extensions.transformer_engine import (
+    TEDotProductAttention,
     TELayerNormColumnParallelLinear,
     TERowParallelLinear,
 )
@@ -17,6 +18,17 @@ from megatron.core.tensor_parallel.mappings import (
     reduce_scatter_to_sequence_parallel_region,
 )
 from megatron.core.transformer.module import mark_keep_in_fp32
+
+
+class ImageSequenceParallelAttention(TEDotProductAttention):
+    """Use the dense image attention kernel on exactly the real crop tokens."""
+
+    def forward(self, query, key, value, attention_mask, attn_mask_type, **kwargs):
+        if attention_mask is None:
+            return super().forward(query, key, value, None, attn_mask_type, **kwargs)
+        # TP2 pads an odd-length crop by one token for the surrounding projections.
+        output = super().forward(query[:-1], key[:-1], value[:-1], None, attn_mask_type, **kwargs)
+        return F.pad(output, (0, 0, 0, 0, 0, 1))
 
 
 class FP32ReducingRowParallelLinear(TERowParallelLinear):

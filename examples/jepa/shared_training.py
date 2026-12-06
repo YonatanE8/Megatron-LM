@@ -343,6 +343,10 @@ def build_shared_encoder(
 
             spec = with_fp32_tensor_reductions(spec, sequence_norm_in_fp32=True)
         if config.sequence_parallel:
+            from megatron.core.models.jepa.parallel_te import ImageSequenceParallelAttention
+
+            if config.tensor_model_parallel_size != 2:
+                raise ValueError("image sequence parallelism requires two tensor ranks")
             attention = spec.submodules.self_attention
             spec = replace(
                 spec,
@@ -350,7 +354,9 @@ def build_shared_encoder(
                     spec.submodules,
                     self_attention=replace(
                         attention,
-                        params={**attention.params, "attn_mask_type": AttnMaskType.padding},
+                        submodules=replace(
+                            attention.submodules, core_attention=ImageSequenceParallelAttention
+                        ),
                     ),
                 ),
             )
