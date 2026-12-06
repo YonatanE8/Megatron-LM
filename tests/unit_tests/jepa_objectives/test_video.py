@@ -13,7 +13,11 @@ from examples.jepa import shared_training
 from examples.jepa.config import read_profile
 from examples.jepa.video_views import retained_patches, video_views
 from megatron.core.models.jepa.multiview import PublicView, SampleKey, ViewKey, ViewRole
-from megatron.core.models.vision.jepa_video import JepaVideoEncoder, video_mask
+from megatron.core.models.vision.jepa_video import (
+    JepaVideoEncoder,
+    RetainedVideoPatches,
+    video_mask,
+)
 
 
 @pytest.mark.parametrize("profile,counts", [("v1", (157, 29)), ("v2", (160, 32))])
@@ -49,6 +53,10 @@ def test_reference_profiles(profile, counts):
     retained = (0, 3, 8, 10, 12, 15)
     frames = torch.tensor(retained) // 4
     actual = model.encode_clip(pixels, retained)
+    kept = RetainedVideoPatches.from_clip(pixels, retained, 8)
+    selected = model(PublicView(key, tuple((index,) for index in retained), kept))
+    torch.testing.assert_close(selected.tokens, actual.tokens, atol=0, rtol=0)
+    torch.testing.assert_close(selected.readout, actual.readout, atol=0, rtol=0)
     change = torch.zeros_like(pixels)
     change[-1, :, :8] = 3
     perturbed = model.encode_clip(pixels + change, retained)
@@ -56,6 +64,8 @@ def test_reference_profiles(profile, counts):
     assert (actual.readout - perturbed.readout).norm() > 0
     target = actual.readout[:2].square().sum()
     gradient = torch.autograd.grad(target, pixels)[0]
+    packed_gradient = torch.autograd.grad(selected.readout[:2].square().sum(), pixels)[0]
+    torch.testing.assert_close(packed_gradient, gradient, atol=0, rtol=0)
     assert gradient[-1].abs().sum() > 0
     if profile == "v2":
         assert gradient[1].count_nonzero() == 0
@@ -118,7 +128,10 @@ def test_reuse_source_pixel_parity(profile):
 
 
 @pytest.mark.parametrize("profile", ("v1", "v2"))
-def test_prefetch_preserves_attempt_order_and_view_payloads(profile, tmp_path, monkeypatch):
+@pytest.mark.parametrize("pack_patches", (False, True))
+def test_prefetch_preserves_attempt_order_and_view_payloads(
+    profile, pack_patches, tmp_path, monkeypatch
+):
     class Clips:
         version = "fixed"
 
@@ -131,7 +144,8 @@ def test_prefetch_preserves_attempt_order_and_view_payloads(profile, tmp_path, m
 
     monkeypatch.setattr(shared_training, "ClipDataset", lambda *args, **kwargs: Clips())
     configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
-    options = read_profile(configs / f"levjepa_video_{profile}_bf16_prefetch_candidate.yaml")
+    variant = "patches" if pack_patches else "prefetch"
+    options = read_profile(configs / f"levjepa_video_{profile}_bf16_{variant}_candidate.yaml")
     options.update(
         epochs=3,
         updates=None,
@@ -147,7 +161,8 @@ def test_prefetch_preserves_attempt_order_and_view_payloads(profile, tmp_path, m
     manifest = tmp_path / "manifest.json"
     manifest.write_text("{}")
     reference = shared_training.SharedTraining(
-        manifest, replace(config, prefetch_video_views=False, view_threads=0)
+        manifest,
+        replace(config, prefetch_video_views=False, pack_video_patches=False, view_threads=0),
     )
     candidate = shared_training.SharedTraining(manifest, config)
     try:
@@ -166,7 +181,21 @@ def test_prefetch_preserves_attempt_order_and_view_payloads(profile, tmp_path, m
                         y.token_ids,
                         y.coordinates,
                     )
-                    torch.testing.assert_close(x.payload, y.payload, atol=0, rtol=0)
+                    if pack_patches:
+                        size = config.patch_size
+                        expected = torch.stack(
+                            [
+                                y.payload[frame]
+                                .narrow(1, row * size, size)
+                                .narrow(2, col * size, size)
+                                .flatten()
+                                for frame, row, col in y.coordinates
+                            ]
+                        )
+                        torch.testing.assert_close(x.payload.pixels, expected, atol=0, rtol=0)
+                        assert x.payload.positions.tolist() == [list(row) for row in y.coordinates]
+                    else:
+                        torch.testing.assert_close(x.payload, y.payload, atol=0, rtol=0)
         assert candidate._pending_views is None
     finally:
         candidate.prefetch_pool.shutdown(cancel_futures=True)

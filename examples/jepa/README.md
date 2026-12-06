@@ -10,6 +10,8 @@ The `*_bf16_input_candidate.yaml` media presets reuse the source image conversio
 
 The video `*_bf16_prefetch_candidate.yaml` presets add one batch of host-side public crop and mask preparation ahead of the current GPU update. The scheduled attempt determines every view and mask. The training thread admits the prepared batch and reads any supervision. On the four-rank full video profiles the prepared view tensors occupy about 1 GiB of extra host memory per rank. The benchmark's input stall includes wait time for the prepared batch and its device transfer.
 
+The video `*_bf16_patches_candidate.yaml` presets prepare the same crops and retain their original patch coordinates. They select the admitted RGB patches on the host and transfer those values to the existing per-view encoder. The encoder's attention mask, rotary positions and statistics see the same sequence as the dense crop input.
+
 The matched UCI candidate prepares normalized features once for the union of the tokens retained across views. Each view keeps its original token IDs, and bidirectional views recompute preceding-observation gaps within their own retained history.
 
 The `*_bf16_cache_candidate.yaml` UCI presets retain up to 256 as-of public prefixes per reader. Every draw still selects its own views and computes view-specific history gaps. Supervision continues through the ordinary target reader.

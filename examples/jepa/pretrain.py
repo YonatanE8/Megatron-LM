@@ -79,6 +79,7 @@ def main():
             "vectorized",
             "reuse_media_source",
             "prefetch_video_views",
+            "pack_video_patches",
             "reuse_temporal_features",
             "cache_temporal_prefixes",
             "reuse_single_forward",
@@ -221,6 +222,8 @@ def main():
             del profile_state["reuse_media_source"]
         if not weather and not profile.prefetch_video_views:
             del profile_state["prefetch_video_views"]
+        if not weather and not profile.pack_video_patches:
+            del profile_state["pack_video_patches"]
         if not weather and profile.view_threads == 0:
             del profile_state["view_threads"]
         if weather and profile.tensor_parallel == 1:

@@ -3,6 +3,7 @@
 
 import math
 from collections import defaultdict
+from dataclasses import dataclass, replace
 from functools import partial
 
 import torch
@@ -17,6 +18,55 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
+
+
+def _patch_grid(pixels, patch_size):
+    batch, frames, channels, height, width = pixels.shape
+    gh, gw = height // patch_size, width // patch_size
+    if channels != 3 or not min(frames, gh, gw) or height % patch_size or width % patch_size:
+        raise ValueError("video dimensions must be divisible by patch size")
+    grid = pixels.reshape(batch, frames, channels, gh, patch_size, gw, patch_size).permute(
+        0, 1, 3, 5, 2, 4, 6
+    )
+    return grid, gh, gw
+
+
+def _patch_positions(retained, frames, gh, gw, device):
+    for row in retained:
+        if (
+            not row
+            or len(set(row)) != len(row)
+            or any(type(i) is not int or not 0 <= i < frames * gh * gw for i in row)
+        ):
+            raise ValueError("retained video coordinates must be distinct and inside the clip")
+    ids = torch.tensor(retained, device=device, dtype=torch.int64)
+    frame, within = ids // (gh * gw), ids % (gh * gw)
+    return torch.stack((frame, within // gw, within % gw), dim=-1)
+
+
+@dataclass(frozen=True)
+class RetainedVideoPatches:
+    """RGB patch values and original coordinates for one admitted crop."""
+
+    pixels: torch.Tensor
+    positions: torch.Tensor
+    frames: int
+    grid_height: int
+
+    @classmethod
+    def from_clip(cls, pixels, retained, patch_size):
+        """Collect retained pixels on the crop's current device."""
+        if pixels.ndim != 4 or type(patch_size) is not int or patch_size < 1:
+            raise ValueError("retained video patches require an RGB clip and positive patch size")
+        grid, gh, gw = _patch_grid(pixels.unsqueeze(0), patch_size)
+        frames = pixels.size(0)
+        positions = _patch_positions((retained,), frames, gh, gw, pixels.device)[0]
+        frame, y, x = positions.unbind(-1)
+        return cls(grid[0, frame, y, x].flatten(1), positions, frames, gh)
+
+    def to(self, device):
+        """Transfer only the selected RGB values and coordinates."""
+        return replace(self, pixels=self.pixels.to(device), positions=self.positions.to(device))
 
 
 def video_mask(frame_ids, frames, *, profile, window):
@@ -229,27 +279,16 @@ class JepaVideoEncoder(MegatronModule):
         return Encoding(tokens[0], readouts[0])
 
     def _encode_group(self, pixels, retained):
-        batch, frames, channels, height, width = pixels.shape
-        patch_size = self.patch_size
-        gh, gw = height // patch_size, width // patch_size
-        if channels != 3 or not min(frames, gh, gw) or height % patch_size or width % patch_size:
-            raise ValueError("video dimensions must be divisible by patch size")
-        for row in retained:
-            if (
-                not row
-                or len(set(row)) != len(row)
-                or any(type(i) is not int or not 0 <= i < frames * gh * gw for i in row)
-            ):
-                raise ValueError("retained video coordinates must be distinct and inside the clip")
-        grid = pixels.reshape(batch, frames, channels, gh, patch_size, gw, patch_size).permute(
-            0, 1, 3, 5, 2, 4, 6
-        )
-        ids = torch.tensor(retained, device=pixels.device, dtype=torch.int64)
-        frame_id, within = ids // (gh * gw), ids % (gh * gw)
-        y, x = within // gw, within % gw
-        patch_positions = torch.stack((frame_id, y, x), dim=-1)
+        batch, frames = pixels.shape[:2]
+        grid, gh, gw = _patch_grid(pixels, self.patch_size)
+        patch_positions = _patch_positions(retained, frames, gh, gw, pixels.device)
+        frame_id, y, x = patch_positions.unbind(-1)
         owners = torch.arange(batch, device=pixels.device)[:, None]
         kept = grid[owners, frame_id, y, x].flatten(2)
+        return self._encode_patches(kept, patch_positions, frames, gh)
+
+    def _encode_patches(self, kept, patch_positions, frames, gh):
+        batch = kept.size(0)
         patches = self.patch(kept.to(self.patch.weight.dtype))
         readout = self.readout.expand(batch, 1, -1)
         if self.profile == "v1":
@@ -257,9 +296,11 @@ class JepaVideoEncoder(MegatronModule):
             positions = F.pad(patch_positions, (0, 0, 1, 0))
         else:
             x = torch.cat((patches, readout), dim=1)
-            end = ids.new_tensor([frames - 1, gh, 0]).expand(batch, 1, 3)
+            end = patch_positions.new_tensor([frames - 1, gh, 0]).expand(batch, 1, 3)
             positions = torch.cat((patch_positions, end), dim=1)
-        mask = video_mask(frame_id, frames, profile=self.profile, window=self.window)[:, None]
+        mask = video_mask(
+            patch_positions[..., 0], frames, profile=self.profile, window=self.window
+        )[:, None]
         rope = tuple(
             table[:, None] for table in _rope_tables(positions, self.head_width, self.profile)
         )
@@ -304,5 +345,14 @@ class JepaVideoEncoder(MegatronModule):
 
     def forward(self, view):
         """Encode using the input builder's original flattened patch ordinals."""
+        if isinstance(view.payload, RetainedVideoPatches):
+            payload = view.payload
+            tokens, readouts = self._encode_patches(
+                payload.pixels.unsqueeze(0),
+                payload.positions.unsqueeze(0),
+                payload.frames,
+                payload.grid_height,
+            )
+            return Encoding(tokens[0], readouts[0])
         retained = tuple(key[0] for key in view.token_ids)
         return self.encode_clip(view.payload, retained)
