@@ -18,15 +18,15 @@ STD = (0.229, 0.224, 0.225)
 
 def retained_patches(key, *, frames, grid, keep, profile, seed, epoch, per_frame=False):
     """Preserve the two source rounding conventions and actual flattened IDs."""
-    if profile not in ("v1", "v2") or not 0 < keep <= 1:
+    if profile not in ("v1", "v2", "v16") or not 0 < keep <= 1:
         raise ValueError("video drop requires a supported profile and keep fraction in (0,1]")
     height, width = grid
     spatial = height * width
     if not min(frames, height, width):
         raise ValueError("video patch grid may not be empty")
-    if profile == "v1":
+    if profile in ("v1", "v16"):
         if per_frame:
-            raise ValueError("v1 drop is defined across the clip")
+            raise ValueError(f"{profile} drop is defined across the clip")
         n = max(1, round(frames * spatial * keep))
     else:
         n = frames * math.ceil(spatial * keep)
@@ -210,7 +210,7 @@ def video_views(
                 token_ids,
                 pixels,
                 coordinates=coordinates,
-                readout_position=0 if profile == "v1" else len(token_ids),
+                readout_position=len(token_ids) if profile == "v2" else 0,
             )
         )
     return tuple(views)

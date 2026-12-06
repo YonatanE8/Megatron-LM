@@ -12,6 +12,7 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 
+from examples.jepa.compare_layouts import require_layout_tensor
 from examples.jepa.config import read_profile
 from examples.jepa.pretrain import main as pretrain
 from examples.jepa.shared_training import SharedProfile, SharedTraining
@@ -164,11 +165,7 @@ def score(model, encoded, public, *, local_only):
 
 def close(actual, expected, name):
     actual, expected = actual.float(), expected.float()
-    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02, msg=lambda m: f"{name}: {m}")
-    diff = (actual - expected).norm().item()
-    scale = expected.norm().item()
-    if scale >= 1e-2:
-        assert diff / scale <= 0.03, (name, diff, scale)
+    require_layout_tensor(actual, expected, name)
     return (actual - expected).abs().max().item()
 
 

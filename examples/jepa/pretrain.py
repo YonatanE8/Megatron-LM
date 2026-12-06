@@ -37,7 +37,13 @@ def main():
     args = parser.parse_args()
     raw = read_profile(args.run_config)
     weather = raw.get("profile") == "ts_jepa_weather"
+    video_scaling = raw.get("profile") == "levjepa_video_v16"
     profile = WeatherProfile(**raw) if weather else SharedProfile(**raw)
+    if video_scaling:
+        from megatron.core.optimizer.emerging_optimizers import HAVE_EMERGING_OPTIMIZERS
+
+        if not HAVE_EMERGING_OPTIMIZERS:
+            raise RuntimeError("LeVJEPA 1.6 requires the pinned Emerging Optimizers dependency")
     if weather and args.latent_encoder is not None:
         raise ValueError("Weather uses its own masked teacher")
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -67,6 +73,8 @@ def main():
         ):
             raise ValueError("this benchmark measures one data-parallel group")
         identity = asdict(profile)
+        if not weather and not video_scaling:
+            del identity["warmup_updates"], identity["decay_updates"]
         if not weather and not profile.image_fp32_reductions:
             del identity["image_fp32_reductions"]
         if not weather and not profile.context_fp32_projections:
@@ -138,7 +146,7 @@ def main():
         "--adam-beta2",
         "0.95" if video else "0.999",
         "--clip-grad",
-        "1" if video and profile.profile.endswith("v2") else "0",
+        "1" if video_scaling or (video and profile.profile.endswith("v2")) else "0",
         "--hidden-dropout",
         "0",
         "--attention-dropout",
@@ -162,8 +170,27 @@ def main():
         flags.extend(("--load", str(args.load)))
     if args.exit_interval:
         flags.extend(("--exit-interval", str(args.exit_interval)))
-    if video and profile.profile.endswith("v1"):
+    if video_scaling or (video and profile.profile.endswith("v1")):
         flags.extend(("--norm-epsilon", "0.000001"))
+    if video_scaling:
+        flags.extend(
+            (
+                "--optimizer",
+                "muon",
+                "--muon-momentum",
+                "0.95",
+                "--muon-nesterov",
+                "--muon-no-split-qkv",
+                "--muon-scale-mode",
+                "unit_rms_norm",
+                "--muon-num-ns-steps",
+                "5",
+                "--muon-extra-scale-factor",
+                "0.2",
+                "--muon-scalar-optimizer",
+                "adam",
+            )
+        )
     if profile.precision == "bf16":
         flags.append("--bf16")
     if profile.tensor_parallel > 1:
@@ -204,6 +231,8 @@ def main():
                 "single-forward readouts require one microbatch per data-parallel lane"
             )
         profile_state = asdict(profile)
+        if not weather and not video_scaling:
+            del profile_state["warmup_updates"], profile_state["decay_updates"]
         if not weather and not profile.image_fp32_reductions:
             del profile_state["image_fp32_reductions"]
         if not weather and not profile.reuse_temporal_features:

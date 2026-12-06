@@ -3,18 +3,48 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import torch
 import torch.distributed as dist
 
-from examples.timeseries.verify_resume import load_generation
+MAX_RELATIVE_L2 = 0.01
+
+
+def relative_l2(actual, expected):
+    """Return the whole-tensor relative error, with exact equality for zero references."""
+    actual, expected = actual.double(), expected.double()
+    norm = expected.norm().item()
+    delta = (actual - expected).norm().item()
+    if not math.isfinite(delta) or not math.isfinite(norm):
+        return math.inf
+    if norm == 0:
+        return math.inf if delta else 0.0
+    return delta / norm
+
+
+def require_layout_tensor(actual, expected, name):
+    """Enforce the same strict ceiling for a layout's activation or gradient."""
+    if actual.shape != expected.shape:
+        raise AssertionError(f"{name}: tensor shapes differ")
+    error = relative_l2(actual, expected)
+    if error >= MAX_RELATIVE_L2:
+        raise AssertionError(f"{name}: relative L2 error {error:.8g} must be < {MAX_RELATIVE_L2}")
+    torch.testing.assert_close(
+        actual, expected, atol=0.02, rtol=0.02, msg=lambda why: f"{name}: {why}"
+    )
 
 
 def compare_layouts(control, candidate, *, precision):
     """Audit every model and optimizer tensor against the agreed precision limits."""
-    lhs, rhs = load_generation(control), load_generation(candidate)
+    from examples.timeseries.verify_resume import load_generation
+
+    return _compare_generations(load_generation(control), load_generation(candidate), precision)
+
+
+def _compare_generations(lhs, rhs, precision):
     # RNG and metadata are bound to the selected execution layout. Same-layout
     # strict comparison remains the responsibility of verify_resume.
     keys = {
@@ -36,22 +66,42 @@ def compare_layouts(control, candidate, *, precision):
     ):
         raise ValueError("layout comparison requires the same attempt and real sample counts")
     result = {}
+    elementwise_failures = []
     for key in sorted(keys):
         a, b = lhs[key], rhs[key]
+        if a.shape != b.shape or a.dtype != b.dtype:
+            raise ValueError(f"{key}: tensor shapes or dtypes differ between layouts")
         if not a.is_floating_point():
             torch.testing.assert_close(a, b, atol=0, rtol=0)
             continue
-        a, b = a.float(), b.float()
-        torch.testing.assert_close(a, b, atol=atol, rtol=rtol, msg=lambda text: f"{key}: {text}")
-        norm = a.norm().item()
-        delta = (a - b).norm().item()
-        if precision == "bf16" and norm >= 1e-2 and delta / norm > 0.03:
-            raise ValueError(f"{key}: BF16 relative L2 error {delta / norm} exceeds 0.03")
+        a, b = a.double(), b.double()
+        try:
+            torch.testing.assert_close(b, a, atol=atol, rtol=rtol, msg=lambda why: f"{key}: {why}")
+        except AssertionError as exc:
+            elementwise_failures.append(str(exc))
         result[key] = {
             "max_absolute_error": (a - b).abs().max().item() if a.numel() else 0,
-            "relative_l2": delta / norm if norm else None,
+            "relative_l2": relative_l2(b, a),
         }
-    return {"precision": precision, "attempt": lhs["iteration"], "tensors": result}
+    if not result:
+        raise ValueError("layout comparison found no floating-point checkpoint tensors")
+    worst = max(result, key=lambda key: result[key]["relative_l2"])
+    error = result[worst]["relative_l2"]
+    if error >= MAX_RELATIVE_L2:
+        failures = sum(row["relative_l2"] >= MAX_RELATIVE_L2 for row in result.values())
+        raise ValueError(
+            f"{failures}/{len(result)} {precision} tensors outside the relative L2 limit "
+            f"< {MAX_RELATIVE_L2}. Largest deviation: {worst}: {error:.8g}"
+        )
+    if elementwise_failures:
+        raise AssertionError("\n".join(elementwise_failures))
+    return {
+        "precision": precision,
+        "attempt": lhs["iteration"],
+        "max_relative_l2": error,
+        "worst_tensor": worst,
+        "tensors": result,
+    }
 
 
 def main():

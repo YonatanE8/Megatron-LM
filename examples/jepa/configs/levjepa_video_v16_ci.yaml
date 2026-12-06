@@ -1,0 +1,6 @@
+extends: levjepa_video_v1_ci
+profile: levjepa_video_v16
+precision: bf16
+warmup_updates: 2
+decay_updates: 2
+distributed_stats: true

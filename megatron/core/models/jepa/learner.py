@@ -122,14 +122,16 @@ class SharedViewLearner(MegatronModule):
                 copy_ema_state(self.online, self.eval_ema, self.evaluation_average.decay)
                 self.eval_average_updates.add_(1)
 
-    def encode_views(self, public):
-        """Return tokens and readouts for all nonempty views using one open gradient path."""
+    def encode_views(self, public, *, encoder=None):
+        """Return tokens and readouts from the online encoder or an explicit evaluation encoder."""
+        if encoder is None:
+            encoder = self.online
         views = tuple(view for view in public.views if view.valid)
-        encode_batch = getattr(self.online, "encode_batch", None)
+        encode_batch = getattr(encoder, "encode_batch", None)
         outputs = (
             encode_batch(views)
             if encode_batch is not None
-            else tuple(self.online(view) for view in views)
+            else tuple(encoder(view) for view in views)
         )
         return EncodedViews(tuple(view.key for view in views), outputs)
 

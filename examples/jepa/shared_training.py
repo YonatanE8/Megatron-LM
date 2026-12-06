@@ -153,6 +153,8 @@ class SharedProfile:
     latent_encoder_sha256: str | None = None
     statistics_domain: str = "effective_batch"
     projector_normalization: str = "logical_batch"
+    warmup_updates: int | None = None
+    decay_updates: int | None = None
 
     def __post_init__(self):
         if (
@@ -163,6 +165,7 @@ class SharedProfile:
                 "lejepa_image",
                 "levjepa_video_v1",
                 "levjepa_video_v2",
+                "levjepa_video_v16",
                 "lejepa_temporal",
                 "levjepa_temporal",
                 "shared_temporal_forecast",
@@ -171,6 +174,20 @@ class SharedProfile:
             raise ValueError("unsupported shared objective profile")
         if (self.epochs is None) == (self.updates is None):
             raise ValueError("choose exactly one epoch or successful-update budget")
+        if self.profile == "levjepa_video_v16":
+            if (
+                type(self.updates) is not int
+                or type(self.warmup_updates) is not int
+                or type(self.decay_updates) is not int
+                or min(self.warmup_updates, self.decay_updates) < 1
+                or self.warmup_updates + self.decay_updates > self.updates
+                or self.distributed_stats is not True
+            ):
+                raise ValueError(
+                    "LeVJEPA 1.6 requires a valid update schedule and distributed statistics"
+                )
+        elif self.warmup_updates is not None or self.decay_updates is not None:
+            raise ValueError("explicit warmup and decay lengths are specific to LeVJEPA 1.6")
         fields = (
             self.layers,
             self.width,
@@ -409,10 +426,10 @@ def build_shared_encoder(
             pg_collection=pg_collection,
             batch_by_shape=shape_batching,
         )
-    if mode in ("levjepa_video_v1", "levjepa_video_v2"):
+    if mode in ("levjepa_video_v1", "levjepa_video_v2", "levjepa_video_v16"):
         return JepaVideoEncoder(
             config,
-            profile=mode[-2:],
+            profile="v2" if mode == "levjepa_video_v2" else "v1",
             patch_size=patch,
             pg_collection=pg_collection,
             batch_by_shape=shape_batching,
@@ -498,7 +515,9 @@ class SharedTraining(Callback):
                 split: ImageDataset(manifest, split) for split in ("train", "validation")
             }
         elif p.modality == "video":
-            locals_ = 10 if p.profile.endswith("v1") else 4
+            locals_ = {"levjepa_video_v1": 10, "levjepa_video_v2": 4, "levjepa_video_v16": 6}[
+                p.profile
+            ]
             self.roles = (ViewRole.GLOBAL,) + (ViewRole.LOCAL,) * locals_
             self.sources = {
                 split: ClipDataset(
@@ -598,7 +617,7 @@ class SharedTraining(Callback):
         kind, agreement, gaussian = "global_to_all_mse", 1.0, 0.02
         if p.profile.startswith("lejepa_"):
             kind, agreement = "global_center_mse", 0.98
-        if p.profile.endswith("v2"):
+        if p.profile in ("levjepa_video_v2", "levjepa_video_v16"):
             kind, gaussian = "global_to_locals_mse", 0.06
         terms = (
             p.terms
@@ -673,7 +692,7 @@ class SharedTraining(Callback):
                 "raw_next_frame": TargetSpec(rgb, TargetSource.RAW),
                 "ema_next_frame": self._latent_target(future_frame),
             }
-        return compile_objectives(
+        program = compile_objectives(
             {
                 "version": 2,
                 "profile": p.profile,
@@ -685,6 +704,9 @@ class SharedTraining(Callback):
             adapter_capabilities=AdapterCapabilities(p.modality, outputs, heads, targets),
             factories={**additive_definitions(), **statistic_definitions()},
         )
+        if p.profile == "levjepa_video_v16" and program.heads:
+            raise ValueError("LeVJEPA 1.6 does not support conditional forecast heads with Muon")
+        return program
 
     def backbone(self):
         """Serialize only the geometry and normalization needed to rebuild the encoder."""
@@ -732,6 +754,7 @@ class SharedTraining(Callback):
         average = {
             "levjepa_video_v1": EvaluationAverage(0.9999, 32),
             "levjepa_video_v2": EvaluationAverage(0.9998),
+            "levjepa_video_v16": EvaluationAverage(0.99),
         }.get(p.profile)
         options = dict(
             pg_collection=pg_collection,
@@ -865,6 +888,10 @@ class SharedTraining(Callback):
             return p.lr * (
                 1 - math.sqrt(max(0, (accepted - decay_start) / (p.updates - decay_start)))
             )
+        if p.profile == "levjepa_video_v16":
+            if accepted < p.warmup_updates:
+                return p.lr * (0.25 + 0.75 * accepted / p.warmup_updates)
+            return p.lr * max(0, min(1, (p.updates - accepted) / p.decay_updates))
         return p.lr
 
     def on_train_step_start(self, context):
@@ -945,7 +972,7 @@ class SharedTraining(Callback):
             views = video_views(
                 frames,
                 sample,
-                profile=p.profile[-2:],
+                profile=p.profile.removeprefix("levjepa_video_"),
                 seed=p.seed,
                 epoch=epoch,
                 global_size=p.global_size,
@@ -1319,12 +1346,18 @@ class SharedTraining(Callback):
                 for domain, part in enumerate(parts):
                     kwargs = {}
                     if spec.kind.startswith("sigreg_"):
+                        projection_seed = seed + len(reports) + domain * 1_000_003
+                        group = self.group
+                        if self.profile.profile == "levjepa_video_v16":
+                            # Draw locally, then combine the ECF sums before applying the penalty.
+                            projection_seed += group.rank() * 1_000_000_007
+                            group = None
                         kwargs["directions"] = sample_directions(
                             self.profile.projection_width,
                             self.profile.num_projections,
-                            seed=seed + len(reports) + domain * 1_000_003,
+                            seed=projection_seed,
                             device=self.device,
-                            group=self.group,
+                            group=group,
                         )
                     statistics = term.statistics(part, **kwargs)
                     if distributed:
@@ -1610,6 +1643,7 @@ class SharedTraining(Callback):
     def run_eval(self, *, prefix, iteration, **_):
         """Reduce per-term additive totals and supported fixed-batch statistics."""
         model, group, p = self.model, self.group, self.profile
+        encode_options = {"encoder": model.eval_ema} if p.profile == "levjepa_video_v16" else {}
         was_training = model.training
         model.eval()
         if self.local_bn:
@@ -1650,7 +1684,7 @@ class SharedTraining(Callback):
                 batches, records = self._share_batches(batches, records)
                 encoded = [
                     (
-                        model.encode_views(batch)
+                        model.encode_views(batch, **encode_options)
                         if self.pipeline_group is None
                         else self._pipeline_pass(batch)
                     )

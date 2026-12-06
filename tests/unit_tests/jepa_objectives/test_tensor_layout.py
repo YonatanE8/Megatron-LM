@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from examples.jepa.compare_layouts import require_layout_tensor
 from examples.jepa.shared_training import build_shared_encoder
 from megatron.core import dist_checkpointing
 from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
@@ -251,12 +252,7 @@ def _run(
 
 
 def _close(actual, expected, name):
-    actual, expected = actual.float(), expected.float()
-    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02, msg=lambda m: f"{name}: {m}")
-    norm = expected.norm().item()
-    if norm >= 1e-2:
-        error = (actual - expected).norm().item() / norm
-        assert error <= 0.03, f"{name}: relative L2 error {error:.8g} exceeds 0.03"
+    require_layout_tensor(actual.float(), expected.float(), name)
 
 
 @pytest.mark.parametrize(

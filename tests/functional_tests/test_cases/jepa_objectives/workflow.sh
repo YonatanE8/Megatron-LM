@@ -34,7 +34,8 @@ train() {
 }
 
 restart() {
-    local profile=$1 input=$2 dest=$3
+    local profile=$1 input=$2 dest=$3 encoder_source=online
+    if [[ "$profile" == levjepa_video_v16 ]]; then encoder_source=ema; fi
     mkdir -p "$dest"
     train "$profile" "$input" "$dest/control" --audit-dir "$dest/control-trace"
     train "$profile" "$input" "$dest/split" --save-interval 3 --exit-interval 3 --audit-dir "$dest/split-trace"
@@ -42,7 +43,7 @@ restart() {
     python -m examples.jepa.verify_resume --control "$dest/control" --resumed "$dest/split" \
         --control-trace "$dest/control-trace" --resumed-trace "$dest/split-trace"
     python -m examples.jepa.checkpoint export-encoder --checkpoint "$dest/control" \
-        --source online --output "$dest/encoder"
+        --source "$encoder_source" --output "$dest/encoder"
 }
 
 terminal_fit() {
@@ -98,7 +99,7 @@ case "$case_name" in
         exit "$failed"
         ;;
     train_profiles)
-        profiles=(lejepa_image levjepa_video_v1 levjepa_video_v2 ts_jepa_weather lejepa_temporal levjepa_temporal shared_temporal_forecast)
+        profiles=(lejepa_image levjepa_video_v1 levjepa_video_v2 levjepa_video_v16 ts_jepa_weather lejepa_temporal levjepa_temporal shared_temporal_forecast)
         if [[ -n "${MEGATRON_JEPA_PROFILE:-}" ]]; then profiles=("$MEGATRON_JEPA_PROFILE"); fi
         for profile in "${profiles[@]}"; do
             dest="$output/$profile"
@@ -184,6 +185,8 @@ PY
         ;;
     tensor_optimizer)
         profile=${MEGATRON_JEPA_PROFILE:-lejepa_temporal}
+        "${four[@]}" -m pytest -q -o addopts='' \
+            tests/unit_tests/jepa_objectives/test_tensor_layout.py::test_weight_aligned_tensor_layouts
         prepare "$profile" "$output/input"
         for mode in tp2 tp2_sp tp2_sp_sharded; do
             cfg="examples/jepa/configs/${profile}_${mode}_ci.yaml"
@@ -196,13 +199,36 @@ PY
         "${four[@]}" -m pytest -q -o addopts='' \
             tests/unit_tests/jepa_objectives/test_transport.py::test_pipeline_multiview_transport
         prepare levjepa_temporal "$output/input"
+        "${four[@]}" tests/functional_tests/test_cases/jepa_objectives/pipeline_gradients.py \
+            --manifest "$output/input/manifest.json" --checkpoint "$output/aligned"
+        "${four[@]}" tests/functional_tests/test_cases/jepa_objectives/pipeline_gradients.py \
+            --manifest "$output/input/manifest.json" --checkpoint "$output/aligned-frozen" \
+            --frozen-downstream
         restart levjepa_temporal_pp2_raw "$output/input/manifest.json" "$output/restart"
         ;;
     context)
         "${four[@]}" -m pytest -q -o addopts='' \
-            tests/unit_tests/jepa_objectives/test_transport.py::test_context_readout_ownership
+            tests/unit_tests/jepa_objectives/test_transport.py::test_context_readout_ownership \
+            tests/unit_tests/jepa_objectives/test_tensor_layout.py::test_weight_aligned_context_fp32_attention
         prepare lejepa_temporal "$output/input"
-        restart lejepa_temporal_cp2_raw "$output/input/manifest.json" "$output/restart"
+        manifest="$output/input/manifest.json"
+        two=(python -m torch.distributed.run --standalone --nproc-per-node=2)
+        for scope in pure raw; do
+            suffix=
+            if [[ "$scope" == raw ]]; then suffix=_raw; fi
+            "${two[@]}" -m examples.jepa.pretrain \
+                --run-config "examples/jepa/configs/lejepa_temporal_context_bf16_control${suffix}_ci.yaml" \
+                --data-manifest "$manifest" --save "$output/$scope-control" \
+                --audit-dir "$output/$scope-control-trace" --save-interval 8 --exit-interval 8
+            "${four[@]}" -m examples.jepa.pretrain \
+                --run-config "examples/jepa/configs/lejepa_temporal_context_bf16_cp2${suffix}_ci.yaml" \
+                --data-manifest "$manifest" --save "$output/$scope-cp" \
+                --audit-dir "$output/$scope-cp-trace" --save-interval 8 --exit-interval 8
+            diff -r "$output/$scope-control-trace" "$output/$scope-cp-trace"
+            python -m examples.jepa.compare_layouts --control "$output/$scope-control" \
+                --candidate "$output/$scope-cp" --precision bf16 --output "$output/$scope-parity.json"
+        done
+        restart lejepa_temporal_context_bf16_cp2_raw "$manifest" "$output/restart"
         ;;
     benchmark_collectives)
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
@@ -222,12 +248,11 @@ PY
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
         prepare "$profile" "$output/input"
         manifest="$output/input/manifest.json"
-        declare -A configs=(
-            [control]="examples/jepa/configs/${profile}_bf16_control.yaml"
-            [candidate]="${MEGATRON_JEPA_BENCHMARK_CANDIDATE:-examples/jepa/configs/${profile}_bf16_candidate.yaml}"
-        )
+        control_cfg="examples/jepa/configs/${profile}_bf16_control.yaml"
+        candidate_cfg="${MEGATRON_JEPA_BENCHMARK_CANDIDATE:-examples/jepa/configs/${profile}_bf16_candidate.yaml}"
         for variant in control candidate; do
-            cfg=${configs[$variant]}
+            cfg=$control_cfg
+            if [[ "$variant" == candidate ]]; then cfg=$candidate_cfg; fi
             "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
                 --save "$output/parity-$variant" --audit-dir "$output/trace-$variant" \
                 --exit-interval 8 --save-interval 8
@@ -240,10 +265,14 @@ PY
             order=(control candidate)
             if ((pair == 1)); then order=(candidate control); fi
             for variant in "${order[@]}"; do
-                cfg=${configs[$variant]}
+                cfg=$control_cfg
+                if [[ "$variant" == candidate ]]; then cfg=$candidate_cfg; fi
                 "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
                     --save "$output/pair-$pair-$variant" --benchmark-output "$output/pair-$pair-$variant.json"
             done
+            python -m examples.jepa.compare_layouts --control "$output/pair-$pair-control" \
+                --candidate "$output/pair-$pair-candidate" --precision bf16 \
+                --output "$output/pair-$pair-parity.json"
             paths+=("$output/pair-$pair-control.json" "$output/pair-$pair-candidate.json")
         done
         python -m examples.jepa.benchmark "${paths[@]}" > "$output/paired.json"
@@ -251,29 +280,31 @@ PY
         if [[ "$winner" == control && ${MEGATRON_JEPA_REQUIRE_OPTIMIZATION:-0} == 1 ]]; then
             exit 3
         fi
-        cfg=${configs[$winner]}
+        cfg=$control_cfg
+        if [[ "$winner" == candidate ]]; then cfg=$candidate_cfg; fi
         printf '%s\n' "$cfg" > "$output/config-name"
+        if [[ "$profile" == levjepa_video* ]]; then exit 0; fi
         "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
             --save "$output/full"
         terminal_fit "$cfg" "$manifest" "$output"
         ;;
     full_dense)
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
+        if [[ "$profile" == levjepa_video* ]]; then
+            echo "Video qualification uses the compact release_replay case." >&2
+            exit 2
+        fi
         prepare "$profile" "$output/input"
         manifest="$output/input/manifest.json"
         cfg=${MEGATRON_JEPA_FULL_CONFIG:-examples/jepa/configs/$profile.yaml}
+        if [[ $(python -c 'import sys; from examples.jepa.config import read_profile; print(read_profile(sys.argv[1])["profile"])' "$cfg") == levjepa_video* ]]; then
+            echo "Video qualification uses the compact release_replay case." >&2
+            exit 2
+        fi
         printf '%s\n' "$cfg" > "$output/config-name"
         "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
             --save "$output/full"
         terminal_fit "$cfg" "$manifest" "$output"
-        ;;
-    video_terminal_audits)
-        terminal=${MEGATRON_JEPA_TERMINAL:?set MEGATRON_JEPA_TERMINAL to the completed full run}
-        read -r cfg < "$terminal/config-name"
-        manifest="$terminal/input/manifest.json"
-        verify_video "$manifest" "$terminal/full-probe" "$terminal/full-metrics.json" "$output/frozen-oracle.json"
-        verify_video "$manifest" "$terminal/full-finetune" "$terminal/full-finetune-metrics.json" "$output/full-oracle.json"
-        fit_video_pixels "$cfg" "$manifest" "$terminal/full-encoder" "$output"
         ;;
     representation_quality)
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}

@@ -20,6 +20,69 @@ from megatron.core.models.vision.jepa_video import (
 )
 
 
+def test_scaling_video_profile():
+    configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
+    profile = shared_training.SharedProfile(**read_profile(configs / "levjepa_video_v16_ci.yaml"))
+    runner = shared_training.SharedTraining.__new__(shared_training.SharedTraining)
+    runner.profile = profile
+    assert [runner._lr(0, step) for step in (0, 1, 2, 6, 7, 8)] == pytest.approx(
+        [0.0001, 0.00025, 0.0004, 0.0004, 0.0002, 0.0]
+    )
+    assert [(term.spec.kind, term.spec.weight) for term in runner._program().terms] == [
+        ("global_to_locals_mse", 1.0),
+        ("sigreg_n", 0.06),
+    ]
+    frames = np.random.default_rng(17).integers(0, 256, (16, 35, 33, 3), dtype=np.uint8)
+    sample = SampleKey("clip", "1", "train", "source", "record", "window", 0, 16, 15)
+    views = video_views(
+        frames,
+        sample,
+        profile="v16",
+        seed=17,
+        epoch=0,
+        global_size=224,
+        local_size=96,
+        local_views=6,
+    )
+    assert [view.key.role for view in views] == [ViewRole.GLOBAL] + [ViewRole.LOCAL] * 6
+    assert [len(view.token_ids) for view in views] == [157] + [29] * 6
+    assert all(view.readout_position == 0 and view.payload.shape[0] == 16 for view in views)
+    assert all(view.key.policy == profile.profile for view in views)
+
+
+def test_scaling_video_stats_draw_locally_and_reduce_before_finalizing(monkeypatch):
+    configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
+    profile = shared_training.SharedProfile(**read_profile(configs / "levjepa_video_v16_ci.yaml"))
+    runner = shared_training.SharedTraining.__new__(shared_training.SharedTraining)
+    runner.profile = profile
+    runner.device = torch.device("cpu")
+    runner.roles = (ViewRole.GLOBAL,) + (ViewRole.LOCAL,) * 6
+    program = runner._program()
+    runner.coupled = program.terms
+    runner.model = SimpleNamespace(projector=None, terms=program.build_terms())
+    values = torch.randn(2, 7, profile.projection_width, generator=torch.Generator().manual_seed(9))
+    coefficients = {term.spec.name: term.spec.weight for term in program.terms}
+    reduced = []
+
+    def reduce_statistics(statistics, group):
+        reduced.append((group.rank(), statistics.real.clone()))
+        return replace(statistics, real=statistics.real * 0, imaginary=statistics.imaginary * 0)
+
+    monkeypatch.setattr(shared_training, "project_global", lambda projector, views, group: views)
+    monkeypatch.setattr(shared_training, "reduce_additive", lambda result, group: result)
+    monkeypatch.setattr(shared_training, "reduce_statistics", reduce_statistics)
+    losses = []
+    for rank in (0, 1, 0):
+        runner.group = SimpleNamespace(rank=lambda: rank)
+        loss, _, supported = runner._objective(values, coefficients, seed=17)
+        assert supported and torch.isfinite(loss)
+        losses.append(loss)
+    assert [rank for rank, _ in reduced] == [0, 1, 0]
+    torch.testing.assert_close(reduced[0][1], reduced[2][1], atol=0, rtol=0)
+    assert (reduced[0][1] - reduced[1][1]).abs().max() > 0
+    torch.testing.assert_close(torch.stack(losses), losses[0].expand(3), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("profile,counts", [("v1", (157, 29)), ("v2", (160, 32))])
 def test_reference_profiles(profile, counts):
     torch.manual_seed(17)

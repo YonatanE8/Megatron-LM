@@ -5,7 +5,7 @@ import argparse
 from pathlib import Path
 
 IMAGE = ("lejepa_image",)
-VIDEO = ("levjepa_video_v1", "levjepa_video_v2")
+VIDEO = ("levjepa_video_v1", "levjepa_video_v2", "levjepa_video_v16")
 REGULAR = ("ts_jepa_weather",)
 TEMPORAL = ("lejepa_temporal", "levjepa_temporal", "shared_temporal_forecast")
 
