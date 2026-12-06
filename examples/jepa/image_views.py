@@ -74,8 +74,8 @@ def draw_crop(
     )
 
 
-def transform(image, crop, size, *, normalize=True, resample=Image.Resampling.BILINEAR):
-    """Apply recorded crop and photometric draws to a byte array or decoded Pillow image."""
+def render_crop(image, crop, size, *, resample=Image.Resampling.BILINEAR):
+    """Apply recorded crop and photometric draws, returning the rendered RGB image."""
     pil = image if isinstance(image, Image.Image) else Image.fromarray(image)
     pil = pil.crop((crop.left, crop.top, crop.right, crop.bottom)).resize(
         (size, size), resample=resample
@@ -98,6 +98,12 @@ def transform(image, crop, size, *, normalize=True, resample=Image.Resampling.BI
         pil = ImageOps.solarize(pil, 128)
     if crop.flip:
         pil = ImageOps.mirror(pil)
+    return pil
+
+
+def transform(image, crop, size, *, normalize=True, resample=Image.Resampling.BILINEAR):
+    """Convert the recorded crop and photometric draws to a normalized pixel tensor."""
+    pil = render_crop(image, crop, size, resample=resample)
     result = torch.from_numpy(np.array(pil)).permute(2, 0, 1).float() / 255
     if normalize:
         result = (result - result.new_tensor(MEAN)[:, None, None]) / result.new_tensor(STD)[

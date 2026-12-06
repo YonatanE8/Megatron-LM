@@ -73,7 +73,7 @@ from megatron.core.models.timeseries.encoder import (
     TemporalPrefixEncoder,
 )
 from megatron.core.models.vision.jepa_image import JepaImageEncoder
-from megatron.core.models.vision.jepa_video import JepaVideoEncoder, RetainedVideoPatches
+from megatron.core.models.vision.jepa_video import JepaVideoEncoder
 from megatron.core.models.vision.vit_layer_specs import get_vit_layer_with_transformer_engine_spec
 from megatron.core.rerun_state_machine import RerunDataIterator
 from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
@@ -947,17 +947,8 @@ class SharedTraining(Callback):
                 keep=p.video_keep,
                 per_frame=p.video_drop == "per_frame",
                 reuse_source=p.shape_batching or p.reuse_media_source,
+                pack_patches=p.pack_video_patches,
             )
-            if p.pack_video_patches:
-                views = tuple(
-                    replace(
-                        view,
-                        payload=RetainedVideoPatches.from_clip(
-                            view.payload, tuple(token[0] for token in view.token_ids), p.patch_size
-                        ),
-                    )
-                    for view in views
-                )
             if self.auxiliary:
                 queries = (next_video_query(sample, start=start, frames=p.frames, stride=p.stride),)
         else:

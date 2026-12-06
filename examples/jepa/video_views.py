@@ -8,8 +8,9 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from examples.jepa.image_views import ImageCrop, draw_crop, transform
+from examples.jepa.image_views import ImageCrop, draw_crop, render_crop, transform
 from megatron.core.models.jepa.multiview import PublicView, ViewKey, ViewRole
+from megatron.core.models.vision.jepa_video import RetainedVideoPatches
 
 MEAN = (0.485, 0.456, 0.406)
 STD = (0.229, 0.224, 0.225)
@@ -63,7 +64,30 @@ def _float_frames(frames):
     return torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 255
 
 
-def _view_pixels(frames, key, *, profile, seed, epoch, size, scale, crop_source=None):
+def _normalize_rgb(rgb):
+    mean = rgb.new_tensor(MEAN)[None, :, None, None]
+    std = rgb.new_tensor(STD)[None, :, None, None]
+    return (rgb - mean) / std
+
+
+def _retained_v1_crop(source, crop, size, patch, coordinates):
+    """Render only frames with retained patches and normalize those RGB values."""
+    positions = np.asarray(coordinates, dtype=np.int64)
+    selected = np.empty((len(positions), 3, patch, patch), dtype=np.uint8)
+    grid = size // patch
+    for frame in np.unique(positions[:, 0]):
+        owners = np.flatnonzero(positions[:, 0] == frame)
+        rendered = render_crop(source[frame], crop, size, resample=Image.Resampling.BICUBIC)
+        patches = np.asarray(rendered).reshape(grid, patch, grid, patch, 3).transpose(0, 2, 4, 1, 3)
+        selected[owners] = patches[positions[owners, 1], positions[owners, 2]]
+    rgb = torch.from_numpy(selected).float() / 255
+    pixels = _normalize_rgb(rgb).flatten(1)
+    return RetainedVideoPatches(pixels, torch.from_numpy(positions), len(source), grid)
+
+
+def _view_pixels(
+    frames, key, *, profile, seed, epoch, size, scale, crop_source, retained, patch_size
+):
     local = key.role == ViewRole.LOCAL
     if profile == "v1":
         crop = draw_crop(
@@ -79,6 +103,8 @@ def _view_pixels(frames, key, *, profile, seed, epoch, size, scale, crop_source=
         if not local:
             crop = ImageCrop(crop.left, crop.top, crop.right, crop.bottom)
         source = frames if crop_source is None else crop_source
+        if retained is not None:
+            return _retained_v1_crop(source, crop, size, patch_size, retained)
         rgb = torch.stack(
             [
                 transform(frame, crop, size, normalize=False, resample=Image.Resampling.BICUBIC)
@@ -109,9 +135,13 @@ def _view_pixels(frames, key, *, profile, seed, epoch, size, scale, crop_source=
             rgb = (luminance + saturation * (rgb - luminance)).clamp(0, 1)
         if local and photo.random() < 0.2:
             rgb = (rgb * gray).sum(1, keepdim=True).expand_as(rgb)
-    return (rgb - rgb.new_tensor(MEAN)[None, :, None, None]) / rgb.new_tensor(STD)[
-        None, :, None, None
-    ]
+        if retained is not None:
+            grid = size // patch_size
+            ids = tuple((frame * grid + row) * grid + col for frame, row, col in retained)
+            kept = RetainedVideoPatches.from_clip(rgb, ids, patch_size)
+            pixels = _normalize_rgb(kept.pixels.reshape(-1, 3, patch_size, patch_size)).flatten(1)
+            return RetainedVideoPatches(pixels, kept.positions, kept.frames, kept.grid_height)
+    return _normalize_rgb(rgb)
 
 
 def video_views(
@@ -128,6 +158,7 @@ def video_views(
     keep=0.05,
     per_frame=False,
     reuse_source=False,
+    pack_patches=False,
 ):
     """Crop one scheduled interval with fixed per-view photometric parameters."""
     if frames.ndim != 4 or frames.shape[-1] != 3 or frames.dtype != np.uint8:
@@ -170,6 +201,8 @@ def video_views(
             size=size,
             scale=scale,
             crop_source=crop_source,
+            retained=coordinates if pack_patches else None,
+            patch_size=patch_size,
         )
         views.append(
             PublicView(
