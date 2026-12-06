@@ -38,8 +38,14 @@ class FP32ReducingLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear)
     """Accumulate each input's complete gradient before the BF16 cast."""
 
     keep_sequence_norm_in_fp32 = False
+    normalize_full_sequence = False
 
     def forward(self, inputs):
+        gather_before_norm = self.normalize_full_sequence and self.config.sequence_parallel
+        if gather_before_norm:
+            inputs = gather_from_sequence_parallel_region(
+                inputs, tensor_parallel_output_grad=False, group=self._tp_group
+            )
         dtype = (
             inputs.dtype
             if self.keep_sequence_norm_in_fp32 and self.config.sequence_parallel
@@ -60,7 +66,7 @@ class FP32ReducingLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear)
                 self.config.layernorm_epsilon,
             )
         norm = norm.to(dtype).float()
-        if self.config.sequence_parallel:
+        if self.config.sequence_parallel and not gather_before_norm:
             norm = gather_from_sequence_parallel_region(norm, group=self._tp_group)
         else:
             norm = copy_to_tensor_model_parallel_region(norm, group=self._tp_group)
@@ -87,6 +93,14 @@ class FP32SequenceNormColumnParallelLinear(FP32ReducingLayerNormColumnParallelLi
                 if parameter is not None:
                     parameter.data = parameter.data.float()
                     mark_keep_in_fp32(parameter)
+                    if self.normalize_full_sequence:
+                        parameter.sequence_parallel = False
+
+
+class FP32GatheredSequenceNormColumnParallelLinear(FP32SequenceNormColumnParallelLinear):
+    """Normalize the complete sequence and accumulate each affine gradient once per lane."""
+
+    normalize_full_sequence = True
 
 
 def with_fp32_tensor_reductions(spec, *, reduce_input_gradient=True, sequence_norm_in_fp32=False):
@@ -99,7 +113,9 @@ def with_fp32_tensor_reductions(spec, *, reduce_input_gradient=True, sequence_no
         if sequence_norm_in_fp32
         else FP32ReducingLayerNormColumnParallelLinear
     )
-    qkv = column_type if reduce_input_gradient else attention_modules.linear_qkv
+    qkv = attention_modules.linear_qkv
+    if reduce_input_gradient:
+        qkv = FP32GatheredSequenceNormColumnParallelLinear if sequence_norm_in_fp32 else column_type
     attention = replace(
         attention,
         submodules=replace(
