@@ -135,7 +135,6 @@ class SharedProfile:
     distributed_stats: bool = False
     tensor_parallel: int = 1
     image_fp32_reductions: bool = False
-    image_fp32_gathered_mlp: bool = False
     context_parallel: int = 1
     context_communication: str | None = None
     context_fp32_replicated: bool = False
@@ -198,10 +197,6 @@ class SharedProfile:
             and (self.profile != "lejepa_image" or self.precision != "bf16")
         ):
             raise ValueError("the image reduction control requires the BF16 image profile")
-        if type(self.image_fp32_gathered_mlp) is not bool or (
-            self.image_fp32_gathered_mlp and not self.image_fp32_reductions
-        ):
-            raise ValueError("gathered image MLP normalization requires the FP32 reduction control")
         if type(self.view_threads) is not int or not 0 <= self.view_threads <= 16:
             raise ValueError("media view thread count requires an integer in [0,16]")
         if self.view_threads and self.modality == "temporal":
@@ -391,11 +386,7 @@ def build_shared_encoder(
         if config.tensor_model_parallel_size > 1 or description.get("image_fp32_reductions", False):
             from megatron.core.models.jepa.parallel_te import with_fp32_tensor_reductions
 
-            spec = with_fp32_tensor_reductions(
-                spec,
-                sequence_norm_in_fp32=True,
-                gather_mlp_norm=description.get("image_fp32_gathered_mlp", False),
-            )
+            spec = with_fp32_tensor_reductions(spec, sequence_norm_in_fp32=True)
         if description.get("image_fp32_attention", False):
             spec = _with_fp32_attention(spec)
         if config.sequence_parallel:
@@ -706,8 +697,6 @@ class SharedTraining(Callback):
         if p.image_fp32_reductions:
             description["image_fp32_reductions"] = True
             description["image_fp32_attention"] = True
-        if p.image_fp32_gathered_mlp:
-            description["image_fp32_gathered_mlp"] = True
         if p.context_fp32_replicated:
             description["context_fp32_replicated"] = True
         if p.context_fp32_projections:

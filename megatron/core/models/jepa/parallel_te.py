@@ -122,12 +122,7 @@ class FP32WeightColumnParallelLinear(FP32ReducingLayerNormColumnParallelLinear):
 
 
 def with_fp32_tensor_reductions(
-    spec,
-    *,
-    reduce_input_gradient=True,
-    sequence_norm_in_fp32=False,
-    fp32_weights=False,
-    gather_mlp_norm=False,
+    spec, *, reduce_input_gradient=True, sequence_norm_in_fp32=False, fp32_weights=False
 ):
     """Keep dense-compatible parameter names and shard only the reduction arithmetic."""
     layer = spec.submodules
@@ -150,8 +145,6 @@ def with_fp32_tensor_reductions(
     mlp = layer.mlp
     mlp_modules = mlp.keywords["submodules"]
     fc1 = column_type if reduce_input_gradient else mlp_modules.linear_fc1
-    if gather_mlp_norm:
-        fc1 = FP32GatheredSequenceNormColumnParallelLinear
     options = {
         **mlp.keywords,
         "submodules": replace(mlp_modules, linear_fc1=fc1, linear_fc2=row_type),

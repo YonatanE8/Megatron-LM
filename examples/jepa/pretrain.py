@@ -69,8 +69,6 @@ def main():
         identity = asdict(profile)
         if not weather and not profile.image_fp32_reductions:
             del identity["image_fp32_reductions"]
-        if not weather and not profile.image_fp32_gathered_mlp:
-            del identity["image_fp32_gathered_mlp"]
         if not weather and not profile.context_fp32_projections:
             del identity["context_fp32_projections"]
         if not weather and not profile.context_fp32_attention:
@@ -208,8 +206,6 @@ def main():
         profile_state = asdict(profile)
         if not weather and not profile.image_fp32_reductions:
             del profile_state["image_fp32_reductions"]
-        if not weather and not profile.image_fp32_gathered_mlp:
-            del profile_state["image_fp32_gathered_mlp"]
         if not weather and not profile.reuse_temporal_features:
             del profile_state["reuse_temporal_features"]
         if not weather and not profile.cache_temporal_prefixes:
