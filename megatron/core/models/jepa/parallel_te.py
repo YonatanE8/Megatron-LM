@@ -7,7 +7,6 @@ from functools import partial
 from torch.nn import functional as F
 
 from megatron.core.extensions.transformer_engine import (
-    TEDotProductAttention,
     TELayerNormColumnParallelLinear,
     TERowParallelLinear,
 )
@@ -18,17 +17,6 @@ from megatron.core.tensor_parallel.mappings import (
     reduce_scatter_to_sequence_parallel_region,
 )
 from megatron.core.transformer.module import mark_keep_in_fp32
-
-
-class ImageSequenceParallelAttention(TEDotProductAttention):
-    """Use the dense image attention kernel on exactly the real crop tokens."""
-
-    def forward(self, query, key, value, attention_mask, attn_mask_type, **kwargs):
-        if attention_mask is None:
-            return super().forward(query, key, value, None, attn_mask_type, **kwargs)
-        # TP2 pads an odd-length crop by one token for the surrounding projections.
-        output = super().forward(query[:-1], key[:-1], value[:-1], None, attn_mask_type, **kwargs)
-        return F.pad(output, (0, 0, 0, 0, 0, 1))
 
 
 class FP32ReducingRowParallelLinear(TERowParallelLinear):
@@ -77,7 +65,12 @@ class FP32ReducingLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear)
                 self.layer_norm_bias.float(),
                 self.config.layernorm_epsilon,
             )
-        norm = norm.to(dtype).float()
+        rounded = norm.to(dtype).float()
+        if gather_before_norm:
+            # Preserve the quantized activation while keeping its complete adjoint in FP32.
+            norm = rounded.detach() + (norm - norm.detach())
+        else:
+            norm = rounded
         if self.config.sequence_parallel and not gather_before_norm:
             norm = gather_from_sequence_parallel_region(norm, group=self._tp_group)
         else:

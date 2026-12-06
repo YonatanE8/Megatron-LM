@@ -65,7 +65,7 @@ class JepaImageEncoder(MegatronModule):
         hidden = self.embed(images)
         if not probe:
             mask = None
-            if self.config.sequence_parallel and hidden.size(0) % 2:
+            if self.config.sequence_parallel:
                 mask = torch.zeros(
                     (hidden.size(1), 1, 1, hidden.size(0)), dtype=torch.bool, device=hidden.device
                 )
