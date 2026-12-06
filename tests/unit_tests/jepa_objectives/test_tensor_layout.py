@@ -127,12 +127,16 @@ def _run(
     root,
     tag,
     image_fp32_reductions=False,
+    image_fp32_affines=False,
+    video_fp32_backbone=False,
+    temporal_fp32_affines=False,
     context_ranks=1,
     context_communication=None,
     context_fp32_replicated=False,
     context_fp32_projections=False,
     context_fp32_attention=False,
     context_fp32_slots=False,
+    context_fp32_affines=False,
     readouts_only=False,
     packed_control=False,
 ):
@@ -152,7 +156,7 @@ def _run(
             attention_backend=AttnBackend.fused if readouts_only else AttnBackend.auto,
             params_dtype=torch.bfloat16,
             bf16=True,
-            add_bias_linear=False,
+            add_bias_linear=context_fp32_affines or image_fp32_affines or temporal_fp32_affines,
             hidden_dropout=0.0,
             attention_dropout=0.0,
         )
@@ -160,10 +164,14 @@ def _run(
             "profile": profile,
             "image_fp32_reductions": image_fp32_reductions,
             "image_fp32_attention": image_fp32_reductions,
+            "image_fp32_affines": image_fp32_affines,
+            "video_fp32_backbone": video_fp32_backbone,
+            "temporal_fp32_affines": temporal_fp32_affines,
             "context_fp32_replicated": context_fp32_replicated,
             "context_fp32_projections": context_fp32_projections,
             "context_fp32_attention": context_fp32_attention,
             "context_fp32_slots": context_fp32_slots,
+            "context_fp32_affines": context_fp32_affines,
             "patch_size": 8,
             "image_size": 24,
             "features": {
@@ -186,7 +194,19 @@ def _run(
             ).to(device=device)
             model = Float16Module(config, model).module
             model.projector = nn.Sequential(
-                nn.Linear(64, 32), nn.BatchNorm1d(32), nn.GELU(), nn.Linear(32, 8)
+                nn.Linear(
+                    64,
+                    32,
+                    bias=not (
+                        context_fp32_affines
+                        or temporal_fp32_affines
+                        or image_fp32_affines
+                        or video_fp32_backbone
+                    ),
+                ),
+                nn.BatchNorm1d(32),
+                nn.GELU(),
+                nn.Linear(32, 8),
             ).to(device)
             if profile.startswith("levjepa_video_"):
                 model.forecast = FixedQueryForecastHead(64, (3, 2, 2)).to(
@@ -277,6 +297,26 @@ def test_weight_aligned_image_fp32_reductions(tmp_path_dist_ckpt):
     )
 
 
+def test_weight_aligned_image_fp32_affines(tmp_path_dist_ckpt):
+    _compare_tensor_layouts(
+        "lejepa_image",
+        tmp_path_dist_ckpt / "image-fp32-affines",
+        image_fp32_reductions=True,
+        image_fp32_affines=True,
+    )
+
+
+def test_weight_aligned_video_v1_fp32_backbone(tmp_path_dist_ckpt):
+    _compare_tensor_layouts(
+        "levjepa_video_v1", tmp_path_dist_ckpt / "video-v1-fp32-backbone", video_fp32_backbone=True
+    )
+
+
+@pytest.mark.parametrize("profile", ("lejepa_temporal", "levjepa_temporal"))
+def test_weight_aligned_temporal_fp32_affines(profile, tmp_path_dist_ckpt):
+    _compare_tensor_layouts(profile, tmp_path_dist_ckpt / profile, temporal_fp32_affines=True)
+
+
 def _compare_tensor_layouts(profile, root, **precision):
     dense = _run(profile, 1, False, root=root, tag="dense", **precision)
     candidates = [
@@ -359,6 +399,19 @@ def test_weight_aligned_context_fp32_attention(tmp_path_dist_ckpt):
     )
 
 
+def test_weight_aligned_context_fp32_affines(tmp_path_dist_ckpt):
+    _compare_context(
+        tmp_path_dist_ckpt / "context-fp32-affines",
+        packed_control=False,
+        context_communication="all_gather",
+        context_fp32_replicated=True,
+        context_fp32_projections=True,
+        context_fp32_attention=True,
+        context_fp32_slots=True,
+        context_fp32_affines=True,
+    )
+
+
 def _compare_context(
     root,
     *,
@@ -368,6 +421,7 @@ def _compare_context(
     context_fp32_projections=False,
     context_fp32_attention=False,
     context_fp32_slots=False,
+    context_fp32_affines=False,
 ):
     dense = _run(
         "lejepa_temporal",
@@ -381,6 +435,7 @@ def _compare_context(
         context_fp32_projections=context_fp32_projections,
         context_fp32_attention=context_fp32_attention,
         context_fp32_slots=context_fp32_slots,
+        context_fp32_affines=context_fp32_affines,
     )
     candidate = _run(
         "lejepa_temporal",
@@ -394,6 +449,7 @@ def _compare_context(
         context_fp32_projections=context_fp32_projections,
         context_fp32_attention=context_fp32_attention,
         context_fp32_slots=context_fp32_slots,
+        context_fp32_affines=context_fp32_affines,
         readouts_only=True,
     )
     assert candidate[3].keys() == dense[3].keys()

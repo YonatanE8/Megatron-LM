@@ -10,7 +10,7 @@ from torch.nn import functional as F
 from megatron.core.models.jepa.multiview import Encoding
 from megatron.core.models.jepa.packing import run_block
 from megatron.core.models.vision.vit_model import PatchEmbedding
-from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.transformer_block import TransformerBlock
 
 
@@ -18,7 +18,15 @@ class JepaImageEncoder(MegatronModule):
     """Bidirectional Core blocks, separate CLS and interpolated image patch positions."""
 
     def __init__(
-        self, config, layer_spec, *, patch_size, base_grid, pg_collection, batch_by_shape=False
+        self,
+        config,
+        layer_spec,
+        *,
+        patch_size,
+        base_grid,
+        pg_collection,
+        batch_by_shape=False,
+        fp32_embedding=False,
     ):
         super().__init__(config)
         if pg_collection is None:
@@ -40,6 +48,14 @@ class JepaImageEncoder(MegatronModule):
         self.class_position = nn.Parameter(torch.empty(1, 1, width))
         for tensor in (self.patch_position, self.class_token, self.class_position):
             nn.init.trunc_normal_(tensor, std=0.02)
+        if fp32_embedding:
+            for tensor in (
+                *self.patch.parameters(),
+                self.patch_position,
+                self.class_token,
+                self.class_position,
+            ):
+                mark_keep_in_fp32(tensor)
         self.block = TransformerBlock(config, layer_spec, pg_collection=pg_collection)
 
     def embed(self, images):

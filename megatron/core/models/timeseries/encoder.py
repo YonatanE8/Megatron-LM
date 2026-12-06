@@ -68,6 +68,7 @@ class FP32OutputLayerNorm(nn.LayerNorm):
             nn.init.zeros_(self.weight)
         for parameter in self.parameters():
             mark_keep_in_fp32(parameter)
+            parameter.sequence_parallel = config.sequence_parallel
 
     def forward(self, inputs):
         weight = self.weight + 1 if self.zero_centered else self.weight
@@ -194,6 +195,7 @@ class TemporalPrefixEncoder(TemporalEncoder):
         context_fp32_replicated=False,
         context_fp32_projections=False,
         context_fp32_slots=False,
+        context_fp32_affines=False,
         **kwargs,
     ):
         super().__init__(config, layer_spec, **kwargs)
@@ -205,10 +207,13 @@ class TemporalPrefixEncoder(TemporalEncoder):
             for parameter in self.embedding.geometry.float().parameters():
                 mark_keep_in_fp32(parameter)
         if context_fp32_slots and self.embedding is not None:
-            self.embedding.keep_slot_parameters_in_fp32(config.params_dtype)
+            dtype = torch.float32 if context_fp32_affines else config.params_dtype
+            self.embedding.keep_slot_parameters_in_fp32(dtype)
         if causal and self.embedding is not None:
             self.summary = nn.Parameter(torch.empty(1, config.hidden_size))
             nn.init.trunc_normal_(self.summary, std=0.02)
+            if context_fp32_affines:
+                mark_keep_in_fp32(self.summary)
 
     def _causal_input(self, data):
         hidden = self.embedding(data.encoded)

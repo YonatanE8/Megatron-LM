@@ -39,7 +39,7 @@ class FP32Attention(nn.Module):
             or config.num_query_groups != config.num_attention_heads
             or config.window_size is not None
         ):
-            raise ValueError("FP32 attention requires bidirectional full self-attention")
+            raise ValueError("FP32 attention requires ungrouped self-attention without dropout or sliding windows")
         self.group = pg_collection.cp
         self.scale = softmax_scale
 
@@ -54,12 +54,13 @@ class FP32Attention(nn.Module):
         attention_bias,
         packed_seq_params,
     ):
-        if (
-            attn_mask_type not in (AttnMaskType.no_mask, AttnMaskType.padding)
-            or attention_bias is not None
-        ):
-            raise ValueError("FP32 attention supports only bidirectional padding masks")
         packed = packed_seq_params is not None
+        explicit_mask = not packed and attention_mask is not None
+        if attention_bias is not None or not (
+            attn_mask_type in (AttnMaskType.no_mask, AttnMaskType.padding)
+            or (explicit_mask and attn_mask_type == AttnMaskType.arbitrary)
+        ):
+            raise ValueError("FP32 attention requires padding or an explicit dense mask")
         if packed:
             if (
                 packed_seq_params.qkv_format != "thd"

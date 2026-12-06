@@ -192,15 +192,77 @@ PY
         ;;
     tensor_optimizer)
         profile=${MEGATRON_JEPA_PROFILE:-lejepa_temporal}
-        "${four[@]}" -m pytest -q -o addopts='' \
-            tests/unit_tests/jepa_objectives/test_tensor_layout.py::test_weight_aligned_tensor_layouts
+        layouts=tests/unit_tests/jepa_objectives/test_tensor_layout.py
+        suffix=
+        case "$profile" in
+            lejepa_image) test=test_weight_aligned_image_fp32_affines;;
+            levjepa_video_v1) test=test_weight_aligned_video_v1_fp32_backbone;;
+            lejepa_temporal|levjepa_temporal) test="test_weight_aligned_temporal_fp32_affines[$profile]";;
+            levjepa_video_v2|ts_jepa_weather) test="test_weight_aligned_tensor_layouts[$profile]";;
+            shared_temporal_forecast) suffix=_raw; test=;;
+            *) echo "no TP2 qualification preset for $profile" >&2; exit 2;;
+        esac
+        if [[ -n "$test" ]]; then
+            "${four[@]}" -m pytest -q -o addopts='' "$layouts::$test"
+        fi
         prepare "$profile" "$output/input"
+        manifest="$output/input/manifest.json"
+        python - "$profile" "$suffix" "$output" <<'PY'
+import sys
+from pathlib import Path
+
+import yaml
+
+from examples.jepa.config import read_profile
+
+profile, suffix, output = sys.argv[1:]
+candidate = read_profile(f"examples/jepa/configs/{profile}_tp2_sp{suffix}_ci.yaml")
+if profile == "lejepa_image":
+    candidate.update(image_fp32_reductions=True, image_fp32_affines=True)
+elif profile == "levjepa_video_v1":
+    candidate["video_fp32_backbone"] = True
+elif profile in ("lejepa_temporal", "levjepa_temporal"):
+    candidate["temporal_fp32_affines"] = True
+variants = {
+    "dense": dict(candidate, tensor_parallel=1, sequence_parallel=False),
+    "tp2": dict(candidate, sequence_parallel=False),
+    "tp2_sp": candidate,
+    "tp2_sp_sharded": dict(candidate, distributed_optimizer=True),
+}
+for mode, preset in variants.items():
+    (Path(output) / f"{mode}.yaml").write_text(yaml.safe_dump(preset), encoding="utf-8")
+PY
+        two=(python -m torch.distributed.run --standalone --nproc-per-node=2)
+        aligned=tests/functional_tests/test_cases/jepa_objectives/train_aligned.py
+        weights="$output/initial"
+        "${two[@]}" "$aligned" --alignment write --initial-weights "$weights" \
+            --run-config "$output/dense.yaml" --data-manifest "$manifest" --save "$output/dense" \
+            --audit-dir "$output/dense-trace" --save-interval 8 --exit-interval 8
+        failed=0
         for mode in tp2 tp2_sp tp2_sp_sharded; do
-            cfg="examples/jepa/configs/${profile}_${mode}_ci.yaml"
-            "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" \
-                --data-manifest "$output/input/manifest.json" --save "$output/$mode" \
-                --audit-dir "$output/$mode-trace"
+            cfg="$output/$mode.yaml"
+            "${four[@]}" "$aligned" --alignment read --initial-weights "$weights" \
+                --run-config "$cfg" --data-manifest "$manifest" --save "$output/$mode" \
+                --audit-dir "$output/$mode-trace" --save-interval 8 --exit-interval 8
+            diff -r "$output/dense-trace" "$output/$mode-trace"
+            if ! python -m examples.jepa.compare_layouts --control "$output/dense" \
+                --candidate "$output/$mode" --precision bf16 --output "$output/$mode-parity.json"; then
+                failed=1
+                continue
+            fi
+            "${four[@]}" "$aligned" --alignment read --initial-weights "$weights" \
+                --run-config "$cfg" --data-manifest "$manifest" --save "$output/$mode-split" \
+                --audit-dir "$output/$mode-split-trace" --save-interval 3 --exit-interval 3
+            "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
+                --load "$output/$mode-split" --save "$output/$mode-split" \
+                --audit-dir "$output/$mode-split-trace" --save-interval 8 --exit-interval 8 --view-workers 2
+            python -m examples.jepa.verify_resume --control "$output/$mode" \
+                --resumed "$output/$mode-split" --control-trace "$output/$mode-trace" \
+                --resumed-trace "$output/$mode-split-trace"
+            python -m examples.jepa.checkpoint export-encoder --checkpoint "$output/$mode-split" \
+                --output "$output/$mode-encoder"
         done
+        exit "$failed"
         ;;
     pipeline)
         "${four[@]}" -m pytest -q -o addopts='' \
@@ -216,26 +278,31 @@ PY
     context)
         "${four[@]}" -m pytest -q -o addopts='' \
             tests/unit_tests/jepa_objectives/test_transport.py::test_context_readout_ownership \
-            tests/unit_tests/jepa_objectives/test_tensor_layout.py::test_weight_aligned_context_fp32_attention
+            tests/unit_tests/jepa_objectives/test_tensor_layout.py::test_weight_aligned_context_fp32_affines
         prepare lejepa_temporal "$output/input"
         manifest="$output/input/manifest.json"
+        family=lejepa_temporal_context_bf16_fp32_affines
         two=(python -m torch.distributed.run --standalone --nproc-per-node=2)
         for scope in pure raw; do
             suffix=
             if [[ "$scope" == raw ]]; then suffix=_raw; fi
             "${two[@]}" -m examples.jepa.pretrain \
-                --run-config "examples/jepa/configs/lejepa_temporal_context_bf16_control${suffix}_ci.yaml" \
+                --run-config "examples/jepa/configs/${family}_control${suffix}_ci.yaml" \
                 --data-manifest "$manifest" --save "$output/$scope-control" \
                 --audit-dir "$output/$scope-control-trace" --save-interval 8 --exit-interval 8
             "${four[@]}" -m examples.jepa.pretrain \
-                --run-config "examples/jepa/configs/lejepa_temporal_context_bf16_cp2${suffix}_ci.yaml" \
+                --run-config "examples/jepa/configs/${family}_cp2${suffix}_ci.yaml" \
                 --data-manifest "$manifest" --save "$output/$scope-cp" \
                 --audit-dir "$output/$scope-cp-trace" --save-interval 8 --exit-interval 8
             diff -r "$output/$scope-control-trace" "$output/$scope-cp-trace"
             python -m examples.jepa.compare_layouts --control "$output/$scope-control" \
                 --candidate "$output/$scope-cp" --precision bf16 --output "$output/$scope-parity.json"
         done
-        restart lejepa_temporal_context_bf16_cp2_raw "$manifest" "$output/restart"
+        restart "${family}_cp2" "$manifest" "$output/restart-pure"
+        restart "${family}_cp2_raw" "$manifest" "$output/restart-raw"
+        python -m examples.jepa.checkpoint export-forecast-head \
+            --checkpoint "$output/restart-raw/control" --head power_5m \
+            --encoder "$output/restart-raw/encoder" --output "$output/restart-raw/forecast-head"
         ;;
     benchmark_collectives)
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}

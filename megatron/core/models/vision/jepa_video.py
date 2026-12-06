@@ -16,7 +16,7 @@ from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
     scatter_to_sequence_parallel_region,
 )
-from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
 
 
@@ -193,6 +193,7 @@ class JepaVideoEncoder(MegatronModule):
         attention_window=16,
         pg_collection,
         batch_by_shape=False,
+        fp32_backbone=False,
     ):
         super().__init__(config)
         if pg_collection is None:
@@ -200,6 +201,8 @@ class JepaVideoEncoder(MegatronModule):
         width, heads = config.hidden_size, config.num_attention_heads
         if profile not in ("v1", "v2") or type(patch_size) is not int or patch_size < 1:
             raise ValueError("video requires a supported profile and positive patch size")
+        if fp32_backbone and profile != "v1":
+            raise ValueError("FP32 video backbone requires v1")
         divisor = 8 if profile == "v2" else 2
         if (
             width % heads
@@ -249,6 +252,9 @@ class JepaVideoEncoder(MegatronModule):
                     block.mlp_output.weight.div_(scale)
         else:
             nn.init.normal_(self.readout, std=0.02)
+        if fp32_backbone:
+            for parameter in self.parameters():
+                mark_keep_in_fp32(parameter)
 
     @staticmethod
     def _initialize_v1(module):

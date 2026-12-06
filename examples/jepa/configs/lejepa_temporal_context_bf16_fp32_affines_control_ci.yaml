@@ -1,0 +1,7 @@
+extends: lejepa_temporal_ci
+precision: bf16
+context_fp32_replicated: true
+context_fp32_projections: true
+context_fp32_attention: true
+context_fp32_slots: true
+context_fp32_affines: true

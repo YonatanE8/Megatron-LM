@@ -11,6 +11,8 @@ import torch
 import torch.distributed as dist
 
 MAX_RELATIVE_L2 = 0.01
+_MASTER = "optimizer.state.fp32_param."
+_RESHARDED_MASTER = "optimizer.state.param."
 
 
 def relative_l2(actual, expected):
@@ -44,20 +46,53 @@ def compare_layouts(control, candidate, *, precision):
     return _compare_generations(load_generation(control), load_generation(candidate), precision)
 
 
+def _optimizer_masters(state, other):
+    # Fully reshardable AdamW stores the model-space master for every parameter.
+    # Regular AdamW stores only distinct master copies for reduced-precision parameters.
+    mapped = dict(state)
+    for key, value in state.items():
+        if key.startswith(_RESHARDED_MASTER):
+            name = _MASTER + key.removeprefix(_RESHARDED_MASTER)
+            if name in mapped:
+                torch.testing.assert_close(value, mapped[name], atol=0, rtol=0)
+            mapped[name] = mapped.pop(key)
+    for key in other:
+        if not key.startswith((_MASTER, _RESHARDED_MASTER)):
+            continue
+        name = key.split(".", 3)[3]
+        parameter = state.get(name)
+        master = _MASTER + name
+        if (
+            master not in mapped
+            and isinstance(parameter, torch.Tensor)
+            and parameter.dtype == torch.float32
+            and f"optimizer.state.exp_avg.{name}" in state
+            and f"optimizer.state.exp_avg_sq.{name}" in state
+        ):
+            mapped[master] = parameter
+    return mapped
+
+
 def _compare_generations(lhs, rhs, precision):
     # RNG and metadata are bound to the selected execution layout. Same-layout
     # strict comparison remains the responsibility of verify_resume.
+    lhs, rhs = _optimizer_masters(lhs, rhs), _optimizer_masters(rhs, lhs)
     keys = {
         key
         for key, tensor in lhs.items()
         if isinstance(tensor, torch.Tensor) and not key.startswith("rng_state")
     }
-    if keys != {
+    candidate_keys = {
         key
         for key, tensor in rhs.items()
         if isinstance(tensor, torch.Tensor) and not key.startswith("rng_state")
-    }:
-        raise ValueError("checkpoint tensor key coverage differs between layouts")
+    }
+    if keys != candidate_keys:
+        raise ValueError(
+            "checkpoint tensor key coverage differs between layouts. "
+            f"Only in control: {sorted(keys - candidate_keys)[:5]}. "
+            f"Only in candidate: {sorted(candidate_keys - keys)[:5]}."
+        )
     atol, rtol = (0.02, 0.02) if precision == "bf16" else (1e-5, 1e-4)
     if (
         lhs["iteration"] != rhs["iteration"]

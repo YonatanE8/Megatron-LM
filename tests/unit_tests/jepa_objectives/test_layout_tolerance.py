@@ -40,3 +40,34 @@ def test_checkpoint_gate_reports_worst_tensor():
     candidate["optimizer.moment"] = control["optimizer.moment"] * 2
     with pytest.raises(ValueError, match=r"2/2.*Largest deviation: optimizer.moment: 1"):
         _compare_generations(control, candidate, "bf16")
+
+
+def test_checkpoint_gate_compares_regular_and_resharded_masters():
+    control = {
+        "iteration": 8,
+        "train_state": {"consumed_train_samples": torch.tensor(64)},
+        "online.weight": torch.tensor([1.0], dtype=torch.float32),
+        "optimizer.state.exp_avg.online.weight": torch.tensor([0.0]),
+        "optimizer.state.exp_avg_sq.online.weight": torch.tensor([0.0]),
+    }
+    candidate = {**control, "optimizer.state.param.online.weight": torch.tensor([1.0])}
+    report = _compare_generations(control, candidate, "bf16")
+    assert report["tensors"]["optimizer.state.fp32_param.online.weight"]["relative_l2"] == 0.0
+    candidate["optimizer.state.param.online.weight"] = torch.tensor([1.02])
+    with pytest.raises(
+        ValueError, match=r"Largest deviation: optimizer.state.fp32_param.online.weight"
+    ):
+        _compare_generations(control, candidate, "bf16")
+
+
+def test_checkpoint_gate_requires_a_real_bf16_master():
+    control = {
+        "iteration": 8,
+        "train_state": {"consumed_train_samples": torch.tensor(64)},
+        "online.weight": torch.tensor([1.0], dtype=torch.bfloat16),
+        "optimizer.state.exp_avg.online.weight": torch.tensor([0.0]),
+        "optimizer.state.exp_avg_sq.online.weight": torch.tensor([0.0]),
+    }
+    candidate = {**control, "optimizer.state.param.online.weight": torch.tensor([1.0])}
+    with pytest.raises(ValueError, match="tensor key coverage differs"):
+        _compare_generations(control, candidate, "bf16")

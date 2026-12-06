@@ -124,6 +124,7 @@ class SharedProfile:
     stride: int = 1
     video_keep: float = 0.05
     video_drop: str = "iid"
+    video_fp32_backbone: bool = False
     prefix_limit: int | None = None
     shape_batching: bool = False
     reuse_media_source: bool = False
@@ -135,12 +136,15 @@ class SharedProfile:
     distributed_stats: bool = False
     tensor_parallel: int = 1
     image_fp32_reductions: bool = False
+    image_fp32_affines: bool = False
+    temporal_fp32_affines: bool = False
     context_parallel: int = 1
     context_communication: str | None = None
     context_fp32_replicated: bool = False
     context_fp32_projections: bool = False
     context_fp32_attention: bool = False
     context_fp32_slots: bool = False
+    context_fp32_affines: bool = False
     pipeline_parallel: int = 1
     pipeline_capacity: int = 257
     sequence_parallel: bool = False
@@ -214,6 +218,21 @@ class SharedProfile:
             and (self.profile != "lejepa_image" or self.precision != "bf16")
         ):
             raise ValueError("the image reduction control requires the BF16 image profile")
+        if type(self.image_fp32_affines) is not bool or (
+            self.image_fp32_affines and not self.image_fp32_reductions
+        ):
+            raise ValueError("FP32 image affines require the image reduction control")
+        if type(self.temporal_fp32_affines) is not bool or (
+            self.temporal_fp32_affines
+            and (
+                self.modality != "temporal"
+                or self.precision != "bf16"
+                or self.context_parallel != 1
+                or self.pipeline_parallel != 1
+                or self.shape_batching
+            )
+        ):
+            raise ValueError("FP32 temporal affines require a single-view BF16 tensor profile")
         if type(self.view_threads) is not int or not 0 <= self.view_threads <= 16:
             raise ValueError("media view thread count requires an integer in [0,16]")
         if self.view_threads and self.modality == "temporal":
@@ -308,6 +327,10 @@ class SharedProfile:
             self.context_fp32_slots and not self.context_fp32_attention
         ):
             raise ValueError("FP32 context slot projections require FP32 context attention")
+        if type(self.context_fp32_affines) is not bool or (
+            self.context_fp32_affines and not self.context_fp32_slots
+        ):
+            raise ValueError("FP32 context affines require FP32 slot projections")
         if self.context_parallel == 2 and (
             self.profile != "lejepa_temporal"
             or self.tensor_parallel != 1
@@ -354,6 +377,11 @@ class SharedProfile:
             raise ValueError("video requires a valid keep fraction and supported dropping mode")
         if (self.latent_source == "frozen_encoder") != (self.latent_encoder_sha256 is not None):
             raise ValueError("only a frozen latent encoder requires an encoder digest")
+        if type(self.video_fp32_backbone) is not bool or (
+            self.video_fp32_backbone
+            and (self.profile != "levjepa_video_v1" or self.precision != "bf16")
+        ):
+            raise ValueError("FP32 video backbone requires a BF16 v1 profile")
         if self.modality != "temporal" and (
             self.global_size % self.patch_size or self.local_size % self.patch_size
         ):
@@ -368,9 +396,20 @@ class SharedProfile:
         return "temporal"
 
 
+def _precise_affines(profile):
+    return (
+        profile.context_fp32_affines
+        or profile.temporal_fp32_affines
+        or profile.image_fp32_affines
+        or profile.video_fp32_backbone
+    )
+
+
 def _projector(profile):
+    # BatchNorm cancels this bias during training. Its rounding residual otherwise
+    # reaches Adam as a topology-dependent gradient in the precision controls.
     module = nn.Sequential(
-        nn.Linear(profile.width, profile.projection_hidden),
+        nn.Linear(profile.width, profile.projection_hidden, bias=not _precise_affines(profile)),
         nn.BatchNorm1d(profile.projection_hidden),
         nn.GELU(),
         nn.Linear(profile.projection_hidden, profile.projection_width),
@@ -400,10 +439,16 @@ def build_shared_encoder(
     if mode == "lejepa_image":
         grid = description["image_size"] // patch
         spec = get_vit_layer_with_transformer_engine_spec()
+        fp32_affines = description.get("image_fp32_affines", False)
         if config.tensor_model_parallel_size > 1 or description.get("image_fp32_reductions", False):
             from megatron.core.models.jepa.parallel_te import with_fp32_tensor_reductions
 
-            spec = with_fp32_tensor_reductions(spec, sequence_norm_in_fp32=True)
+            spec = with_fp32_tensor_reductions(
+                spec,
+                sequence_norm_in_fp32=True,
+                fp32_affines=fp32_affines,
+                fp64_sequence_bias=fp32_affines,
+            )
         if description.get("image_fp32_attention", False):
             spec = _with_fp32_attention(spec)
         if config.sequence_parallel:
@@ -418,6 +463,10 @@ def build_shared_encoder(
                     ),
                 ),
             )
+        if fp32_affines:
+            spec = TransformerBlockSubmodules(
+                layer_specs=[spec] * config.num_layers, layer_norm=FP32OutputLayerNorm
+            )
         return JepaImageEncoder(
             config,
             spec,
@@ -425,6 +474,7 @@ def build_shared_encoder(
             base_grid=(grid, grid),
             pg_collection=pg_collection,
             batch_by_shape=shape_batching,
+            fp32_embedding=fp32_affines,
         )
     if mode in ("levjepa_video_v1", "levjepa_video_v2", "levjepa_video_v16"):
         return JepaVideoEncoder(
@@ -433,17 +483,29 @@ def build_shared_encoder(
             patch_size=patch,
             pg_collection=pg_collection,
             batch_by_shape=shape_batching,
+            fp32_backbone=description.get("video_fp32_backbone", False),
         )
     if mode not in ("lejepa_temporal", "levjepa_temporal", "shared_temporal_forecast"):
         raise ValueError("unknown shared encoder profile")
     spec = get_bert_layer_with_transformer_engine_spec()
     causal = mode != "lejepa_temporal"
-    fp32_projections = description.get("context_fp32_projections", False)
+    tensor_fp32 = description.get("temporal_fp32_affines", False)
+    if tensor_fp32 and causal and (
+        config.qk_layernorm or config.qk_l2_norm or config.attention_output_gate
+    ):
+        raise ValueError("the causal precision control requires ordinary query and key projections")
+    fp32_projections = tensor_fp32 or description.get("context_fp32_projections", False)
+    fp32_affines = tensor_fp32 or description.get("context_fp32_affines", False)
     if config.tensor_model_parallel_size > 1 or fp32_projections:
         from megatron.core.models.jepa.parallel_te import with_fp32_tensor_reductions
 
         spec = with_fp32_tensor_reductions(
-            spec, reduce_input_gradient=causal or fp32_projections, fp32_weights=fp32_projections
+            spec,
+            reduce_input_gradient=causal or fp32_projections,
+            fp32_weights=fp32_projections,
+            fp32_affines=fp32_affines,
+            fp64_sequence_bias=tensor_fp32,
+            temporal_causal_qkv=tensor_fp32 and causal,
         )
     if causal:
         attention = spec.submodules.self_attention
@@ -456,7 +518,7 @@ def build_shared_encoder(
                 ),
             ),
         )
-    if description.get("context_fp32_attention", False):
+    if tensor_fp32 or description.get("context_fp32_attention", False):
         spec = _with_fp32_attention(spec)
     if fp32_projections:
         spec = TransformerBlockSubmodules(
@@ -469,9 +531,10 @@ def build_shared_encoder(
         spec,
         causal=causal,
         batch_views=shape_batching,
-        context_fp32_replicated=description.get("context_fp32_replicated", False),
+        context_fp32_replicated=tensor_fp32 or description.get("context_fp32_replicated", False),
         context_fp32_projections=fp32_projections,
-        context_fp32_slots=description.get("context_fp32_slots", False),
+        context_fp32_slots=tensor_fp32 or description.get("context_fp32_slots", False),
+        context_fp32_affines=fp32_affines,
         slot_dim=features["slots"] * (4 + 2 * len(registry["flags"])),
         geometry_dim=2 * len(features["period_minutes"])
         + 4
@@ -719,6 +782,12 @@ class SharedTraining(Callback):
         if p.image_fp32_reductions:
             description["image_fp32_reductions"] = True
             description["image_fp32_attention"] = True
+        if p.image_fp32_affines:
+            description["image_fp32_affines"] = True
+        if p.video_fp32_backbone:
+            description["video_fp32_backbone"] = True
+        if p.temporal_fp32_affines:
+            description["temporal_fp32_affines"] = True
         if p.context_fp32_replicated:
             description["context_fp32_replicated"] = True
         if p.context_fp32_projections:
@@ -727,6 +796,8 @@ class SharedTraining(Callback):
             description["context_fp32_attention"] = True
         if p.context_fp32_slots:
             description["context_fp32_slots"] = True
+        if p.context_fp32_affines:
+            description["context_fp32_affines"] = True
         if p.modality == "temporal":
             ds = self.temporal
             description["features"] = {
@@ -795,6 +866,17 @@ class SharedTraining(Callback):
             )
         else:
             learner = build_learner(config, self.program, encoder_factory=online, **options)
+        if (
+            _precise_affines(p)
+            and not self.auxiliary
+            and self.program.inputs == ("projected_views",)
+        ):
+            # The affine bias shifts every readout by the same vector. Projector BN
+            # removes the shift, so its exact gradient under the shared loss is zero.
+            norm = (
+                learner.online.norm if p.video_fp32_backbone else learner.online.block.final_layernorm
+            )
+            norm.bias.requires_grad_(False)
         if self.owns_teacher:
             learner.forecast_ema = online().float().requires_grad_(False).eval()
             for tensor in (*learner.forecast_ema.parameters(), *learner.forecast_ema.buffers()):

@@ -79,12 +79,20 @@ def main():
             del identity["warmup_updates"], identity["decay_updates"]
         if not weather and not profile.image_fp32_reductions:
             del identity["image_fp32_reductions"]
+        if not weather and not profile.image_fp32_affines:
+            del identity["image_fp32_affines"]
+        if not weather and not profile.video_fp32_backbone:
+            del identity["video_fp32_backbone"]
+        if not weather and not profile.temporal_fp32_affines:
+            del identity["temporal_fp32_affines"]
         if not weather and not profile.context_fp32_projections:
             del identity["context_fp32_projections"]
         if not weather and not profile.context_fp32_attention:
             del identity["context_fp32_attention"]
         if not weather and not profile.context_fp32_slots:
             del identity["context_fp32_slots"]
+        if not weather and not profile.context_fp32_affines:
+            del identity["context_fp32_affines"]
         for variant in (
             "shape_batching",
             "distributed_stats",
@@ -114,6 +122,9 @@ def main():
         raise ValueError("save interval must be positive")
     pipelined = not weather and profile.pipeline_parallel == 2
     context_parallel = not weather and profile.context_parallel == 2
+    local_optimizer_metadata = pipelined or (
+        not weather and profile.context_fp32_affines and bool(runner.program.heads)
+    )
     if pipelined:
         sequence = profile.pipeline_capacity * len(runner.roles)
     else:
@@ -218,7 +229,9 @@ def main():
 
     def configure(megatron_args, config):
         config.optimizer.exclude_bias_norm_from_weight_decay = video
-        config.optimizer.pipeline_local_checkpoint = pipelined
+        # Keep empty master-parameter groups when native FP32 parameters and
+        # BF16 forecast-head parameters occupy different optimizer groups.
+        config.optimizer.pipeline_local_checkpoint = local_optimizer_metadata
         if runner.program.heads:
             config.optimizer.conditional_head_groups = list(runner.program.heads)
         lanes = megatron_args.data_parallel_size
@@ -239,6 +252,12 @@ def main():
             del profile_state["warmup_updates"], profile_state["decay_updates"]
         if not weather and not profile.image_fp32_reductions:
             del profile_state["image_fp32_reductions"]
+        if not weather and not profile.image_fp32_affines:
+            del profile_state["image_fp32_affines"]
+        if not weather and not profile.video_fp32_backbone:
+            del profile_state["video_fp32_backbone"]
+        if not weather and not profile.temporal_fp32_affines:
+            del profile_state["temporal_fp32_affines"]
         if not weather and not profile.reuse_temporal_features:
             del profile_state["reuse_temporal_features"]
         if not weather and not profile.cache_temporal_prefixes:
@@ -255,6 +274,8 @@ def main():
             del profile_state["context_fp32_attention"]
         if not weather and not profile.context_fp32_slots:
             del profile_state["context_fp32_slots"]
+        if not weather and not profile.context_fp32_affines:
+            del profile_state["context_fp32_affines"]
         if not weather and not profile.reuse_media_source:
             del profile_state["reuse_media_source"]
         if not weather and not profile.prefetch_video_views:
@@ -294,7 +315,7 @@ def main():
                 "forecast_teacher": not weather and runner.owns_teacher,
             },
         }
-        if pipelined:
+        if local_optimizer_metadata:
             descriptor["optimizer_layout"] = "pipeline_local_v1"
         if args.ckpt_step is not None and args.load is None:
             raise ValueError("--ckpt-step requires --load")
