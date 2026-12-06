@@ -18,8 +18,8 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.utils import tex
 
 
-class FP32ContextAttention(nn.Module):
-    """Keep key and value adjoints in FP32 until context rank contributions are summed."""
+class FP32Attention(nn.Module):
+    """Compare dense and partitioned full attention using the same FP32 arithmetic."""
 
     def __init__(
         self,
@@ -39,7 +39,7 @@ class FP32ContextAttention(nn.Module):
             or config.num_query_groups != config.num_attention_heads
             or config.window_size is not None
         ):
-            raise ValueError("FP32 context attention requires bidirectional full self-attention")
+            raise ValueError("FP32 attention requires bidirectional full self-attention")
         self.group = pg_collection.cp
         self.scale = softmax_scale
 
@@ -58,7 +58,7 @@ class FP32ContextAttention(nn.Module):
             attn_mask_type not in (AttnMaskType.no_mask, AttnMaskType.padding)
             or attention_bias is not None
         ):
-            raise ValueError("FP32 context attention supports only bidirectional padding masks")
+            raise ValueError("FP32 attention supports only bidirectional padding masks")
         packed = packed_seq_params is not None
         if packed:
             if (

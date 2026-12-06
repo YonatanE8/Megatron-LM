@@ -157,6 +157,7 @@ def _run(
         description = {
             "profile": profile,
             "image_fp32_reductions": image_fp32_reductions,
+            "image_fp32_attention": image_fp32_reductions,
             "context_fp32_replicated": context_fp32_replicated,
             "context_fp32_projections": context_fp32_projections,
             "context_fp32_attention": context_fp32_attention,
@@ -272,7 +273,7 @@ def test_weight_aligned_tensor_layouts(profile, tmp_path_dist_ckpt):
 
 
 def test_weight_aligned_image_fp32_reductions(tmp_path_dist_ckpt):
-    """Use the same projection arithmetic for the dense image control and both tensor layouts."""
+    """Use matched FP32 projections and attention for the dense and tensor image layouts."""
     _compare_tensor_layouts(
         "lejepa_image", tmp_path_dist_ckpt / "image-fp32-reductions", image_fp32_reductions=True
     )

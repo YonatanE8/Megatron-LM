@@ -354,6 +354,16 @@ def _projector(profile):
     return module
 
 
+def _with_fp32_attention(spec):
+    from megatron.core.models.jepa.context import FP32Attention
+
+    attention = spec.submodules.self_attention
+    attention = replace(
+        attention, submodules=replace(attention.submodules, core_attention=FP32Attention)
+    )
+    return replace(spec, submodules=replace(spec.submodules, self_attention=attention))
+
+
 def build_shared_encoder(
     description, config, pg_collection, *, shape_batching=False, pre_process=True, post_process=True
 ):
@@ -367,6 +377,8 @@ def build_shared_encoder(
             from megatron.core.models.jepa.parallel_te import with_fp32_tensor_reductions
 
             spec = with_fp32_tensor_reductions(spec, sequence_norm_in_fp32=True)
+        if description.get("image_fp32_attention", False):
+            spec = _with_fp32_attention(spec)
         if config.sequence_parallel:
             attention = spec.submodules.self_attention
             spec = replace(
@@ -418,13 +430,7 @@ def build_shared_encoder(
             ),
         )
     if description.get("context_fp32_attention", False):
-        from megatron.core.models.jepa.context import FP32ContextAttention
-
-        attention = spec.submodules.self_attention
-        attention = replace(
-            attention, submodules=replace(attention.submodules, core_attention=FP32ContextAttention)
-        )
-        spec = replace(spec, submodules=replace(spec.submodules, self_attention=attention))
+        spec = _with_fp32_attention(spec)
     if fp32_projections:
         spec = TransformerBlockSubmodules(
             layer_specs=[spec] * config.num_layers, layer_norm=FP32OutputLayerNorm
@@ -679,6 +685,7 @@ class SharedTraining(Callback):
         }
         if p.image_fp32_reductions:
             description["image_fp32_reductions"] = True
+            description["image_fp32_attention"] = True
         if p.context_fp32_replicated:
             description["context_fp32_replicated"] = True
         if p.context_fp32_projections:
