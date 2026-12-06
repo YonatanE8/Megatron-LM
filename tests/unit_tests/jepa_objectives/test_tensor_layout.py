@@ -131,6 +131,7 @@ def _run(
     context_fp32_replicated=False,
     context_fp32_projections=False,
     context_fp32_attention=False,
+    context_fp32_slots=False,
     readouts_only=False,
     packed_control=False,
 ):
@@ -161,6 +162,7 @@ def _run(
             "context_fp32_replicated": context_fp32_replicated,
             "context_fp32_projections": context_fp32_projections,
             "context_fp32_attention": context_fp32_attention,
+            "context_fp32_slots": context_fp32_slots,
             "patch_size": 8,
             "image_size": 24,
             "features": {
@@ -357,6 +359,7 @@ def test_weight_aligned_context_fp32_attention(tmp_path_dist_ckpt):
         context_fp32_replicated=True,
         context_fp32_projections=True,
         context_fp32_attention=True,
+        context_fp32_slots=True,
     )
 
 
@@ -368,6 +371,7 @@ def _compare_context(
     context_fp32_replicated=False,
     context_fp32_projections=False,
     context_fp32_attention=False,
+    context_fp32_slots=False,
 ):
     dense = _run(
         "lejepa_temporal",
@@ -380,6 +384,7 @@ def _compare_context(
         context_fp32_replicated=context_fp32_replicated,
         context_fp32_projections=context_fp32_projections,
         context_fp32_attention=context_fp32_attention,
+        context_fp32_slots=context_fp32_slots,
     )
     candidate = _run(
         "lejepa_temporal",
@@ -392,6 +397,7 @@ def _compare_context(
         context_fp32_replicated=context_fp32_replicated,
         context_fp32_projections=context_fp32_projections,
         context_fp32_attention=context_fp32_attention,
+        context_fp32_slots=context_fp32_slots,
         readouts_only=True,
     )
     assert candidate[3].keys() == dense[3].keys()

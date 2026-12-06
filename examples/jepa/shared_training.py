@@ -140,6 +140,7 @@ class SharedProfile:
     context_fp32_replicated: bool = False
     context_fp32_projections: bool = False
     context_fp32_attention: bool = False
+    context_fp32_slots: bool = False
     pipeline_parallel: int = 1
     pipeline_capacity: int = 257
     sequence_parallel: bool = False
@@ -286,6 +287,10 @@ class SharedProfile:
             raise ValueError(
                 "FP32 context attention requires single-window FP32 projections and all-gather on CP2"
             )
+        if type(self.context_fp32_slots) is not bool or (
+            self.context_fp32_slots and not self.context_fp32_attention
+        ):
+            raise ValueError("FP32 context slot projections require FP32 context attention")
         if self.context_parallel == 2 and (
             self.profile != "lejepa_temporal"
             or self.tensor_parallel != 1
@@ -449,6 +454,7 @@ def build_shared_encoder(
         batch_views=shape_batching,
         context_fp32_replicated=description.get("context_fp32_replicated", False),
         context_fp32_projections=fp32_projections,
+        context_fp32_slots=description.get("context_fp32_slots", False),
         slot_dim=features["slots"] * (4 + 2 * len(registry["flags"])),
         geometry_dim=2 * len(features["period_minutes"])
         + 4
@@ -697,6 +703,8 @@ class SharedTraining(Callback):
             description["context_fp32_projections"] = True
         if p.context_fp32_attention:
             description["context_fp32_attention"] = True
+        if p.context_fp32_slots:
+            description["context_fp32_slots"] = True
         if p.modality == "temporal":
             ds = self.temporal
             description["features"] = {

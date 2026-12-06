@@ -89,6 +89,7 @@ class TemporalPatchEmbedding(nn.Module):
         self.modality = nn.Embedding(modalities, hidden)
         self.norm = nn.LayerNorm(hidden)
         self.fp32_replicated = False
+        self.slot_output_dtype = None
 
     def keep_replicated_gradients_in_fp32(self):
         """Keep embeddings and normalization precise until context gradients are merged."""
@@ -97,11 +98,19 @@ class TemporalPatchEmbedding(nn.Module):
                 mark_keep_in_fp32(parameter)
         self.fp32_replicated = True
 
+    def keep_slot_parameters_in_fp32(self, output_dtype):
+        """Accumulate slot projection gradients in FP32 while keeping the activation dtype."""
+        for parameter in self.slots.float().parameters():
+            mark_keep_in_fp32(parameter)
+        self.slot_output_dtype = output_dtype
+
     def forward(self, view):
         """Project ordered observation slots, time geometry and channel identity."""
-        dtype = self.slots[0].weight.dtype
+        slot_dtype = self.slots[0].weight.dtype
+        dtype = self.slot_output_dtype or slot_dtype
+        projected = self.slots(view.slots.flatten(1).to(slot_dtype)).to(dtype)
         geometry = self.geometry(view.geometry.to(self.geometry.weight.dtype)).to(dtype)
-        values = self.slots(view.slots.flatten(1).to(dtype)) + geometry
+        values = projected + geometry
         channel = self.channel(view.channel)
         values = values + (channel.to(dtype) if self.fp32_replicated else channel)
         modality = self.modality(view.modality)
@@ -184,6 +193,7 @@ class TemporalPrefixEncoder(TemporalEncoder):
         batch_views=False,
         context_fp32_replicated=False,
         context_fp32_projections=False,
+        context_fp32_slots=False,
         **kwargs,
     ):
         super().__init__(config, layer_spec, **kwargs)
@@ -194,6 +204,8 @@ class TemporalPrefixEncoder(TemporalEncoder):
         if context_fp32_projections and self.embedding is not None:
             for parameter in self.embedding.geometry.float().parameters():
                 mark_keep_in_fp32(parameter)
+        if context_fp32_slots and self.embedding is not None:
+            self.embedding.keep_slot_parameters_in_fp32(config.params_dtype)
         if causal and self.embedding is not None:
             self.summary = nn.Parameter(torch.empty(1, config.hidden_size))
             nn.init.trunc_normal_(self.summary, std=0.02)

@@ -73,6 +73,8 @@ def main():
             del identity["context_fp32_projections"]
         if not weather and not profile.context_fp32_attention:
             del identity["context_fp32_attention"]
+        if not weather and not profile.context_fp32_slots:
+            del identity["context_fp32_slots"]
         for variant in (
             "shape_batching",
             "distributed_stats",
@@ -218,6 +220,8 @@ def main():
             del profile_state["context_fp32_projections"]
         if not weather and not profile.context_fp32_attention:
             del profile_state["context_fp32_attention"]
+        if not weather and not profile.context_fp32_slots:
+            del profile_state["context_fp32_slots"]
         if not weather and not profile.reuse_media_source:
             del profile_state["reuse_media_source"]
         if not weather and not profile.prefetch_video_views:
