@@ -1,2 +1,3 @@
-extends: levjepa_video_v1_bf16_input_candidate
+extends: levjepa_video_v1_bf16_control
+reuse_media_source: true
 prefetch_video_views: true
