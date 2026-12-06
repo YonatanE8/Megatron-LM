@@ -20,6 +20,8 @@ The `*_bf16_forward_candidate.yaml` presets derive the same compact loss gradien
 
 ## LeVJEPA 1.6
 
+Install the locked dev dependencies before launching this preset. Its Muon optimizer uses the `emerging-optimizers` version pinned in `uv.lock`.
+
 Use `METHOD=levjepa_video_v16` for the eight-update scaling-paper preset. It reads 16 frames per clip, makes one global and six local crops, retains 5% of patches and uses a prepended CLS with frame-block causal attention. It pairs local-to-global agreement with SIGReg at weight 0.06, drawing directions independently per data rank from replayable seeds. The hybrid optimizer uses Muon for matrices and AdamW elsewhere. The compact preset uses the canonical public trailer frames at stride one, reduced crop/model dimensions and 32 directions. The paper used 8 fps, larger crop/model presets and 1,024 directions. Export with `--source ema` for this recipe. [Scaling paper](https://arxiv.org/html/2612.06223v1#S2)
 
 ## Prepare the input
