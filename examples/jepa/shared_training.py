@@ -138,6 +138,7 @@ class SharedProfile:
     context_communication: str | None = None
     context_fp32_replicated: bool = False
     context_fp32_projections: bool = False
+    context_fp32_attention: bool = False
     pipeline_parallel: int = 1
     pipeline_capacity: int = 257
     sequence_parallel: bool = False
@@ -269,6 +270,17 @@ class SharedProfile:
             self.context_fp32_projections and not self.context_fp32_replicated
         ):
             raise ValueError("FP32 context projections require FP32 context embeddings")
+        if type(self.context_fp32_attention) is not bool or (
+            self.context_fp32_attention
+            and (
+                not self.context_fp32_projections
+                or self.shape_batching
+                or (self.context_parallel == 2 and self.context_communication != "all_gather")
+            )
+        ):
+            raise ValueError(
+                "FP32 context attention requires single-window FP32 projections and all-gather on CP2"
+            )
         if self.context_parallel == 2 and (
             self.profile != "lejepa_temporal"
             or self.tensor_parallel != 1
@@ -405,6 +417,14 @@ def build_shared_encoder(
                 ),
             ),
         )
+    if description.get("context_fp32_attention", False):
+        from megatron.core.models.jepa.context import FP32ContextAttention
+
+        attention = spec.submodules.self_attention
+        attention = replace(
+            attention, submodules=replace(attention.submodules, core_attention=FP32ContextAttention)
+        )
+        spec = replace(spec, submodules=replace(spec.submodules, self_attention=attention))
     if fp32_projections:
         spec = TransformerBlockSubmodules(
             layer_specs=[spec] * config.num_layers, layer_norm=FP32OutputLayerNorm
@@ -663,6 +683,8 @@ class SharedTraining(Callback):
             description["context_fp32_replicated"] = True
         if p.context_fp32_projections:
             description["context_fp32_projections"] = True
+        if p.context_fp32_attention:
+            description["context_fp32_attention"] = True
         if p.modality == "temporal":
             ds = self.temporal
             description["features"] = {

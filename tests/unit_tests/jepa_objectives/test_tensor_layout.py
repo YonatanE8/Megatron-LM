@@ -130,6 +130,7 @@ def _run(
     context_communication=None,
     context_fp32_replicated=False,
     context_fp32_projections=False,
+    context_fp32_attention=False,
     readouts_only=False,
     packed_control=False,
 ):
@@ -158,6 +159,7 @@ def _run(
             "image_fp32_reductions": image_fp32_reductions,
             "context_fp32_replicated": context_fp32_replicated,
             "context_fp32_projections": context_fp32_projections,
+            "context_fp32_attention": context_fp32_attention,
             "patch_size": 8,
             "image_size": 24,
             "features": {
@@ -345,6 +347,18 @@ def test_weight_aligned_context_fp32_projections(tmp_path_dist_ckpt):
     )
 
 
+def test_weight_aligned_context_fp32_attention(tmp_path_dist_ckpt):
+    """Reduce key and value adjoints before BF16 conversion in the fixed context layout."""
+    _compare_context(
+        tmp_path_dist_ckpt / "context-fp32-attention",
+        packed_control=False,
+        context_communication="all_gather",
+        context_fp32_replicated=True,
+        context_fp32_projections=True,
+        context_fp32_attention=True,
+    )
+
+
 def _compare_context(
     root,
     *,
@@ -352,6 +366,7 @@ def _compare_context(
     context_communication=None,
     context_fp32_replicated=False,
     context_fp32_projections=False,
+    context_fp32_attention=False,
 ):
     dense = _run(
         "lejepa_temporal",
@@ -363,6 +378,7 @@ def _compare_context(
         packed_control=packed_control,
         context_fp32_replicated=context_fp32_replicated,
         context_fp32_projections=context_fp32_projections,
+        context_fp32_attention=context_fp32_attention,
     )
     candidate = _run(
         "lejepa_temporal",
@@ -374,6 +390,7 @@ def _compare_context(
         context_communication=context_communication,
         context_fp32_replicated=context_fp32_replicated,
         context_fp32_projections=context_fp32_projections,
+        context_fp32_attention=context_fp32_attention,
         readouts_only=True,
     )
     assert candidate[3].keys() == dense[3].keys()

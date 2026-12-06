@@ -6,12 +6,87 @@ from dataclasses import replace
 import numpy as np
 import torch
 import torch.distributed as dist
+from torch import nn
+from torch.nn import functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from megatron.core.models.jepa.model import JointEmbeddingModel
 from megatron.core.models.multimodal.context_parallel import gather_from_context_parallel_ranks
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.mappings import all_to_all
+from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.utils import tex
+
+
+class FP32ContextAttention(nn.Module):
+    """Keep key and value adjoints in FP32 until context rank contributions are summed."""
+
+    def __init__(
+        self,
+        *,
+        config,
+        layer_number,
+        attn_mask_type,
+        attention_type,
+        cp_comm_type,
+        softmax_scale,
+        pg_collection,
+    ):
+        super().__init__()
+        if (
+            attention_type != "self"
+            or config.attention_dropout
+            or config.num_query_groups != config.num_attention_heads
+            or config.window_size is not None
+        ):
+            raise ValueError("FP32 context attention requires bidirectional full self-attention")
+        self.group = pg_collection.cp
+        self.scale = softmax_scale
+
+    def forward(
+        self,
+        query,
+        key,
+        value,
+        attention_mask,
+        *,
+        attn_mask_type,
+        attention_bias,
+        packed_seq_params,
+    ):
+        if (
+            attn_mask_type not in (AttnMaskType.no_mask, AttnMaskType.padding)
+            or attention_bias is not None
+        ):
+            raise ValueError("FP32 context attention supports only bidirectional padding masks")
+        packed = packed_seq_params is not None
+        if packed:
+            if (
+                packed_seq_params.qkv_format != "thd"
+                or packed_seq_params.cu_seqlens_kv.numel() != 2
+                or self.group.size() != 2
+                or attention_mask is not None
+                or query.size(0) % 2
+            ):
+                raise ValueError("FP32 context attention requires one fixed CP2 sequence")
+            local = torch.stack((key.float(), value.float()), dim=1).unsqueeze(0)
+            gathered = gather_from_context_parallel_ranks(local, 0, cp_group=self.group)[0]
+            chunks = gathered.unflatten(0, (2, 2, query.size(0) // 2))
+            ordered = torch.cat((chunks[:, 0].flatten(0, 1), chunks.flip(0)[:, 1].flatten(0, 1)))
+            logical = int(packed_seq_params.cu_seqlens_kv[-1])
+            key, value = ordered[:logical].unbind(1)
+            query, key, value = (tensor.unsqueeze(1) for tensor in (query, key, value))
+        mask = None if attention_mask is None else ~attention_mask
+        with torch.autocast(query.device.type, enabled=False), sdpa_kernel(SDPBackend.MATH):
+            output = F.scaled_dot_product_attention(
+                query.permute(1, 2, 0, 3).float(),
+                key.permute(1, 2, 0, 3).float(),
+                value.permute(1, 2, 0, 3).float(),
+                attn_mask=mask,
+                scale=self.scale,
+            )
+        hidden = output.permute(2, 0, 1, 3).flatten(2).to(query.dtype).contiguous()
+        return hidden[:, 0] if packed else hidden
 
 
 class ContextLayout:
