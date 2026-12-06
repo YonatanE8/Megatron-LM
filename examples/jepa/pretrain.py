@@ -67,6 +67,8 @@ def main():
         ):
             raise ValueError("this benchmark measures one data-parallel group")
         identity = asdict(profile)
+        if not weather and not profile.image_fp32_reductions:
+            del identity["image_fp32_reductions"]
         if not weather and not profile.context_fp32_projections:
             del identity["context_fp32_projections"]
         for variant in (
@@ -197,6 +199,8 @@ def main():
                 "single-forward readouts require one microbatch per data-parallel lane"
             )
         profile_state = asdict(profile)
+        if not weather and not profile.image_fp32_reductions:
+            del profile_state["image_fp32_reductions"]
         if not weather and not profile.reuse_temporal_features:
             del profile_state["reuse_temporal_features"]
         if not weather and not profile.cache_temporal_prefixes:

@@ -125,6 +125,7 @@ def _run(
     *,
     root,
     tag,
+    image_fp32_reductions=False,
     context_ranks=1,
     context_communication=None,
     context_fp32_replicated=False,
@@ -154,6 +155,7 @@ def _run(
         )
         description = {
             "profile": profile,
+            "image_fp32_reductions": image_fp32_reductions,
             "context_fp32_replicated": context_fp32_replicated,
             "context_fp32_projections": context_fp32_projections,
             "patch_size": 8,
@@ -264,10 +266,22 @@ def _close(actual, expected, name):
     ),
 )
 def test_weight_aligned_tensor_layouts(profile, tmp_path_dist_ckpt):
-    root = tmp_path_dist_ckpt / profile
-    dense = _run(profile, 1, False, root=root, tag="dense")
+    _compare_tensor_layouts(profile, tmp_path_dist_ckpt / profile)
+
+
+def test_weight_aligned_image_fp32_reductions(tmp_path_dist_ckpt):
+    """Use the same projection arithmetic for the dense image control and both tensor layouts."""
+    _compare_tensor_layouts(
+        "lejepa_image", tmp_path_dist_ckpt / "image-fp32-reductions", image_fp32_reductions=True
+    )
+
+
+def _compare_tensor_layouts(profile, root, **precision):
+    dense = _run(profile, 1, False, root=root, tag="dense", **precision)
     candidates = [
-        _run(profile, 2, sequence_parallel, root=root, tag=f"tp-sp-{sequence_parallel}")
+        _run(
+            profile, 2, sequence_parallel, root=root, tag=f"tp-sp-{sequence_parallel}", **precision
+        )
         for sequence_parallel in (False, True)
     ]
     # Complete every collective before assertions can send ranks down different pytest paths.

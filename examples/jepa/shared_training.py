@@ -133,6 +133,7 @@ class SharedProfile:
     reuse_single_forward: bool = False
     distributed_stats: bool = False
     tensor_parallel: int = 1
+    image_fp32_reductions: bool = False
     context_parallel: int = 1
     context_communication: str | None = None
     context_fp32_replicated: bool = False
@@ -188,6 +189,11 @@ class SharedProfile:
             raise ValueError("invalid shared precision or learning rate")
         if self.tensor_parallel not in (1, 2) or type(self.tensor_parallel) is not int:
             raise ValueError("tensor parallel accepts one or two ranks")
+        if type(self.image_fp32_reductions) is not bool or (
+            self.image_fp32_reductions
+            and (self.profile != "lejepa_image" or self.precision != "bf16")
+        ):
+            raise ValueError("the image reduction control requires the BF16 image profile")
         if type(self.view_threads) is not int or not 0 <= self.view_threads <= 16:
             raise ValueError("media view thread count requires an integer in [0,16]")
         if self.view_threads and self.modality == "temporal":
@@ -345,7 +351,7 @@ def build_shared_encoder(
     if mode == "lejepa_image":
         grid = description["image_size"] // patch
         spec = get_vit_layer_with_transformer_engine_spec()
-        if config.tensor_model_parallel_size > 1:
+        if config.tensor_model_parallel_size > 1 or description.get("image_fp32_reductions", False):
             from megatron.core.models.jepa.parallel_te import with_fp32_tensor_reductions
 
             spec = with_fp32_tensor_reductions(spec, sequence_norm_in_fp32=True)
@@ -651,6 +657,8 @@ class SharedTraining(Callback):
             "patch_size": p.patch_size,
             "image_size": p.global_size,
         }
+        if p.image_fp32_reductions:
+            description["image_fp32_reductions"] = True
         if p.context_fp32_replicated:
             description["context_fp32_replicated"] = True
         if p.context_fp32_projections:

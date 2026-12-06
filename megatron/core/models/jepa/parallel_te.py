@@ -65,12 +65,7 @@ class FP32ReducingLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear)
                 self.layer_norm_bias.float(),
                 self.config.layernorm_epsilon,
             )
-        rounded = norm.to(dtype).float()
-        if gather_before_norm:
-            # Preserve the quantized activation while keeping its complete adjoint in FP32.
-            norm = rounded.detach() + (norm - norm.detach())
-        else:
-            norm = rounded
+        norm = norm.to(dtype).float()
         if self.config.sequence_parallel and not gather_before_norm:
             norm = gather_from_sequence_parallel_region(norm, group=self._tp_group)
         else:
