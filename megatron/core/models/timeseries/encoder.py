@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from megatron.core.models.jepa.packing import SegmentedTokens, run_block
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
@@ -55,6 +56,26 @@ class EncodedViewInput:
         )
 
 
+class FP32OutputLayerNorm(nn.LayerNorm):
+    """Reduce replicated affine gradients in FP32 while emitting the input dtype."""
+
+    def __init__(self, *, config, hidden_size, eps):
+        if config.normalization != "LayerNorm":
+            raise ValueError("FP32 context projection precision requires LayerNorm")
+        super().__init__(hidden_size, eps=eps)
+        self.zero_centered = config.layernorm_zero_centered_gamma
+        if self.zero_centered:
+            nn.init.zeros_(self.weight)
+        for parameter in self.parameters():
+            mark_keep_in_fp32(parameter)
+
+    def forward(self, inputs):
+        weight = self.weight + 1 if self.zero_centered else self.weight
+        return F.layer_norm(inputs.float(), self.normalized_shape, weight, self.bias, self.eps).to(
+            inputs.dtype
+        )
+
+
 class TemporalPatchEmbedding(nn.Module):
     """Flatten ordered finite slots and add physical-time, channel and modality features."""
 
@@ -78,10 +99,9 @@ class TemporalPatchEmbedding(nn.Module):
 
     def forward(self, view):
         """Project ordered observation slots, time geometry and channel identity."""
-        dtype = self.geometry.weight.dtype
-        values = self.slots(view.slots.flatten(1).to(dtype)) + self.geometry(
-            view.geometry.to(dtype)
-        )
+        dtype = self.slots[0].weight.dtype
+        geometry = self.geometry(view.geometry.to(self.geometry.weight.dtype)).to(dtype)
+        values = self.slots(view.slots.flatten(1).to(dtype)) + geometry
         channel = self.channel(view.channel)
         values = values + (channel.to(dtype) if self.fp32_replicated else channel)
         modality = self.modality(view.modality)
@@ -163,6 +183,7 @@ class TemporalPrefixEncoder(TemporalEncoder):
         causal,
         batch_views=False,
         context_fp32_replicated=False,
+        context_fp32_projections=False,
         **kwargs,
     ):
         super().__init__(config, layer_spec, **kwargs)
@@ -170,6 +191,9 @@ class TemporalPrefixEncoder(TemporalEncoder):
         self.batch_views = batch_views
         if context_fp32_replicated and self.embedding is not None:
             self.embedding.keep_replicated_gradients_in_fp32()
+        if context_fp32_projections and self.embedding is not None:
+            for parameter in self.embedding.geometry.float().parameters():
+                mark_keep_in_fp32(parameter)
         if causal and self.embedding is not None:
             self.summary = nn.Parameter(torch.empty(1, config.hidden_size))
             nn.init.trunc_normal_(self.summary, std=0.02)

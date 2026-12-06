@@ -108,7 +108,27 @@ class FP32GatheredSequenceNormColumnParallelLinear(FP32SequenceNormColumnParalle
     normalize_full_sequence = True
 
 
-def with_fp32_tensor_reductions(spec, *, reduce_input_gradient=True, sequence_norm_in_fp32=False):
+class FP32WeightRowParallelLinear(FP32ReducingRowParallelLinear):
+    """Keep replicated projection gradients in FP32 across context lanes."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.weight.data = self.weight.data.float()
+        mark_keep_in_fp32(self.weight)
+
+
+class FP32WeightColumnParallelLinear(FP32ReducingLayerNormColumnParallelLinear):
+    """Keep replicated projection gradients in FP32 across context lanes."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.weight.data = self.weight.data.float()
+        mark_keep_in_fp32(self.weight)
+
+
+def with_fp32_tensor_reductions(
+    spec, *, reduce_input_gradient=True, sequence_norm_in_fp32=False, fp32_weights=False
+):
     """Keep dense-compatible parameter names and shard only the reduction arithmetic."""
     layer = spec.submodules
     attention = layer.self_attention
@@ -118,23 +138,21 @@ def with_fp32_tensor_reductions(spec, *, reduce_input_gradient=True, sequence_no
         if sequence_norm_in_fp32
         else FP32ReducingLayerNormColumnParallelLinear
     )
+    row_type = FP32ReducingRowParallelLinear
+    if fp32_weights:
+        column_type, row_type = FP32WeightColumnParallelLinear, FP32WeightRowParallelLinear
     qkv = attention_modules.linear_qkv
     if reduce_input_gradient:
         qkv = FP32GatheredSequenceNormColumnParallelLinear if sequence_norm_in_fp32 else column_type
     attention = replace(
-        attention,
-        submodules=replace(
-            attention_modules, linear_qkv=qkv, linear_proj=FP32ReducingRowParallelLinear
-        ),
+        attention, submodules=replace(attention_modules, linear_qkv=qkv, linear_proj=row_type)
     )
     mlp = layer.mlp
     mlp_modules = mlp.keywords["submodules"]
     fc1 = column_type if reduce_input_gradient else mlp_modules.linear_fc1
     options = {
         **mlp.keywords,
-        "submodules": replace(
-            mlp_modules, linear_fc1=fc1, linear_fc2=FP32ReducingRowParallelLinear
-        ),
+        "submodules": replace(mlp_modules, linear_fc1=fc1, linear_fc2=row_type),
     }
     return replace(
         spec,

@@ -67,6 +67,8 @@ def main():
         ):
             raise ValueError("this benchmark measures one data-parallel group")
         identity = asdict(profile)
+        if not weather and not profile.context_fp32_projections:
+            del identity["context_fp32_projections"]
         for variant in (
             "shape_batching",
             "distributed_stats",
@@ -205,6 +207,8 @@ def main():
             del profile_state["context_communication"]
         if not weather and not profile.context_fp32_replicated:
             del profile_state["context_fp32_replicated"]
+        if not weather and not profile.context_fp32_projections:
+            del profile_state["context_fp32_projections"]
         if not weather and not profile.reuse_media_source:
             del profile_state["reuse_media_source"]
         if not weather and not profile.prefetch_video_views:

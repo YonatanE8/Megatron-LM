@@ -68,6 +68,7 @@ from megatron.core.models.jepa.statistics import sample_directions, statistic_de
 from megatron.core.models.jepa.terms import additive_definitions
 from megatron.core.models.timeseries.encoder import (
     EncodedViewInput,
+    FP32OutputLayerNorm,
     PrefixInput,
     TemporalPrefixEncoder,
 )
@@ -78,6 +79,7 @@ from megatron.core.rerun_state_machine import RerunDataIterator
 from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.module import mark_keep_in_fp32
+from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
 from megatron.core.utils import unwrap_model
 from megatron.temporal_data.features import materialize
 from megatron.temporal_data.patches import PatchPolicy, index_patches
@@ -134,6 +136,7 @@ class SharedProfile:
     context_parallel: int = 1
     context_communication: str | None = None
     context_fp32_replicated: bool = False
+    context_fp32_projections: bool = False
     pipeline_parallel: int = 1
     pipeline_capacity: int = 257
     sequence_parallel: bool = False
@@ -256,6 +259,10 @@ class SharedProfile:
             )
         ):
             raise ValueError("FP32 context embeddings require the bidirectional BF16 profile")
+        if type(self.context_fp32_projections) is not bool or (
+            self.context_fp32_projections and not self.context_fp32_replicated
+        ):
+            raise ValueError("FP32 context projections require FP32 context embeddings")
         if self.context_parallel == 2 and (
             self.profile != "lejepa_temporal"
             or self.tensor_parallel != 1
@@ -374,10 +381,13 @@ def build_shared_encoder(
         raise ValueError("unknown shared encoder profile")
     spec = get_bert_layer_with_transformer_engine_spec()
     causal = mode != "lejepa_temporal"
-    if config.tensor_model_parallel_size > 1:
+    fp32_projections = description.get("context_fp32_projections", False)
+    if config.tensor_model_parallel_size > 1 or fp32_projections:
         from megatron.core.models.jepa.parallel_te import with_fp32_tensor_reductions
 
-        spec = with_fp32_tensor_reductions(spec, reduce_input_gradient=causal)
+        spec = with_fp32_tensor_reductions(
+            spec, reduce_input_gradient=causal or fp32_projections, fp32_weights=fp32_projections
+        )
     if causal:
         attention = spec.submodules.self_attention
         spec = replace(
@@ -389,6 +399,10 @@ def build_shared_encoder(
                 ),
             ),
         )
+    if fp32_projections:
+        spec = TransformerBlockSubmodules(
+            layer_specs=[spec] * config.num_layers, layer_norm=FP32OutputLayerNorm
+        )
     features = description["features"]
     registry, normalizer = features["registry"], features["normalizer"]
     return TemporalPrefixEncoder(
@@ -397,6 +411,7 @@ def build_shared_encoder(
         causal=causal,
         batch_views=shape_batching,
         context_fp32_replicated=description.get("context_fp32_replicated", False),
+        context_fp32_projections=fp32_projections,
         slot_dim=features["slots"] * (4 + 2 * len(registry["flags"])),
         geometry_dim=2 * len(features["period_minutes"])
         + 4
@@ -638,6 +653,8 @@ class SharedTraining(Callback):
         }
         if p.context_fp32_replicated:
             description["context_fp32_replicated"] = True
+        if p.context_fp32_projections:
+            description["context_fp32_projections"] = True
         if p.modality == "temporal":
             ds = self.temporal
             description["features"] = {

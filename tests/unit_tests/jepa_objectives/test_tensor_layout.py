@@ -128,6 +128,7 @@ def _run(
     context_ranks=1,
     context_communication=None,
     context_fp32_replicated=False,
+    context_fp32_projections=False,
     readouts_only=False,
     packed_control=False,
 ):
@@ -154,6 +155,7 @@ def _run(
         description = {
             "profile": profile,
             "context_fp32_replicated": context_fp32_replicated,
+            "context_fp32_projections": context_fp32_projections,
             "patch_size": 8,
             "image_size": 24,
             "features": {
@@ -318,8 +320,24 @@ def test_weight_aligned_context_fp32_replicated(communication, tmp_path_dist_ckp
     )
 
 
+def test_weight_aligned_context_fp32_projections(tmp_path_dist_ckpt):
+    """Keep the dense and context projection gradients in the same FP32 precision."""
+    _compare_context(
+        tmp_path_dist_ckpt / "context-fp32-projections",
+        packed_control=False,
+        context_communication="a2a",
+        context_fp32_replicated=True,
+        context_fp32_projections=True,
+    )
+
+
 def _compare_context(
-    root, *, packed_control, context_communication=None, context_fp32_replicated=False
+    root,
+    *,
+    packed_control,
+    context_communication=None,
+    context_fp32_replicated=False,
+    context_fp32_projections=False,
 ):
     dense = _run(
         "lejepa_temporal",
@@ -330,6 +348,7 @@ def _compare_context(
         readouts_only=True,
         packed_control=packed_control,
         context_fp32_replicated=context_fp32_replicated,
+        context_fp32_projections=context_fp32_projections,
     )
     candidate = _run(
         "lejepa_temporal",
@@ -340,6 +359,7 @@ def _compare_context(
         context_ranks=2,
         context_communication=context_communication,
         context_fp32_replicated=context_fp32_replicated,
+        context_fp32_projections=context_fp32_projections,
         readouts_only=True,
     )
     assert candidate[3].keys() == dense[3].keys()
