@@ -1,0 +1,2 @@
+extends: ts_jepa_weather_bf16_candidate
+predictor_fp32: true

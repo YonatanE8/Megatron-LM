@@ -73,6 +73,8 @@ def main():
         ):
             raise ValueError("this benchmark measures one data-parallel group")
         identity = asdict(profile)
+        if weather and not profile.predictor_fp32:
+            del identity["predictor_fp32"]
         if not weather and not video_scaling:
             del identity["warmup_updates"], identity["decay_updates"]
         if not weather and not profile.image_fp32_reductions:
@@ -231,6 +233,8 @@ def main():
                 "single-forward readouts require one microbatch per data-parallel lane"
             )
         profile_state = asdict(profile)
+        if weather and not profile.predictor_fp32:
+            del profile_state["predictor_fp32"]
         if not weather and not video_scaling:
             del profile_state["warmup_updates"], profile_state["decay_updates"]
         if not weather and not profile.image_fp32_reductions:

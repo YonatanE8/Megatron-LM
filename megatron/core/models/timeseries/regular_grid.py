@@ -181,7 +181,7 @@ class RegularMaskPredictor(nn.Module):
         nn.init.trunc_normal_(self.mask, std=0.02)
 
     def forward(self, context, visible, masked):
-        x = self.context(context)
+        x = self.context(context.to(self.context.weight.dtype))
         x = x + self.positions[visible].to(x.dtype)
         query = self.mask + self.positions[masked].to(x.dtype)
         tokens = self.norm(
@@ -197,7 +197,16 @@ def _take(rows, indices):
 class RegularGridJEPA(MegatronModule):
     """Separate online/predictor and full-window or masked-only EMA target graphs."""
 
-    def __init__(self, config, *, pg_collection, teacher_policy, momentum=0.998, vectorized=True):
+    def __init__(
+        self,
+        config,
+        *,
+        pg_collection,
+        teacher_policy,
+        momentum=0.998,
+        vectorized=True,
+        predictor_fp32=False,
+    ):
         super().__init__(config)
         if pg_collection is None:
             raise ValueError("explicit process groups required")
@@ -219,6 +228,9 @@ class RegularGridJEPA(MegatronModule):
             raise ValueError("Weather sequence sharding requires a tensor parallel group")
         self.online = RegularGridEncoder(width, heads, depth, **layout)
         self.predictor = RegularMaskPredictor(width, width, heads, 1, **layout)
+        if predictor_fp32:
+            for parameter in self.predictor.float().parameters():
+                mark_keep_in_fp32(parameter)
         self.target_ema = (
             RegularGridEncoder(width, heads, depth, **layout).requires_grad_(False).eval()
         )

@@ -42,6 +42,7 @@ class WeatherProfile:
     precision: str
     prefix_limit: int | None = None
     vectorized: bool = True
+    predictor_fp32: bool = False
     tensor_parallel: int = 1
     sequence_parallel: bool = False
     distributed_optimizer: bool = False
@@ -76,6 +77,10 @@ class WeatherProfile:
             raise ValueError("Weather TP2 requires BF16 and an even head count")
         if self.tensor_parallel == 1 and (self.sequence_parallel or self.distributed_optimizer):
             raise ValueError("Weather sequence or optimizer sharding requires TP2")
+        if type(self.predictor_fp32) is not bool or (
+            self.predictor_fp32 and (self.precision != "bf16" or self.tensor_parallel != 1)
+        ):
+            raise ValueError("the FP32 predictor requires a dense BF16 Weather profile")
 
 
 class WeatherTraining(Callback):
@@ -134,6 +139,7 @@ class WeatherTraining(Callback):
             pg_collection=pg_collection,
             teacher_policy=self.profile.teacher,
             vectorized=self.profile.vectorized,
+            predictor_fp32=self.profile.predictor_fp32,
         )
 
     def on_data_init_start(self, context):

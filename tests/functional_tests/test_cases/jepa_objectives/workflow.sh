@@ -73,6 +73,13 @@ fit_video_pixels() {
     verify_video "$manifest" "$dest/pixels" "$dest/pixels.json" "$dest/pixels-oracle.json"
 }
 
+benchmark_configs() {
+    local stem="${1}_bf16"
+    if [[ "$1" == ts_jepa_weather ]]; then stem+=_fp32_predictor; fi
+    control_cfg="${MEGATRON_JEPA_BENCHMARK_CONTROL:-examples/jepa/configs/${stem}_control.yaml}"
+    candidate_cfg="${MEGATRON_JEPA_BENCHMARK_CANDIDATE:-examples/jepa/configs/${stem}_candidate.yaml}"
+}
+
 case "$case_name" in
     step_contract|step_overflow)
         program=tests/functional_tests/test_cases/jepa_objectives/step_contract.py
@@ -234,11 +241,10 @@ PY
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
         prepare "$profile" "$output/input"
         manifest="$output/input/manifest.json"
+        benchmark_configs "$profile"
         for variant in control candidate; do
-            cfg="examples/jepa/configs/${profile}_bf16_${variant}.yaml"
-            if [[ "$variant" == candidate ]]; then
-                cfg=${MEGATRON_JEPA_BENCHMARK_CANDIDATE:-$cfg}
-            fi
+            cfg=$control_cfg
+            if [[ "$variant" == candidate ]]; then cfg=$candidate_cfg; fi
             "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
                 --save "$output/$variant" --benchmark-output "$output/$variant.json" \
                 --collective-trace "$output/$variant-collectives"
@@ -248,8 +254,7 @@ PY
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
         prepare "$profile" "$output/input"
         manifest="$output/input/manifest.json"
-        control_cfg="examples/jepa/configs/${profile}_bf16_control.yaml"
-        candidate_cfg="${MEGATRON_JEPA_BENCHMARK_CANDIDATE:-examples/jepa/configs/${profile}_bf16_candidate.yaml}"
+        benchmark_configs "$profile"
         for variant in control candidate; do
             cfg=$control_cfg
             if [[ "$variant" == candidate ]]; then cfg=$candidate_cfg; fi

@@ -14,6 +14,8 @@ The video `*_bf16_patches_candidate.yaml` presets prepare the same crops and ret
 
 The matched UCI candidate prepares normalized features once for the union of the tokens retained across views. Each view keeps its original token IDs, and bidirectional views recompute preceding-observation gaps within their own retained history.
 
+The Weather benchmark uses `ts_jepa_weather_bf16_fp32_predictor_control.yaml` and `ts_jepa_weather_bf16_fp32_predictor_candidate.yaml`. Both keep the predictor in FP32 and the encoder in BF16. This preserves the vectorized candidate's throughput while keeping every reconstructed training tensor below the 1% limit. Choose a matched control and candidate with `MEGATRON_JEPA_BENCHMARK_CONTROL` and `MEGATRON_JEPA_BENCHMARK_CANDIDATE` when comparing other precision settings.
+
 The `*_bf16_cache_candidate.yaml` UCI presets retain up to 256 as-of public prefixes per reader. Every draw still selects its own views and computes view-specific history gaps. Supervision continues through the ordinary target reader.
 
 The `*_bf16_forward_candidate.yaml` presets derive the same compact loss gradients from the live forward when each dense data lane has one microbatch. A same-attempt retry reuses that derivative and its single BatchNorm update. Use the control or cache preset for layouts with multiple microbatches.
