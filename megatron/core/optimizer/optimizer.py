@@ -1503,20 +1503,21 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             inner['state']['common_step'] = step
         if self.config.pipeline_local_checkpoint:
             pipeline = parallel_state.get_pipeline_model_parallel_group()
+            tensor = parallel_state.get_tensor_model_parallel_group()
             replicas = parallel_state.get_data_parallel_group(with_context_parallel=True)
 
             def stage(name, value):
                 return ShardedObject(
                     f'optimizer.pipeline.stage_{pipeline.rank()}.{name}',
                     value,
-                    (1,),
-                    (0,),
+                    (tensor.size(),),
+                    (tensor.rank(),),
                     replica_id=replicas.rank(),
                 )
 
-            # The set of groups, their private step clocks and the empty master
-            # groups can differ across stages. Keep tensor keys layout-independent,
-            # and restore only the local stage's metadata around its tensors.
+            # The set of groups, private clocks and empty master groups can differ
+            # across stages and tensor lanes. Keep model-space tensor keys stable
+            # and restore each lane's metadata around its own tensors.
             inner['param_groups'] = stage('param_groups', groups)
             local_state = inner['state']
             inner['state'] = (
