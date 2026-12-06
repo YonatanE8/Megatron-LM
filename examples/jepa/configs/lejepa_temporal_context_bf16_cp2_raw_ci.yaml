@@ -1,0 +1,26 @@
+version: 2
+seed: 17
+precision: bf16
+profile: lejepa_temporal
+layers: 2
+width: 64
+heads: 4
+projection_hidden: 64
+projection_width: 16
+epochs: 4
+global_batch: 8
+micro_batch: 1
+lr: 0.0003
+decay: 0.01
+prefix_limit: 16
+num_projections: 32
+context_parallel: 2
+context_communication: all_gather
+context_fp32_replicated: true
+context_fp32_projections: true
+context_fp32_attention: true
+context_fp32_slots: true
+terms:
+  - {name: agreement, kind: global_center_mse, version: 1, input: projected_views, weight: 0.98}
+  - {name: gaussian, kind: sigreg_n, version: 1, input: projected_views, weight: 0.02, min_support: 2}
+  - {name: forecast_power, kind: raw_mse, version: 1, input: prefix_readout, weight: 0.5, head: power_5m, target: raw_power_5m}
