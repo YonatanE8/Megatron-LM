@@ -831,6 +831,10 @@ class SharedTraining(Callback):
                 copy_ema_state(self.model.online, self.model.forecast_ema, 0.99)
             if self.local_bn and self._pending_bn is not None:
                 self._save_bn_lanes()
+        if self.context_group is not None and self.model.projector is not None:
+            # Only the context owner finalizes the coupled projector statistics.
+            for buffer in self.model.projector.buffers():
+                dist.broadcast(buffer, group_src=0, group=self.context_group)
         self._pending_bn = None
         if self.benchmark is not None:
             self.benchmark.record(context, context.train_state.iteration, self._work, self._trace)
