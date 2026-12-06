@@ -85,7 +85,10 @@ class TemporalPatchEmbedding(nn.Module):
         channel = self.channel(view.channel)
         values = values + (channel.to(dtype) if self.fp32_replicated else channel)
         modality = self.modality(view.modality)
-        return self.norm(values + (modality.to(dtype) if self.fp32_replicated else modality))
+        if self.fp32_replicated:
+            # CUDA LayerNorm requires the activation dtype to match its affine parameters.
+            return self.norm((values + modality.to(dtype)).float()).to(dtype)
+        return self.norm(values + modality)
 
 
 class TemporalEncoder(MegatronModule):
