@@ -72,6 +72,7 @@ def main():
             "distributed_stats",
             "vectorized",
             "reuse_media_source",
+            "prefetch_video_views",
             "reuse_temporal_features",
             "cache_temporal_prefixes",
             "reuse_single_forward",
@@ -206,6 +207,8 @@ def main():
             del profile_state["context_fp32_replicated"]
         if not weather and not profile.reuse_media_source:
             del profile_state["reuse_media_source"]
+        if not weather and not profile.prefetch_video_views:
+            del profile_state["prefetch_video_views"]
         if not weather and profile.view_threads == 0:
             del profile_state["view_threads"]
         if weather and profile.tensor_parallel == 1:
@@ -276,6 +279,8 @@ def main():
         )
 
     finally:
+        if not weather and runner.prefetch_pool is not None:
+            runner.prefetch_pool.shutdown(cancel_futures=True)
         if runner.reader_pool is not None:
             runner.reader_pool.close()
         if not weather and runner.transform_pool is not None:

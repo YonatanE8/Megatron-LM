@@ -1,0 +1,2 @@
+extends: levjepa_video_v2_bf16_input_candidate
+prefetch_video_views: true

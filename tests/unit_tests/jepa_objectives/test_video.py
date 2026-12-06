@@ -1,12 +1,16 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""X11: version-specific token counts, causal edges and gradient isolation."""
+"""Version-specific video views, causal edges and ordered input preparation."""
 
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
+from examples.jepa import shared_training
+from examples.jepa.config import read_profile
 from examples.jepa.video_views import retained_patches, video_views
 from megatron.core.models.jepa.multiview import PublicView, SampleKey, ViewKey, ViewRole
 from megatron.core.models.vision.jepa_video import JepaVideoEncoder, video_mask
@@ -111,3 +115,59 @@ def test_reuse_source_pixel_parity(profile):
     ):
         assert (a.key, a.token_ids, a.coordinates) == (b.key, b.token_ids, b.coordinates)
         torch.testing.assert_close(a.payload, b.payload, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("profile", ("v1", "v2"))
+def test_prefetch_preserves_attempt_order_and_view_payloads(profile, tmp_path, monkeypatch):
+    class Clips:
+        version = "fixed"
+
+        def __len__(self):
+            return 5
+
+        def __getitem__(self, index):
+            frames = np.random.default_rng(index).integers(0, 256, (4, 20, 24, 3), dtype=np.uint8)
+            return ("clip", index), frames, tuple(range(4))
+
+    monkeypatch.setattr(shared_training, "ClipDataset", lambda *args, **kwargs: Clips())
+    configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
+    options = read_profile(configs / f"levjepa_video_{profile}_bf16_prefetch_candidate.yaml")
+    options.update(
+        epochs=3,
+        updates=None,
+        micro_batch=2,
+        global_batch=4,
+        frames=4,
+        stride=1,
+        patch_size=8,
+        global_size=16,
+        local_size=8,
+    )
+    config = shared_training.SharedProfile(**options)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}")
+    reference = shared_training.SharedTraining(
+        manifest, replace(config, prefetch_video_views=False, view_threads=0)
+    )
+    candidate = shared_training.SharedTraining(manifest, config)
+    try:
+        for runner in (reference, candidate):
+            runner.group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+            runner.device = torch.device("cpu")
+        for attempt in (0, 1, 3, 4, 5):
+            epoch, local = reference._training_schedule(attempt)
+            expected = reference._training_batches(attempt, epoch, local, 2, reference.device)
+            actual = candidate._prefetched_training_batches(attempt, epoch, local, 2)
+            for a, b in zip(actual, expected, strict=True):
+                assert (a.samples, a.queries) == (b.samples, b.queries)
+                for x, y in zip(a.views, b.views, strict=True):
+                    assert (x.key, x.token_ids, x.coordinates) == (
+                        y.key,
+                        y.token_ids,
+                        y.coordinates,
+                    )
+                    torch.testing.assert_close(x.payload, y.payload, atol=0, rtol=0)
+        assert candidate._pending_views is None
+    finally:
+        candidate.prefetch_pool.shutdown(cancel_futures=True)
+        candidate.transform_pool.shutdown(cancel_futures=True)

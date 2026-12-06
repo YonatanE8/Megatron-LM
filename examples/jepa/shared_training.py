@@ -125,6 +125,7 @@ class SharedProfile:
     prefix_limit: int | None = None
     shape_batching: bool = False
     reuse_media_source: bool = False
+    prefetch_video_views: bool = False
     reuse_temporal_features: bool = False
     cache_temporal_prefixes: bool = False
     reuse_single_forward: bool = False
@@ -192,6 +193,15 @@ class SharedProfile:
             self.reuse_media_source and self.modality == "temporal"
         ):
             raise ValueError("media source reuse requires an image or video profile")
+        if type(self.prefetch_video_views) is not bool or (
+            self.prefetch_video_views
+            and (
+                self.modality != "video"
+                or (self.tensor_parallel, self.pipeline_parallel, self.context_parallel)
+                != (1, 1, 1)
+            )
+        ):
+            raise ValueError("view prefetch requires a dense video profile")
         if type(self.reuse_temporal_features) is not bool or (
             self.reuse_temporal_features and self.modality != "temporal"
         ):
@@ -418,6 +428,10 @@ class SharedTraining(Callback):
         self.transform_pool = (
             ThreadPoolExecutor(max_workers=profile.view_threads) if profile.view_threads else None
         )
+        self.prefetch_pool = (
+            ThreadPoolExecutor(max_workers=1) if profile.prefetch_video_views else None
+        )
+        self._pending_views = None
         self.failures = 0
         p = profile
         if p.modality == "image":
@@ -1257,9 +1271,8 @@ class SharedTraining(Callback):
             supports.append(supported & (weight > 0))
         return total, reports, any(bool(s) for s in supports)
 
-    def next_train_iterator(self, attempt, _):
-        p, model = self.profile, self.model
-        accepted = int(model.accepted_updates)
+    def _training_schedule(self, attempt):
+        p = self.profile
         epoch, within = divmod(attempt, self.epoch_attempts)
         rng = torch.Generator().manual_seed(
             p.seed + (epoch if p.epochs or p.prefix_limit else attempt)
@@ -1269,25 +1282,77 @@ class SharedTraining(Callback):
             ids = order[within * p.global_batch : (within + 1) * p.global_batch]
         else:
             ids = torch.randint(self.size, (p.global_batch,), generator=rng).tolist()
-        local = list(enumerate(ids))[self.group.rank() :: self.group.size()]
+        return epoch, list(enumerate(ids))[self.group.rank() :: self.group.size()]
+
+    def _training_batches(self, attempt, epoch, local, micro, device):
+        p = self.profile
+        return [
+            self._microbatch(
+                "train",
+                [
+                    (i, position)
+                    for position, i in local[m * p.micro_batch : (m + 1) * p.micro_batch]
+                ],
+                epoch,
+                attempt * p.global_batch,
+                device=device,
+            )
+            for m in range(micro)
+        ]
+
+    def _prefetched_training_batches(self, attempt, epoch, local, micro):
+        if self._pending_views is None:
+            batches = self._training_batches(attempt, epoch, local, micro, "cpu")
+        else:
+            pending_attempt, pending = self._pending_views
+            self._pending_views = None
+            if pending_attempt != attempt:
+                pending.cancel()
+                pending = self.prefetch_pool.submit(
+                    self._training_batches, attempt, epoch, local, micro, "cpu"
+                )
+            batches = pending.result()
+        batches = [
+            replace(
+                batch,
+                views=tuple(
+                    replace(view, payload=view.payload.to(self.device)) for view in batch.views
+                ),
+            )
+            for batch in batches
+        ]
+        limit = self.attempts
+        if self.benchmark is not None:
+            limit = self.benchmark.warmup + self.benchmark.measured
+        next_attempt = attempt + 1
+        if next_attempt < limit:
+            next_epoch, next_local = self._training_schedule(next_attempt)
+            # Only the public crop and mask work runs ahead, entirely on the host.
+            pending = self.prefetch_pool.submit(
+                self._training_batches, next_attempt, next_epoch, next_local, micro, "cpu"
+            )
+            self._pending_views = next_attempt, pending
+        return batches
+
+    def next_train_iterator(self, attempt, _):
+        p, model = self.profile, self.model
+        accepted = int(model.accepted_updates)
+        epoch, local = self._training_schedule(attempt)
         micro = p.global_batch // (self.group.size() * p.micro_batch)
 
         def read():
             if not self.reader_owner:
                 return None, None
-            batches = [
-                self._microbatch(
-                    "train",
-                    [
-                        (i, position)
-                        for position, i in local[m * p.micro_batch : (m + 1) * p.micro_batch]
-                    ],
+            if self.prefetch_pool is not None:
+                batches = self._prefetched_training_batches(attempt, epoch, local, micro)
+            else:
+                batches = self._training_batches(
+                    attempt,
                     epoch,
-                    attempt * p.global_batch,
-                    device="cpu" if self.reader_group is not None else self.device,
+                    local,
+                    micro,
+                    "cpu" if self.reader_group is not None else self.device,
                 )
-                for m in range(micro)
-            ]
             if self.pipeline_group is not None:
                 for batch in batches:
                     model.validate_batch(batch)
