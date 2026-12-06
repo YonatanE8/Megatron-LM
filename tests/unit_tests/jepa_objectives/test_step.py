@@ -90,7 +90,13 @@ def test_conditional_adamw_with_empty_local_head_group():
         )
         expected = nn.Parameter(head.detach().clone())
         oracle = torch.optim.AdamW([expected], lr=0.01, weight_decay=0.01)
+        moments = ("exp_avg", "exp_avg_sq")
+        zeros = torch.zeros_like(head)
         for attempt, active in enumerate((False, True, False, True)):
+            previous_weight = head.detach().clone()
+            previous_moments = {
+                key: optimizer.state.get(head, {}).get(key, zeros).clone() for key in moments
+            }
             clock.active = {"power"} if active else set()
             common.grad = torch.ones_like(common)
             head.grad = torch.full_like(head, attempt + 1)
@@ -101,15 +107,16 @@ def test_conditional_adamw_with_empty_local_head_group():
             assert all(group["step"] == attempt + 1 for group in optimizer.param_groups)
             assert int(head_updates) == (attempt + 1) // 2
             torch.testing.assert_close(head, expected, atol=1e-7, rtol=1e-6)
-            if owns_head and attempt:
-                for state in ("exp_avg", "exp_avg_sq"):
-                    torch.testing.assert_close(
-                        optimizer.state[head][state],
-                        oracle.state[expected][state],
-                        atol=1e-7,
-                        rtol=1e-6,
-                    )
-            else:
+            if not owns_head:
                 assert head not in optimizer.state
+                continue
+            if not active:
+                torch.testing.assert_close(head, previous_weight, atol=0, rtol=0)
+            for key in moments:
+                actual = optimizer.state.get(head, {}).get(key, zeros)
+                reference = oracle.state.get(expected, {}).get(key, zeros)
+                torch.testing.assert_close(actual, reference, atol=1e-7, rtol=1e-6)
+                if not active:
+                    torch.testing.assert_close(actual, previous_moments[key], atol=0, rtol=0)
     finally:
         Utils.destroy_model_parallel()
