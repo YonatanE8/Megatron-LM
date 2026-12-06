@@ -89,7 +89,8 @@ def test_conditional_adamw_with_empty_local_head_group():
             optimizer, ("power",), head_updates, shared_updates=shared_updates
         )
         expected = nn.Parameter(head.detach().clone())
-        oracle = torch.optim.AdamW([expected], lr=0.01, weight_decay=0.01)
+        # Give the same optimizer kernel only the head updates it ought to see.
+        oracle = FusedAdam([expected], lr=0.01, weight_decay=0.01, adam_w_mode=True)
         moments = ("exp_avg", "exp_avg_sq")
         zeros = torch.zeros_like(head)
         for attempt, active in enumerate((False, True, False, True)):
@@ -100,13 +101,14 @@ def test_conditional_adamw_with_empty_local_head_group():
             clock.active = {"power"} if active else set()
             common.grad = torch.ones_like(common)
             head.grad = torch.full_like(head, attempt + 1)
-            expected.grad = head.grad.clone() if active and owns_head else None
+            if active and owns_head:
+                expected.grad = head.grad.clone()
+                oracle.step()
             optimizer.step()
-            oracle.step()
             shared_updates.add_(1)
             assert all(group["step"] == attempt + 1 for group in optimizer.param_groups)
             assert int(head_updates) == (attempt + 1) // 2
-            torch.testing.assert_close(head, expected, atol=1e-7, rtol=1e-6)
+            torch.testing.assert_close(head, expected, atol=0, rtol=0)
             if not owns_head:
                 assert head not in optimizer.state
                 continue
@@ -115,7 +117,7 @@ def test_conditional_adamw_with_empty_local_head_group():
             for key in moments:
                 actual = optimizer.state.get(head, {}).get(key, zeros)
                 reference = oracle.state.get(expected, {}).get(key, zeros)
-                torch.testing.assert_close(actual, reference, atol=1e-7, rtol=1e-6)
+                torch.testing.assert_close(actual, reference, atol=0, rtol=0)
                 if not active:
                     torch.testing.assert_close(actual, previous_moments[key], atol=0, rtol=0)
     finally:
