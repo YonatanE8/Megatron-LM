@@ -193,6 +193,10 @@ def _run(
                 description, config, groups, shape_batching=packed_control
             ).to(device=device)
             model = Float16Module(config, model).module
+            if image_fp32_affines:
+                # The projected-only image recipe freezes the readout-wide shift
+                # that the projector's BatchNorm cancels.
+                model.block.final_layernorm.bias.requires_grad_(False)
             model.projector = nn.Sequential(
                 nn.Linear(
                     64,
