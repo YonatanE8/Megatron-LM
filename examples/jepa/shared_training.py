@@ -379,9 +379,12 @@ class SharedProfile:
             raise ValueError("only a frozen latent encoder requires an encoder digest")
         if type(self.video_fp32_backbone) is not bool or (
             self.video_fp32_backbone
-            and (self.profile != "levjepa_video_v1" or self.precision != "bf16")
+            and (
+                self.profile not in ("levjepa_video_v1", "levjepa_video_v2")
+                or self.precision != "bf16"
+            )
         ):
-            raise ValueError("FP32 video backbone requires a BF16 v1 profile")
+            raise ValueError("FP32 video backbone requires a BF16 v1 or v2 profile")
         if self.modality != "temporal" and (
             self.global_size % self.patch_size or self.local_size % self.patch_size
         ):
@@ -490,8 +493,10 @@ def build_shared_encoder(
     spec = get_bert_layer_with_transformer_engine_spec()
     causal = mode != "lejepa_temporal"
     tensor_fp32 = description.get("temporal_fp32_affines", False)
-    if tensor_fp32 and causal and (
-        config.qk_layernorm or config.qk_l2_norm or config.attention_output_gate
+    if (
+        tensor_fp32
+        and causal
+        and (config.qk_layernorm or config.qk_l2_norm or config.attention_output_gate)
     ):
         raise ValueError("the causal precision control requires ordinary query and key projections")
     fp32_projections = tensor_fp32 or description.get("context_fp32_projections", False)
@@ -874,9 +879,12 @@ class SharedTraining(Callback):
             # The affine bias shifts every readout by the same vector. Projector BN
             # removes the shift, so its exact gradient under the shared loss is zero.
             norm = (
-                learner.online.norm if p.video_fp32_backbone else learner.online.block.final_layernorm
+                learner.online.norm
+                if p.video_fp32_backbone
+                else learner.online.block.final_layernorm
             )
-            norm.bias.requires_grad_(False)
+            if hasattr(norm, "bias") and norm.bias is not None:
+                norm.bias.requires_grad_(False)
         if self.owns_teacher:
             learner.forecast_ema = online().float().requires_grad_(False).eval()
             for tensor in (*learner.forecast_ema.parameters(), *learner.forecast_ema.buffers()):

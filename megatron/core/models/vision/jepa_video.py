@@ -201,8 +201,6 @@ class JepaVideoEncoder(MegatronModule):
         width, heads = config.hidden_size, config.num_attention_heads
         if profile not in ("v1", "v2") or type(patch_size) is not int or patch_size < 1:
             raise ValueError("video requires a supported profile and positive patch size")
-        if fp32_backbone and profile != "v1":
-            raise ValueError("FP32 video backbone requires v1")
         divisor = 8 if profile == "v2" else 2
         if (
             width % heads

@@ -42,11 +42,11 @@ def _init_linear(module):
 class RegularParallelAttention(nn.Module):
     """Run a bidirectional attention block over local heads."""
 
-    def __init__(self, width, heads, projection, group):
+    def __init__(self, width, heads, projection, group, *, zero_key_bias=False):
         super().__init__()
         self.heads = heads // group.size()
         self.head_dim = width // heads
-        self.qkv = projection(width, 3 * width, parts=3)
+        self.qkv = projection(width, 3 * width, parts=3, zero_key_bias=zero_key_bias)
         self.out_proj = projection(width, width, row=True)
 
     def forward(self, inputs, mask):
@@ -62,10 +62,12 @@ class RegularParallelAttention(nn.Module):
 class RegularParallelBlock(nn.Module):
     """Use the dense Weather residual, normalization and MLP order."""
 
-    def __init__(self, width, heads, group, sequence):
+    def __init__(self, width, heads, group, sequence, *, zero_key_bias=False):
         super().__init__()
         projection = partial(BatchFirstParallelLinear, bias=True, group=group, sequence=sequence)
-        self.self_attn = RegularParallelAttention(width, heads, projection, group)
+        self.self_attn = RegularParallelAttention(
+            width, heads, projection, group, zero_key_bias=zero_key_bias
+        )
         self.linear1 = projection(width, 4 * width)
         self.linear2 = projection(4 * width, width, row=True)
         self.norm1, self.norm2 = nn.LayerNorm(width), nn.LayerNorm(width)
@@ -78,9 +80,9 @@ class RegularParallelBlock(nn.Module):
         return tokens + self.linear2(F.gelu(self.linear1(self.norm2(tokens))))
 
 
-def _block(width, heads, group, sequence):
+def _block(width, heads, group, sequence, *, zero_key_bias=False):
     if group is not None:
-        return RegularParallelBlock(width, heads, group, sequence)
+        return RegularParallelBlock(width, heads, group, sequence, zero_key_bias=zero_key_bias)
     return nn.TransformerEncoderLayer(
         width,
         heads,
@@ -137,13 +139,20 @@ class RegularPatchTokenizer(nn.Module):
 class RegularGridEncoder(nn.Module):
     """Regular-grid encoder with a fixed absolute position table."""
 
-    def __init__(self, width, heads, depth, patches=10, *, group=None, sequence=False):
+    def __init__(
+        self, width, heads, depth, patches=10, *, group=None, sequence=False, zero_key_bias=False
+    ):
         super().__init__()
         self.tokenizer = RegularPatchTokenizer(width)
         self.register_buffer("positions", _positions(patches, width))
         mark_keep_in_fp32(self.positions)
         self.group, self.sequence = group, sequence
-        self.layers = nn.Sequential(*(_block(width, heads, group, sequence) for _ in range(depth)))
+        self.layers = nn.Sequential(
+            *(
+                _block(width, heads, group, sequence, zero_key_bias=zero_key_bias)
+                for _ in range(depth)
+            )
+        )
         self.norm = nn.LayerNorm(width)
         self.apply(_init_linear)
 
@@ -166,7 +175,16 @@ class RegularMaskPredictor(nn.Module):
     """Coded visible patches followed by learned mask tokens at public positions."""
 
     def __init__(
-        self, encoder_width, width, heads, depth, patches=10, *, group=None, sequence=False
+        self,
+        encoder_width,
+        width,
+        heads,
+        depth,
+        patches=10,
+        *,
+        group=None,
+        sequence=False,
+        zero_key_bias=False,
     ):
         super().__init__()
         self.context = nn.Linear(encoder_width, width)
@@ -174,7 +192,12 @@ class RegularMaskPredictor(nn.Module):
         self.register_buffer("positions", _positions(patches, width))
         mark_keep_in_fp32(self.positions)
         self.group, self.sequence = group, sequence
-        self.layers = nn.Sequential(*(_block(width, heads, group, sequence) for _ in range(depth)))
+        self.layers = nn.Sequential(
+            *(
+                _block(width, heads, group, sequence, zero_key_bias=zero_key_bias)
+                for _ in range(depth)
+            )
+        )
         self.norm = nn.LayerNorm(width)
         self.output = nn.Linear(width, encoder_width)
         self.apply(_init_linear)
@@ -206,6 +229,7 @@ class RegularGridJEPA(MegatronModule):
         momentum=0.998,
         vectorized=True,
         predictor_fp32=False,
+        layout_fp32=False,
     ):
         super().__init__(config)
         if pg_collection is None:
@@ -217,18 +241,23 @@ class RegularGridJEPA(MegatronModule):
         self.momentum = momentum
         self.vectorized = vectorized
         width, heads, depth = config.hidden_size, config.num_attention_heads, config.num_layers
-        self.tensor_group = (
-            pg_collection.tp if getattr(config, "tensor_model_parallel_size", 1) > 1 else None
-        )
+        tp_size = getattr(config, "tensor_model_parallel_size", 1)
+        # Use identical attention operators on the control and on the tensor lanes.
+        self.tensor_group = pg_collection.tp if tp_size > 1 or layout_fp32 else None
         layout = {
             "group": self.tensor_group,
             "sequence": getattr(config, "sequence_parallel", False),
+            # A constant key offset cancels for these absolute-position attention blocks.
+            "zero_key_bias": layout_fp32,
         }
         if layout["sequence"] and self.tensor_group is None:
             raise ValueError("Weather sequence sharding requires a tensor parallel group")
         self.online = RegularGridEncoder(width, heads, depth, **layout)
         self.predictor = RegularMaskPredictor(width, width, heads, 1, **layout)
-        if predictor_fp32:
+        if layout_fp32:
+            for parameter in self.online.parameters():
+                mark_keep_in_fp32(parameter)
+        if predictor_fp32 or layout_fp32:
             for parameter in self.predictor.float().parameters():
                 mark_keep_in_fp32(parameter)
         self.target_ema = (

@@ -130,6 +130,7 @@ def _run(
     image_fp32_affines=False,
     video_fp32_backbone=False,
     temporal_fp32_affines=False,
+    weather_fp32_layout=False,
     context_ranks=1,
     context_communication=None,
     context_fp32_replicated=False,
@@ -185,7 +186,12 @@ def _run(
         context = groups.cp if context_ranks > 1 else None
         weather = profile == "ts_jepa_weather"
         if weather:
-            model = RegularGridJEPA(config, pg_collection=groups, teacher_policy="full_window")
+            model = RegularGridJEPA(
+                config,
+                pg_collection=groups,
+                teacher_policy="full_window",
+                layout_fp32=weather_fp32_layout,
+            )
             Float16Module(config, model.to(device))
             model.initialize_from_online()
         else:
@@ -216,7 +222,7 @@ def _run(
                 model.forecast = FixedQueryForecastHead(64, (3, 2, 2)).to(
                     device=device, dtype=torch.bfloat16
                 )
-            elif profile.endswith("temporal"):
+            elif profile in ("lejepa_temporal", "levjepa_temporal", "shared_temporal_forecast"):
                 model.forecast = OriginForecastHead(
                     64, channels=(0,), embedding_width=4, horizon_unit=1, output_shape=(1,)
                 ).to(device=device, dtype=torch.bfloat16)
@@ -231,6 +237,9 @@ def _run(
             dist_checkpointing.save(shards, str(initial))
         else:
             model.load_state_dict(dist_checkpointing.load(shards, str(initial)), strict=True)
+        # Checkpoint save/load can expand QKV factories in place. Rebuild the
+        # live templates before attaching gradients to their logical shards.
+        shards = model.sharded_state_dict(metadata=metadata)
 
         representations, projected, loss = (
             _measure_weather(model, device)
@@ -316,7 +325,21 @@ def test_weight_aligned_video_v1_fp32_backbone(tmp_path_dist_ckpt):
     )
 
 
-@pytest.mark.parametrize("profile", ("lejepa_temporal", "levjepa_temporal"))
+def test_weight_aligned_video_v2_fp32_backbone(tmp_path_dist_ckpt):
+    _compare_tensor_layouts(
+        "levjepa_video_v2", tmp_path_dist_ckpt / "video-v2-fp32-backbone", video_fp32_backbone=True
+    )
+
+
+def test_weight_aligned_weather_fp32_layout(tmp_path_dist_ckpt):
+    _compare_tensor_layouts(
+        "ts_jepa_weather", tmp_path_dist_ckpt / "weather-fp32-layout", weather_fp32_layout=True
+    )
+
+
+@pytest.mark.parametrize(
+    "profile", ("lejepa_temporal", "levjepa_temporal", "shared_temporal_forecast")
+)
 def test_weight_aligned_temporal_fp32_affines(profile, tmp_path_dist_ckpt):
     _compare_tensor_layouts(profile, tmp_path_dist_ckpt / profile, temporal_fp32_affines=True)
 

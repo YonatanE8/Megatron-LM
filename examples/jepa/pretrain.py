@@ -75,6 +75,8 @@ def main():
         identity = asdict(profile)
         if weather and not profile.predictor_fp32:
             del identity["predictor_fp32"]
+        if weather and not profile.layout_fp32:
+            del identity["layout_fp32"]
         if not weather and not video_scaling:
             del identity["warmup_updates"], identity["decay_updates"]
         if not weather and not profile.image_fp32_reductions:
@@ -123,7 +125,10 @@ def main():
     pipelined = not weather and profile.pipeline_parallel == 2
     context_parallel = not weather and profile.context_parallel == 2
     local_optimizer_metadata = pipelined or (
-        not weather and profile.context_fp32_affines and bool(runner.program.heads)
+        not weather
+        and (profile.context_fp32_affines or profile.temporal_fp32_affines)
+        and not profile.distributed_optimizer
+        and bool(runner.program.heads)
     )
     if pipelined:
         sequence = profile.pipeline_capacity * len(runner.roles)
@@ -248,6 +253,8 @@ def main():
         profile_state = asdict(profile)
         if weather and not profile.predictor_fp32:
             del profile_state["predictor_fp32"]
+        if weather and not profile.layout_fp32:
+            del profile_state["layout_fp32"]
         if not weather and not video_scaling:
             del profile_state["warmup_updates"], profile_state["decay_updates"]
         if not weather and not profile.image_fp32_reductions:

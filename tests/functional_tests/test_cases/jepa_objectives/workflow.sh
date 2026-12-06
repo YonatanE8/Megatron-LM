@@ -198,13 +198,12 @@ PY
             lejepa_image) test=test_weight_aligned_image_fp32_affines;;
             levjepa_video_v1) test=test_weight_aligned_video_v1_fp32_backbone;;
             lejepa_temporal|levjepa_temporal) test="test_weight_aligned_temporal_fp32_affines[$profile]";;
-            levjepa_video_v2|ts_jepa_weather) test="test_weight_aligned_tensor_layouts[$profile]";;
-            shared_temporal_forecast) suffix=_raw; test=;;
+            levjepa_video_v2) test=test_weight_aligned_video_v2_fp32_backbone;;
+            ts_jepa_weather) test=test_weight_aligned_weather_fp32_layout;;
+            shared_temporal_forecast) suffix=_raw; test="test_weight_aligned_temporal_fp32_affines[$profile]";;
             *) echo "no TP2 qualification preset for $profile" >&2; exit 2;;
         esac
-        if [[ -n "$test" ]]; then
-            "${four[@]}" -m pytest -q -o addopts='' "$layouts::$test"
-        fi
+        "${four[@]}" -m pytest -q -o addopts='' "$layouts::$test"
         prepare "$profile" "$output/input"
         manifest="$output/input/manifest.json"
         python - "$profile" "$suffix" "$output" <<'PY'
@@ -219,10 +218,12 @@ profile, suffix, output = sys.argv[1:]
 candidate = read_profile(f"examples/jepa/configs/{profile}_tp2_sp{suffix}_ci.yaml")
 if profile == "lejepa_image":
     candidate.update(image_fp32_reductions=True, image_fp32_affines=True)
-elif profile == "levjepa_video_v1":
+elif profile in ("levjepa_video_v1", "levjepa_video_v2"):
     candidate["video_fp32_backbone"] = True
-elif profile in ("lejepa_temporal", "levjepa_temporal"):
+elif profile in ("lejepa_temporal", "levjepa_temporal", "shared_temporal_forecast"):
     candidate["temporal_fp32_affines"] = True
+elif profile == "ts_jepa_weather":
+    candidate["layout_fp32"] = True
 variants = {
     "dense": dict(candidate, tensor_parallel=1, sequence_parallel=False),
     "tp2": dict(candidate, sequence_parallel=False),

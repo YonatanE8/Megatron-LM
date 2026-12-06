@@ -33,6 +33,7 @@ class BatchFirstParallelLinear(nn.Linear):
         row=False,
         parts=1,
         accumulate_fp32=False,
+        zero_key_bias=False,
     ):
         ranks = group.size()
         if (row and (input_width % ranks or parts != 1)) or (
@@ -46,6 +47,9 @@ class BatchFirstParallelLinear(nn.Linear):
         )
         self.group, self.sequence, self.row, self.parts = group, sequence, row, parts
         self.accumulate_fp32 = accumulate_fp32
+        if zero_key_bias and (parts != 3 or not bias):
+            raise ValueError("zero key bias requires a biased QKV projection")
+        self.zero_key_bias = zero_key_bias
         self.source_fan_in = input_width
         set_tensor_model_parallel_attributes(self.weight, True, int(row), parts)
         if self.bias is not None:
@@ -74,6 +78,9 @@ class BatchFirstParallelLinear(nn.Linear):
     def forward(self, inputs):
         dtype = inputs.dtype
         weight, bias = self.weight, self.bias
+        if self.zero_key_bias:
+            query, key, value = bias.chunk(3)
+            bias = torch.cat((query, torch.zeros_like(key), value))
         if self.accumulate_fp32 and dtype == torch.bfloat16:
             # Round only the complete row output and complete input gradient.
             inputs = inputs.float()

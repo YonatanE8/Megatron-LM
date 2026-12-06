@@ -43,6 +43,7 @@ class WeatherProfile:
     prefix_limit: int | None = None
     vectorized: bool = True
     predictor_fp32: bool = False
+    layout_fp32: bool = False
     tensor_parallel: int = 1
     sequence_parallel: bool = False
     distributed_optimizer: bool = False
@@ -81,6 +82,8 @@ class WeatherProfile:
             self.predictor_fp32 and (self.precision != "bf16" or self.tensor_parallel != 1)
         ):
             raise ValueError("the FP32 predictor requires a dense BF16 Weather profile")
+        if type(self.layout_fp32) is not bool or (self.layout_fp32 and self.precision != "bf16"):
+            raise ValueError("the FP32 layout control requires a BF16 Weather launch")
 
 
 class WeatherTraining(Callback):
@@ -140,6 +143,7 @@ class WeatherTraining(Callback):
             teacher_policy=self.profile.teacher,
             vectorized=self.profile.vectorized,
             predictor_fp32=self.profile.predictor_fp32,
+            layout_fp32=self.profile.layout_fp32,
         )
 
     def on_data_init_start(self, context):
