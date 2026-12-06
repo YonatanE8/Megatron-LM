@@ -27,14 +27,22 @@ def _unique_mapping(loader, node):
 _StrictLoader.add_constructor("tag:yaml.org,2002:map", _unique_mapping)
 
 
+def _read_yaml(path):
+    with path.open(encoding="utf-8") as stream:
+        loader = _StrictLoader(stream)
+        try:
+            return loader.get_single_data()
+        finally:
+            loader.dispose()
+
+
 def load_objectives(path, *, profiles, factories):
     """Resolve an application-supplied preset and compile explicit term overrides.
 
     Profiles map names to (objective defaults, adapter capabilities). The explicit
     terms list replaces the preset's entire list.
     """
-    with path.open(encoding="utf-8") as stream:
-        spec = yaml.load(stream, Loader=_StrictLoader)
+    spec = _read_yaml(path)
     if not isinstance(spec, Mapping):
         raise ValueError("objective file must be a mapping")
     parent = spec.get("extends", spec.get("profile"))
@@ -54,8 +62,7 @@ def read_profile(path):
     from pathlib import Path
 
     path = Path(path)
-    with path.open(encoding="utf-8") as stream:
-        document = yaml.load(stream, Loader=_StrictLoader)
+    document = _read_yaml(path)
     if not isinstance(document, Mapping):
         raise ValueError("JEPA recipe must be a mapping")
     if "extends" not in document:
@@ -66,8 +73,7 @@ def read_profile(path):
     preset = Path(__file__).with_name("configs") / f"{name}.yaml"
     if not preset.is_file() or preset.resolve() == path.resolve():
         raise ValueError("unknown or recursively inherited JEPA preset")
-    with preset.open(encoding="utf-8") as stream:
-        base = yaml.load(stream, Loader=_StrictLoader)
+    base = _read_yaml(preset)
     if not isinstance(base, Mapping) or "extends" in base:
         raise ValueError("installed presets must be complete recipes")
     return {**base, **{key: value for key, value in document.items() if key != "extends"}}
