@@ -60,7 +60,9 @@ def _score(group, capsys):
     runner = SimpleNamespace(
         model=model,
         group=group,
-        profile=SimpleNamespace(global_batch=4, distributed_stats=True, seed=17),
+        profile=SimpleNamespace(
+            profile="lejepa_temporal", global_batch=4, distributed_stats=True, seed=17
+        ),
         device=device,
         local_bn=False,
         roles=(ViewRole.GLOBAL, ViewRole.LOCAL),
