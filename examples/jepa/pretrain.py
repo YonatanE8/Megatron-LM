@@ -97,6 +97,7 @@ def main():
             del identity["context_fp32_affines"]
         for variant in (
             "compile_sigreg",
+            "compile_video_rope",
             "shape_batching",
             "distributed_stats",
             "vectorized",
@@ -254,6 +255,8 @@ def main():
         profile_state = asdict(profile)
         if not weather and not profile.compile_sigreg:
             del profile_state["compile_sigreg"]
+        if not weather and not profile.compile_video_rope:
+            del profile_state["compile_video_rope"]
         if weather and not profile.predictor_fp32:
             del profile_state["predictor_fp32"]
         if weather and not profile.layout_fp32:

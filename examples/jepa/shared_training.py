@@ -131,6 +131,7 @@ class SharedProfile:
     reuse_media_source: bool = False
     prefetch_video_views: bool = False
     pack_video_patches: bool = False
+    compile_video_rope: bool = False
     reuse_temporal_features: bool = False
     cache_temporal_prefixes: bool = False
     reuse_single_forward: bool = False
@@ -237,6 +238,10 @@ class SharedProfile:
             raise ValueError("FP32 temporal affines require a single-view BF16 tensor profile")
         if type(self.compile_sigreg) is not bool:
             raise ValueError("compile_sigreg must be Boolean")
+        if type(self.compile_video_rope) is not bool or (
+            self.compile_video_rope and self.modality != "video"
+        ):
+            raise ValueError("compiled video rotary embeddings require a video profile")
         if type(self.view_threads) is not int or not 0 <= self.view_threads <= 16:
             raise ValueError("media view thread count requires an integer in [0,16]")
         if self.view_threads and self.modality == "temporal":
@@ -438,7 +443,14 @@ def _with_fp32_attention(spec):
 
 
 def build_shared_encoder(
-    description, config, pg_collection, *, shape_batching=False, pre_process=True, post_process=True
+    description,
+    config,
+    pg_collection,
+    *,
+    shape_batching=False,
+    compile_video_rope=False,
+    pre_process=True,
+    post_process=True,
 ):
     """Rebuild a shared backbone from an explicit versioned geometry."""
     mode = description["profile"]
@@ -491,6 +503,7 @@ def build_shared_encoder(
             pg_collection=pg_collection,
             batch_by_shape=shape_batching,
             fp32_backbone=description.get("video_fp32_backbone", False),
+            compile_rope=compile_video_rope,
         )
     if mode not in ("lejepa_temporal", "levjepa_temporal", "shared_temporal_forecast"):
         raise ValueError("unknown shared encoder profile")
@@ -830,6 +843,7 @@ class SharedTraining(Callback):
                 config,
                 pg_collection,
                 shape_batching=p.shape_batching,
+                compile_video_rope=p.compile_video_rope,
                 pre_process=pre_process,
                 post_process=post_process,
             )

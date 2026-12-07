@@ -1,0 +1,5 @@
+extends: levjepa_video_v2_bf16_control
+reuse_media_source: true
+prefetch_video_views: true
+pack_video_patches: true
+compile_video_rope: true

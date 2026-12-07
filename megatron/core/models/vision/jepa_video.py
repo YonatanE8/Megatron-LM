@@ -109,9 +109,14 @@ def _rotate(tensor, cos, sin):
     return tensor * cos.to(tensor.dtype) + rotated * sin.to(tensor.dtype)
 
 
+def _rotate_query_key(query, key, cos, sin):
+    return _rotate(query, cos, sin), _rotate(key, cos, sin)
+
+
 class _VideoAttention(nn.Module):
-    def __init__(self, width, heads, profile, parallel, group):
+    def __init__(self, width, heads, profile, parallel, group, rotate_query_key):
         super().__init__()
+        self.rotate_query_key = rotate_query_key
         self.heads = heads if group is None else heads // group.size()
         self.head_dim = width // heads
         bias = profile == "v1"
@@ -134,14 +139,13 @@ class _VideoAttention(nn.Module):
         q, k, v = projections.reshape(batch, length, 3, self.heads, self.head_dim).permute(
             2, 0, 3, 1, 4
         )
-        query = _rotate(self.query_norm(q), *rope)
-        key = _rotate(self.key_norm(k), *rope)
+        query, key = self.rotate_query_key(self.query_norm(q), self.key_norm(k), *rope)
         values = F.scaled_dot_product_attention(query, key, v, attn_mask=mask)
         return self.output(values.transpose(1, 2).reshape(batch, length, -1))
 
 
 class _VideoBlock(nn.Module):
-    def __init__(self, width, heads, profile, eps, *, group=None, sequence=False):
+    def __init__(self, width, heads, profile, eps, *, rotate_query_key, group=None, sequence=False):
         super().__init__()
         norm = (
             (lambda: nn.LayerNorm(width, eps=eps))
@@ -157,7 +161,7 @@ class _VideoBlock(nn.Module):
                 BatchFirstParallelLinear, group=group, sequence=sequence, accumulate_fp32=True
             )
         )
-        self.attention = _VideoAttention(width, heads, profile, parallel, group)
+        self.attention = _VideoAttention(width, heads, profile, parallel, group, rotate_query_key)
         first_profile = profile == "v1"
         inner = 4 * width if first_profile else int(8 * width / 3)
         if parallel is None:
@@ -194,6 +198,7 @@ class JepaVideoEncoder(MegatronModule):
         pg_collection,
         batch_by_shape=False,
         fp32_backbone=False,
+        compile_rope=False,
     ):
         super().__init__(config)
         if pg_collection is None:
@@ -224,12 +229,28 @@ class JepaVideoEncoder(MegatronModule):
             raise ValueError("video sequence sharding requires a tensor parallel group")
         self.patch = nn.Linear(3 * patch_size**2, width)
         self.readout = nn.Parameter(torch.empty(1, width))
+        # Keep the two rounded products in each rotary sum, including in
+        # backward. Fusing those into an FMA would change BF16 trajectories.
+        rotate_query_key = (
+            torch.compile(
+                _rotate_query_key,
+                fullgraph=True,
+                dynamic=True,
+                options={
+                    "emulate_precision_casts": True,
+                    "cpp.enable_floating_point_contract_flag": "off",
+                },
+            )
+            if compile_rope
+            else _rotate_query_key
+        )
         self.blocks = nn.ModuleList(
             _VideoBlock(
                 width,
                 heads,
                 profile,
                 config.layernorm_epsilon,
+                rotate_query_key=rotate_query_key,
                 group=self.tensor_group,
                 sequence=self.sequence_parallel,
             )

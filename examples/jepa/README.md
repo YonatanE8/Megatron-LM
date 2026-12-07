@@ -139,3 +139,12 @@ dense crop and projector path and enables `compile_sigreg` to compile the
 bounded characteristic-function reductions. Other shared-view profiles can
 use the same option. Its numerical and speed gates apply independently of
 the shape-batching candidate.
+
+Video training presets can set `compile_video_rope: true` to compile the
+query and key rotary operations together across retained sequence lengths.
+The kernel preserves the eager intermediate rounding used by the video
+attention blocks. This option uses the same checkpoint tensors and exported
+encoder format for v1, v2 and 1.6. Run the bounded comparisons to measure
+its effect on a particular model and crop schedule. For example, set
+`MEGATRON_JEPA_BENCHMARK_CANDIDATE=examples/jepa/configs/levjepa_video_v1_bf16_rotary_candidate.yaml`
+with `MEGATRON_JEPA_PROFILE=levjepa_video_v1` in the `benchmark_only` workflow.

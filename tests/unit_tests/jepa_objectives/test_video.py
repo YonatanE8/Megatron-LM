@@ -169,6 +169,34 @@ def test_reference_profiles(profile, counts):
 
 
 @pytest.mark.parametrize("profile", ("v1", "v2"))
+def test_compiled_rotary_encoder_matches_eager(profile):
+    """Compare retained-token/readout trajectories and every parameter gradient."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(17)
+    config = SimpleNamespace(
+        hidden_size=64, num_attention_heads=4, num_layers=2, layernorm_epsilon=1e-6
+    )
+    settings = dict(profile=profile, patch_size=8, attention_window=2, pg_collection=object())
+    control = JepaVideoEncoder(config, **settings).to(device=device, dtype=torch.bfloat16)
+    candidate = JepaVideoEncoder(config, compile_rope=True, **settings).to(
+        device=device, dtype=torch.bfloat16
+    )
+    candidate.load_state_dict(control.state_dict(), strict=True)
+    pixels = torch.randn(4, 3, 16, 16, device=device, requires_grad=True)
+    retained = (0, 3, 8, 10, 12, 15)
+
+    def evaluate(model):
+        encoding = model.encode_clip(pixels, retained)
+        # Nonuniform adjoints exercise both signs of the rotation.
+        objective = encoding.tokens[:, ::2].float().sum() + encoding.readout[1::2].float().sum()
+        gradients = torch.autograd.grad(objective, (pixels, *model.parameters()))
+        return (encoding.tokens, encoding.readout, *gradients)
+
+    for actual, expected in zip(evaluate(candidate), evaluate(control), strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("profile", ("v1", "v2"))
 def test_reuse_source_pixel_parity(profile):
     frames = np.random.default_rng(17).integers(0, 256, (4, 35, 33, 3), dtype=np.uint8)
     sample = SampleKey("clip", "1", "train", "source", "record", "window", 0, 4, 3)
