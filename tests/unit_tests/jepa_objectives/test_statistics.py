@@ -1,6 +1,10 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """X06 and X07: independent value and gradient oracles for per-view penalties."""
 
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
@@ -162,3 +166,26 @@ def test_compiled_sigreg_matches_eager_gradients():
         results.append((loss.detach(), gradient))
     torch.testing.assert_close(results[1], results[0], rtol=2e-5, atol=2e-6)
     assert torch.count_nonzero(results[1][1][~valid]) == 0
+
+
+@pytest.mark.parametrize(
+    "recipe", ("lejepa_temporal", "levjepa_temporal", "shared_temporal_forecast")
+)
+def test_temporal_sigreg_direction_batches(recipe):
+    from examples.jepa.config import read_profile
+    from examples.jepa.shared_training import SharedProfile, SharedTraining
+
+    configs = Path(__file__).resolve().parents[3] / "examples/jepa/configs"
+    control = SharedProfile(**read_profile(configs / f"{recipe}_bf16_forward_candidate.yaml"))
+    candidate = SharedProfile(**read_profile(configs / f"{recipe}_bf16_sigreg_candidate.yaml"))
+    assert control.sigreg_chunk_size == 64
+    assert candidate == replace(control, compile_sigreg=True, sigreg_chunk_size=1024)
+    runner = SharedTraining.__new__(SharedTraining)
+    runner.temporal = SimpleNamespace(channels={})
+    for profile in (control, candidate):
+        runner.profile = profile
+        term = next(t for t in runner._program().terms if t.spec.kind == "sigreg_n")
+        assert term.definition.factory(term.spec).chunk_size == profile.sigreg_chunk_size
+    for invalid in (0, -1, True, 2.5):
+        with pytest.raises(ValueError):
+            replace(control, sigreg_chunk_size=invalid)

@@ -131,6 +131,15 @@ lower bound. Padding, extra readout replay, optimizer work and collectives earn
 no FLOPs. The estimate covers the named default objectives. Custom term lists
 need an accounting rule for their live branches.
 
+The shared-view recipes accept a positive integer `sigreg_chunk_size`. It sets
+how many random projection directions SIGReg evaluates together. The default
+is 64. The three temporal `*_bf16_sigreg_candidate.yaml` presets keep the
+single-forward workload and evaluate all 1,024 directions in one compiled
+call. Larger direction batches can reduce launch overhead and use more
+intermediate memory on larger projection batches. Use the matching
+`*_bf16_forward_candidate.yaml` as the control. Each pair must pass the
+trained-state and end-to-end performance checks before selection.
+
 For a kernel breakdown use `benchmark_collectives` in a separate run with
 the same control and candidate files. The trace reports kernel names, call
 counts, summed device times and the union of kernel-active intervals on each

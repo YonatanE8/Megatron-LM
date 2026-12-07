@@ -162,6 +162,7 @@ class SharedProfile:
     projector_normalization: str = "logical_batch"
     warmup_updates: int | None = None
     decay_updates: int | None = None
+    sigreg_chunk_size: int = 64
 
     def __post_init__(self):
         if (
@@ -208,6 +209,7 @@ class SharedProfile:
             self.frames,
             self.stride,
             self.num_projections,
+            self.sigreg_chunk_size,
             self.replay_bytes,
         )
         if any(type(n) is not int or n < 1 for n in fields) or self.width % self.heads:
@@ -789,7 +791,9 @@ class SharedTraining(Callback):
             adapter_capabilities=AdapterCapabilities(p.modality, outputs, heads, targets),
             factories={
                 **additive_definitions(),
-                **statistic_definitions(compile_sigreg=p.compile_sigreg),
+                **statistic_definitions(
+                    sigreg_chunk_size=p.sigreg_chunk_size, compile_sigreg=p.compile_sigreg
+                ),
             },
         )
         if p.profile == "levjepa_video_v16" and program.heads:

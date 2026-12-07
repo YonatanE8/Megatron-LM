@@ -97,6 +97,7 @@ def main():
             del identity["context_fp32_affines"]
         for variant in (
             "compile_sigreg",
+            "sigreg_chunk_size",
             "compile_video_rope",
             "shape_batching",
             "distributed_stats",
@@ -253,6 +254,8 @@ def main():
                 "single-forward readouts require one microbatch per data-parallel lane"
             )
         profile_state = asdict(profile)
+        if not weather and profile.sigreg_chunk_size == SharedProfile.sigreg_chunk_size:
+            del profile_state["sigreg_chunk_size"]
         if not weather and not profile.compile_sigreg:
             del profile_state["compile_sigreg"]
         if not weather and not profile.compile_video_rope:

@@ -329,7 +329,11 @@ def main():
             "task": task,
             "outputs": 32 if weather else recipe.outputs,
             "labels_sha256": digest(args.labels) if args.labels else None,
-            "profile": {k: v for k, v in asdict(profile).items() if k != "compile_sigreg"},
+            "profile": {
+                k: v
+                for k, v in asdict(profile).items()
+                if k not in ("compile_sigreg", "sigreg_chunk_size")
+            },
             "encoder": exported,
             "encoder_sha256": digest(encoder_path),
             "mode": args.encoder_mode,

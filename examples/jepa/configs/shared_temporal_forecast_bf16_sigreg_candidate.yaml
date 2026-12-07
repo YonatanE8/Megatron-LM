@@ -1,0 +1,5 @@
+extends: shared_temporal_forecast_bf16_control
+cache_temporal_prefixes: true
+reuse_single_forward: true
+compile_sigreg: true
+sigreg_chunk_size: 1024
