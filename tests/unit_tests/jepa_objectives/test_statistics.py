@@ -144,3 +144,21 @@ def test_regularizer_composition():
         expected_grads = torch.autograd.grad(expected, tuple(projector.parameters()))
         for actual, reference in zip(grads, expected_grads, strict=True):
             torch.testing.assert_close(actual, reference, atol=1e-9, rtol=1e-7)
+
+
+def test_compiled_sigreg_matches_eager_gradients():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    generator = torch.Generator(device=device).manual_seed(117)
+    data = torch.randn(7, 3, 5, device=device, generator=generator)
+    valid = torch.rand(7, 3, device=device, generator=generator) > 0.25
+    directions = sample_directions(5, 11, seed=27, device=device)
+    values = data.masked_fill(~valid[..., None], torch.nan).requires_grad_()
+    results = []
+    for compiled in (False, True):
+        term = SIGReg(multiply_by_n=True, chunk_size=4, compile_chunks=compiled)
+        sums = term.statistics(grouped(values), valid, directions=directions)
+        loss = term.finalize(sums).value
+        (gradient,) = torch.autograd.grad(loss, values)
+        results.append((loss.detach(), gradient))
+    torch.testing.assert_close(results[1], results[0], rtol=2e-5, atol=2e-6)
+    assert torch.count_nonzero(results[1][1][~valid]) == 0

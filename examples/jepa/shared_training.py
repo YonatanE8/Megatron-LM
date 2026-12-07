@@ -150,6 +150,7 @@ class SharedProfile:
     sequence_parallel: bool = False
     distributed_optimizer: bool = False
     view_threads: int = 0
+    compile_sigreg: bool = False
     num_projections: int = 1024
     replay_bytes: int = 32 * 1024**2
     terms: tuple | list | None = None
@@ -233,6 +234,8 @@ class SharedProfile:
             )
         ):
             raise ValueError("FP32 temporal affines require a single-view BF16 tensor profile")
+        if type(self.compile_sigreg) is not bool:
+            raise ValueError("compile_sigreg must be Boolean")
         if type(self.view_threads) is not int or not 0 <= self.view_threads <= 16:
             raise ValueError("media view thread count requires an integer in [0,16]")
         if self.view_threads and self.modality == "temporal":
@@ -770,7 +773,10 @@ class SharedTraining(Callback):
                 "model": {"projector_width": p.projection_width, "directions": p.num_projections},
             },
             adapter_capabilities=AdapterCapabilities(p.modality, outputs, heads, targets),
-            factories={**additive_definitions(), **statistic_definitions()},
+            factories={
+                **additive_definitions(),
+                **statistic_definitions(compile_sigreg=p.compile_sigreg),
+            },
         )
         if p.profile == "levjepa_video_v16" and program.heads:
             raise ValueError("LeVJEPA 1.6 does not support conditional forecast heads with Muon")

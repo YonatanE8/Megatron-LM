@@ -73,13 +73,18 @@ def _characteristic_chunk(values, valid, directions, knots):
 class SIGReg(nn.Module):
     """Integrate the per-view empirical characteristic function against a Gaussian."""
 
-    def __init__(self, *, multiply_by_n, min_support=2, chunk_size=64):
+    def __init__(self, *, multiply_by_n, min_support=2, chunk_size=64, compile_chunks=False):
         super().__init__()
         if type(chunk_size) is not int or chunk_size < 1:
             raise ValueError("SIGReg direction chunk must be a positive integer")
         self.multiply_by_n = multiply_by_n
         self.min_support = min_support
         self.chunk_size = chunk_size
+        self.chunk = (
+            torch.compile(_characteristic_chunk, fullgraph=True)
+            if compile_chunks
+            else _characteristic_chunk
+        )
 
     def statistics(self, projected, valid=None, *, directions):
         """Compute additive ECF sufficient statistics in bounded direction chunks."""
@@ -98,12 +103,10 @@ class SIGReg(nn.Module):
                 and self.chunk_size < directions.size(1)
             ):
                 sums.append(
-                    checkpoint(
-                        _characteristic_chunk, *args, use_reentrant=False, preserve_rng_state=False
-                    )
+                    checkpoint(self.chunk, *args, use_reentrant=False, preserve_rng_state=False)
                 )
             else:
-                sums.append(_characteristic_chunk(*args))
+                sums.append(self.chunk(*args))
         real, imaginary = zip(*sums, strict=True)
         return CharacteristicSums(torch.cat(real, dim=1), torch.cat(imaginary, dim=1), valid.sum(1))
 
@@ -198,12 +201,15 @@ class ViewMomentPenalty(nn.Module):
         return _average_supported(value, counts, self.min_support)
 
 
-def statistic_definitions(*, sigreg_chunk_size=64, covariance_max_width=1024):
+def statistic_definitions(*, sigreg_chunk_size=64, covariance_max_width=1024, compile_sigreg=False):
     """Build the default registrations, with explicit resource limits."""
     return {
         ("sigreg_n", 1): TermDefinition(
             lambda spec: SIGReg(
-                multiply_by_n=True, min_support=spec.min_support, chunk_size=sigreg_chunk_size
+                multiply_by_n=True,
+                min_support=spec.min_support,
+                chunk_size=sigreg_chunk_size,
+                compile_chunks=compile_sigreg,
             ),
             Reduction.STATISTICS,
             "projected",
@@ -211,7 +217,10 @@ def statistic_definitions(*, sigreg_chunk_size=64, covariance_max_width=1024):
         ),
         ("sigreg_mean", 1): TermDefinition(
             lambda spec: SIGReg(
-                multiply_by_n=False, min_support=spec.min_support, chunk_size=sigreg_chunk_size
+                multiply_by_n=False,
+                min_support=spec.min_support,
+                chunk_size=sigreg_chunk_size,
+                compile_chunks=compile_sigreg,
             ),
             Reduction.STATISTICS,
             "projected",

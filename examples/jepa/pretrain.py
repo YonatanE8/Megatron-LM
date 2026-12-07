@@ -96,6 +96,7 @@ def main():
         if not weather and not profile.context_fp32_affines:
             del identity["context_fp32_affines"]
         for variant in (
+            "compile_sigreg",
             "shape_batching",
             "distributed_stats",
             "vectorized",
@@ -251,6 +252,8 @@ def main():
                 "single-forward readouts require one microbatch per data-parallel lane"
             )
         profile_state = asdict(profile)
+        if not weather and not profile.compile_sigreg:
+            del profile_state["compile_sigreg"]
         if weather and not profile.predictor_fp32:
             del profile_state["predictor_fp32"]
         if weather and not profile.layout_fp32:
