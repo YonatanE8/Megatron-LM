@@ -341,7 +341,9 @@ def test_weight_aligned_weather_fp32_layout(tmp_path_dist_ckpt):
     "profile", ("lejepa_temporal", "levjepa_temporal", "shared_temporal_forecast")
 )
 def test_weight_aligned_temporal_fp32_affines(profile, tmp_path_dist_ckpt):
-    _compare_tensor_layouts(profile, tmp_path_dist_ckpt / profile, temporal_fp32_affines=True)
+    _compare_tensor_layouts(
+        profile, tmp_path_dist_ckpt / f"{profile}-fp32-affines", temporal_fp32_affines=True
+    )
 
 
 def _compare_tensor_layouts(profile, root, **precision):
