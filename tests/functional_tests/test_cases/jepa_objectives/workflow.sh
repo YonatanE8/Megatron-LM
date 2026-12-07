@@ -10,8 +10,12 @@ export CUDA_DEVICE_MAX_CONNECTIONS=1 OMP_NUM_THREADS=2 NVIDIA_TF32_OVERRIDE=0
 export NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 CUBLAS_WORKSPACE_CONFIG=:4096:8
 export PYTHONPATH=$PWD
 IFS=, read -ra devices <<<"${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
-[[ ${#devices[@]} == 4 ]]
-four=(python -m torch.distributed.run --standalone --nproc-per-node=4)
+ranks=${#devices[@]}
+case "$case_name" in
+    release_replay|benchmark_only|benchmark_collectives) [[ $ranks == 1 || $ranks == 4 ]];;
+    *) [[ $ranks == 4 ]];;
+esac
+launcher=(python -m torch.distributed.run --standalone --nproc-per-node="$ranks")
 
 prepare() {
     local method=$1 dest=$2 source
@@ -29,7 +33,7 @@ prepare() {
 train() {
     local profile=$1 input=$2 saved=$3
     shift 3
-    "${four[@]}" -m examples.jepa.pretrain --run-config "examples/jepa/configs/${profile}_ci.yaml" \
+    "${launcher[@]}" -m examples.jepa.pretrain --run-config "examples/jepa/configs/${profile}_ci.yaml" \
         --data-manifest "$input" --save "$saved" "$@"
 }
 
@@ -49,9 +53,9 @@ restart() {
 terminal_fit() {
     local cfg=$1 manifest=$2 dest=$3
     python -m examples.jepa.checkpoint export-encoder --checkpoint "$dest/full" --output "$dest/full-encoder"
-    "${four[@]}" -m examples.jepa.fit --run-config "$cfg" --data-manifest "$manifest" \
+    "${launcher[@]}" -m examples.jepa.fit --run-config "$cfg" --data-manifest "$manifest" \
         --encoder "$dest/full-encoder" --encoder-mode frozen --save "$dest/full-probe"
-    "${four[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
+    "${launcher[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
         --checkpoint "$dest/full-probe" --split test --output "$dest/full-metrics.json"
 }
 
@@ -64,11 +68,11 @@ verify_video() {
 fit_video_pixels() {
     local cfg=$1 manifest=$2 encoder=$3 dest=$4
     shift 4
-    "${four[@]}" -m examples.jepa.fit --run-config "$cfg" --data-manifest "$manifest" \
+    "${launcher[@]}" -m examples.jepa.fit --run-config "$cfg" --data-manifest "$manifest" \
         --encoder "$encoder" --encoder-mode frozen --task pixel_forecast --save "$dest/pixels" "$@"
     python tests/functional_tests/test_cases/jepa_objectives/verify_fit_state.py \
         --fit "$dest/pixels" --encoder "$encoder" --mode frozen --output "$dest/pixels-state.json"
-    "${four[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
+    "${launcher[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
         --checkpoint "$dest/pixels" --split test --output "$dest/pixels.json"
     verify_video "$manifest" "$dest/pixels" "$dest/pixels.json" "$dest/pixels-oracle.json"
 }
@@ -77,7 +81,11 @@ benchmark_configs() {
     local stem="${1}_bf16"
     if [[ "$1" == ts_jepa_weather ]]; then stem+=_fp32_predictor; fi
     control_cfg="${MEGATRON_JEPA_BENCHMARK_CONTROL:-examples/jepa/configs/${stem}_control.yaml}"
-    candidate_cfg="${MEGATRON_JEPA_BENCHMARK_CANDIDATE:-examples/jepa/configs/${stem}_candidate.yaml}"
+    local candidate=${stem}_candidate
+    if [[ ( "$case_name" == benchmark_only || "$case_name" == benchmark_collectives ) && ( "$1" == levjepa_video_v1 || "$1" == levjepa_video_v2 ) ]]; then
+        candidate=${stem}_patches_candidate
+    fi
+    candidate_cfg="${MEGATRON_JEPA_BENCHMARK_CANDIDATE:-examples/jepa/configs/${candidate}.yaml}"
 }
 
 case "$case_name" in
@@ -123,12 +131,12 @@ case "$case_name" in
         if [[ "$case_name" != restart_export ]]; then
             cfg="examples/jepa/configs/${profile}_ci.yaml"
             for mode in frozen full; do
-                "${four[@]}" -m examples.jepa.fit --run-config "$cfg" --data-manifest "$manifest" \
+                "${launcher[@]}" -m examples.jepa.fit --run-config "$cfg" --data-manifest "$manifest" \
                     --encoder "$output/restart/encoder" --encoder-mode "$mode" --save "$output/$mode" --epochs 2
                 python tests/functional_tests/test_cases/jepa_objectives/verify_fit_state.py \
                     --fit "$output/$mode" --encoder "$output/restart/encoder" --mode "$mode" \
                     --output "$output/$mode-state.json"
-                "${four[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
+                "${launcher[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
                     --checkpoint "$output/$mode" --split test --output "$output/$mode.json"
                 if [[ "$profile" == levjepa_video* ]]; then
                     verify_video "$manifest" "$output/$mode" "$output/$mode.json" "$output/$mode-oracle.json"
@@ -150,7 +158,7 @@ case "$case_name" in
         done
         ;;
     validation_aggregation)
-        "${four[@]}" --log-dir="$output/ranks" --tee 3 -m pytest -q -o addopts='' \
+        "${launcher[@]}" --log-dir="$output/ranks" --tee 3 -m pytest -q -o addopts='' \
             tests/unit_tests/jepa_objectives/test_validation.py::test_fixed_batch_validation_aggregation
         ;;
     validation_isolation)
@@ -159,7 +167,7 @@ case "$case_name" in
         manifest="$output/input/manifest.json"
         train "$profile" "$manifest" "$output/train-control" --audit-dir "$output/trace-control" \
             > "$output/control.log" 2>&1
-        "${four[@]}" tests/functional_tests/test_cases/jepa_objectives/permute_validation.py \
+        "${launcher[@]}" tests/functional_tests/test_cases/jepa_objectives/permute_validation.py \
             --run-config "examples/jepa/configs/${profile}_ci.yaml" --data-manifest "$manifest" \
             --save "$output/train-perturbed" --audit-dir "$output/trace-perturbed" \
             > "$output/perturbed.log" 2>&1
@@ -187,7 +195,7 @@ assert not math.isclose(control["value"], perturbed["value"], abs_tol=1e-6, rel_
 PY
         ;;
     dp_packing)
-        "${four[@]}" -m pytest -q -o addopts='' tests/unit_tests/jepa_objectives/test_parallel.py \
+        "${launcher[@]}" -m pytest -q -o addopts='' tests/unit_tests/jepa_objectives/test_parallel.py \
             tests/unit_tests/jepa_objectives/test_image.py
         ;;
     tensor_optimizer)
@@ -203,7 +211,7 @@ PY
             shared_temporal_forecast) suffix=_raw; test="test_weight_aligned_temporal_fp32_affines[$profile]";;
             *) echo "no TP2 qualification preset for $profile" >&2; exit 2;;
         esac
-        "${four[@]}" -m pytest -q -o addopts='' "$layouts::$test"
+        "${launcher[@]}" -m pytest -q -o addopts='' "$layouts::$test"
         prepare "$profile" "$output/input"
         manifest="$output/input/manifest.json"
         python - "$profile" "$suffix" "$output" <<'PY'
@@ -242,7 +250,7 @@ PY
         failed=0
         for mode in tp2 tp2_sp tp2_sp_sharded; do
             cfg="$output/$mode.yaml"
-            "${four[@]}" "$aligned" --alignment read --initial-weights "$weights" \
+            "${launcher[@]}" "$aligned" --alignment read --initial-weights "$weights" \
                 --run-config "$cfg" --data-manifest "$manifest" --save "$output/$mode" \
                 --audit-dir "$output/$mode-trace" --save-interval 8 --exit-interval 8
             diff -r "$output/dense-trace" "$output/$mode-trace"
@@ -251,10 +259,10 @@ PY
                 failed=1
                 continue
             fi
-            "${four[@]}" "$aligned" --alignment read --initial-weights "$weights" \
+            "${launcher[@]}" "$aligned" --alignment read --initial-weights "$weights" \
                 --run-config "$cfg" --data-manifest "$manifest" --save "$output/$mode-split" \
                 --audit-dir "$output/$mode-split-trace" --save-interval 3 --exit-interval 3
-            "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
+            "${launcher[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
                 --load "$output/$mode-split" --save "$output/$mode-split" \
                 --audit-dir "$output/$mode-split-trace" --save-interval 8 --exit-interval 8 --view-workers 2
             python -m examples.jepa.verify_resume --control "$output/$mode" \
@@ -262,22 +270,27 @@ PY
                 --resumed-trace "$output/$mode-split-trace"
             python -m examples.jepa.checkpoint export-encoder --checkpoint "$output/$mode-split" \
                 --output "$output/$mode-encoder"
+            if [[ "$profile" == shared_temporal_forecast ]]; then
+                python -m examples.jepa.checkpoint export-forecast-head --head power_5m \
+                    --checkpoint "$output/$mode-split" --encoder "$output/$mode-encoder" \
+                    --output "$output/$mode-forecast-head"
+            fi
         done
         exit "$failed"
         ;;
     pipeline)
-        "${four[@]}" -m pytest -q -o addopts='' \
+        "${launcher[@]}" -m pytest -q -o addopts='' \
             tests/unit_tests/jepa_objectives/test_transport.py::test_pipeline_multiview_transport
         prepare levjepa_temporal "$output/input"
-        "${four[@]}" tests/functional_tests/test_cases/jepa_objectives/pipeline_gradients.py \
+        "${launcher[@]}" tests/functional_tests/test_cases/jepa_objectives/pipeline_gradients.py \
             --manifest "$output/input/manifest.json" --checkpoint "$output/aligned"
-        "${four[@]}" tests/functional_tests/test_cases/jepa_objectives/pipeline_gradients.py \
+        "${launcher[@]}" tests/functional_tests/test_cases/jepa_objectives/pipeline_gradients.py \
             --manifest "$output/input/manifest.json" --checkpoint "$output/aligned-frozen" \
             --frozen-downstream
         restart levjepa_temporal_pp2_raw "$output/input/manifest.json" "$output/restart"
         ;;
     context)
-        "${four[@]}" -m pytest -q -o addopts='' \
+        "${launcher[@]}" -m pytest -q -o addopts='' \
             tests/unit_tests/jepa_objectives/test_transport.py::test_context_readout_ownership \
             tests/unit_tests/jepa_objectives/test_tensor_layout.py::test_weight_aligned_context_fp32_affines
         prepare lejepa_temporal "$output/input"
@@ -291,7 +304,7 @@ PY
                 --run-config "examples/jepa/configs/${family}_control${suffix}_ci.yaml" \
                 --data-manifest "$manifest" --save "$output/$scope-control" \
                 --audit-dir "$output/$scope-control-trace" --save-interval 8 --exit-interval 8
-            "${four[@]}" -m examples.jepa.pretrain \
+            "${launcher[@]}" -m examples.jepa.pretrain \
                 --run-config "examples/jepa/configs/${family}_cp2${suffix}_ci.yaml" \
                 --data-manifest "$manifest" --save "$output/$scope-cp" \
                 --audit-dir "$output/$scope-cp-trace" --save-interval 8 --exit-interval 8
@@ -313,12 +326,12 @@ PY
         for variant in control candidate; do
             cfg=$control_cfg
             if [[ "$variant" == candidate ]]; then cfg=$candidate_cfg; fi
-            "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
+            "${launcher[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
                 --save "$output/$variant" --benchmark-output "$output/$variant.json" \
                 --collective-trace "$output/$variant-collectives"
         done
         ;;
-    benchmark_full)
+    benchmark_only|benchmark_full)
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
         prepare "$profile" "$output/input"
         manifest="$output/input/manifest.json"
@@ -326,7 +339,7 @@ PY
         for variant in control candidate; do
             cfg=$control_cfg
             if [[ "$variant" == candidate ]]; then cfg=$candidate_cfg; fi
-            "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
+            "${launcher[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
                 --save "$output/parity-$variant" --audit-dir "$output/trace-$variant" \
                 --exit-interval 8 --save-interval 8
         done
@@ -340,7 +353,7 @@ PY
             for variant in "${order[@]}"; do
                 cfg=$control_cfg
                 if [[ "$variant" == candidate ]]; then cfg=$candidate_cfg; fi
-                "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
+                "${launcher[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
                     --save "$output/pair-$pair-$variant" --benchmark-output "$output/pair-$pair-$variant.json"
             done
             python -m examples.jepa.compare_layouts --control "$output/pair-$pair-control" \
@@ -348,16 +361,22 @@ PY
                 --output "$output/pair-$pair-parity.json"
             paths+=("$output/pair-$pair-control.json" "$output/pair-$pair-candidate.json")
         done
-        python -m examples.jepa.benchmark "${paths[@]}" > "$output/paired.json"
+        peak=()
+        if [[ "$case_name" == benchmark_only ]]; then
+            peak=(--device "${MEGATRON_JEPA_DEVICE:?set the measured CUDA device name}"
+                --dense-bf16-tflops "${MEGATRON_JEPA_DENSE_BF16_TFLOPS:?set the SKU-specific dense peak per GPU}"
+                --peak-source "${MEGATRON_JEPA_PEAK_SOURCE:?set the hardware specification source}")
+        fi
+        python -m examples.jepa.benchmark_report "${paths[@]}" "${peak[@]}" > "$output/paired.json"
         winner=$(python -c 'import json,sys; print("candidate" if json.load(open(sys.argv[1]))["performance_threshold_met"] else "control")' "$output/paired.json")
-        if [[ "$winner" == control && ${MEGATRON_JEPA_REQUIRE_OPTIMIZATION:-0} == 1 ]]; then
+        if [[ "$winner" == control && ( "$case_name" == benchmark_only || ${MEGATRON_JEPA_REQUIRE_OPTIMIZATION:-0} == 1 ) ]]; then
             exit 3
         fi
         cfg=$control_cfg
         if [[ "$winner" == candidate ]]; then cfg=$candidate_cfg; fi
         printf '%s\n' "$cfg" > "$output/config-name"
-        if [[ "$profile" == levjepa_video* ]]; then exit 0; fi
-        "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
+        if [[ "$case_name" == benchmark_only || "$profile" == levjepa_video* ]]; then exit 0; fi
+        "${launcher[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
             --save "$output/full"
         terminal_fit "$cfg" "$manifest" "$output"
         ;;
@@ -375,7 +394,7 @@ PY
             exit 2
         fi
         printf '%s\n' "$cfg" > "$output/config-name"
-        "${four[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
+        "${launcher[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
             --save "$output/full"
         terminal_fit "$cfg" "$manifest" "$output"
         ;;
@@ -385,17 +404,17 @@ PY
         cfg=${MEGATRON_JEPA_FULL_CONFIG:-examples/jepa/configs/$profile.yaml}
         manifest="$terminal/input/manifest.json"
         quality=tests/functional_tests/test_cases/jepa_objectives/representation_quality.py
-        "${four[@]}" "$quality" --data-manifest "$manifest" --output "$output/initial" initialize \
+        "${launcher[@]}" "$quality" --data-manifest "$manifest" --output "$output/initial" initialize \
             --reference "$terminal/full-encoder" --run-config "$cfg"
         for source in initial trained; do
             encoder="$output/initial"
             if [[ "$source" == trained ]]; then encoder="$terminal/full-encoder"; fi
-            "${four[@]}" "$quality" --data-manifest "$manifest" --output "$output/$source-spectrum.json" \
+            "${launcher[@]}" "$quality" --data-manifest "$manifest" --output "$output/$source-spectrum.json" \
                 spectrum --encoder "$encoder"
         done
-        "${four[@]}" -m examples.jepa.fit --run-config "$cfg" --data-manifest "$manifest" \
+        "${launcher[@]}" -m examples.jepa.fit --run-config "$cfg" --data-manifest "$manifest" \
             --encoder "$output/initial" --encoder-mode frozen --save "$output/initial-probe"
-        "${four[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
+        "${launcher[@]}" -m examples.jepa.evaluate --run-config "$cfg" --data-manifest "$manifest" \
             --checkpoint "$output/initial-probe" --split test --output "$output/initial-metrics.json"
         ;;
     *) echo "Unknown JEPA objective case $case_name" >&2; exit 2 ;;

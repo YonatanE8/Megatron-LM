@@ -64,7 +64,7 @@ class ConditionalAdamWHeads:
 
 def _global_sum(value, group):
     result = value.detach().clone()
-    if group is not None:
+    if group is not None and group.size() > 1:
         dist.all_reduce(result, group=group)
     return result
 
@@ -75,7 +75,7 @@ def _global_sum_local_derivative(value, group):
 
 
 def _gather_local_derivative(value, group):
-    if group is None:
+    if group is None or group.size() == 1:
         return [value]
     replicas = [torch.empty_like(value) for _ in range(dist.get_world_size(group))]
     dist.all_gather(replicas, value.detach().contiguous(), group=group)
@@ -248,6 +248,10 @@ def synchronized_preflight(build, group, device):
         result = build()
     except (RuntimeError, ValueError, OSError, KeyError) as exc:
         error = f"lane {group.rank()} {type(exc).__name__}: {exc}"
+    if group.size() == 1:
+        if error is not None:
+            raise ValueError("JEPA input preflight failed: " + error)
+        return result
     failed = torch.tensor(error is not None, dtype=torch.int32, device=device)
     dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=group)
     if failed.item():

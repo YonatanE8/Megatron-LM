@@ -47,7 +47,7 @@ def sample_directions(width, directions, *, seed, device, group=None, dtype=torc
         values = normalize(values, dim=0)
     else:
         values = torch.empty(width, directions, device=device, dtype=dtype)
-    if group is not None:
+    if group is not None and group.size() > 1:
         dist.broadcast(values, src=dist.get_global_rank(group, 0), group=group)
     return values
 

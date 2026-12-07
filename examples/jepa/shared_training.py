@@ -16,6 +16,7 @@ from torch import nn
 from examples.jepa.checkpoint import encoder_payload, restore_encoder
 from examples.jepa.image_views import image_views
 from examples.jepa.media import ClipDataset, ImageDataset
+from examples.jepa.mfu import shared_projection_flops
 from examples.jepa.projector import project_global
 from examples.jepa.step import (
     ConditionalAdamWHeads,
@@ -1593,6 +1594,7 @@ class SharedTraining(Callback):
                 len(local),
                 sum(len(view.token_ids) for batch in batches for view in batch.views),
                 sum(local_counts.values()),
+                shared_projection_flops(batches, p, self.roles),
             )
         plan = CountedStep.preflight(
             self.program,

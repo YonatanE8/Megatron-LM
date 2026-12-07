@@ -94,3 +94,48 @@ The fixed bidirectional context tests pair `lejepa_temporal_context_bf16_fp32_af
 The `tensor_optimizer` workflow writes matched BF16 launch configurations and saves one dense model before training. It loads those weights into each TP2 layout, refreshes FP32 optimizer copies, and compares exact sample traces and all model and optimizer tensors after eight updates. Each passing layout restarts in fresh processes at update three and exports the restored encoder. The image test keeps patch embedding and position computations in FP32. The video tests keep their backbones in FP32. The Weather test runs the same FP32 attention and normalization computations on the control and tensor lanes. The temporal tests use FP32 affines and gradient reductions. The causal temporal and Weather tests fix the redundant key offset to zero because it cancels under softmax. The original scale-test presets remain available for existing checkpoint generations. See the execution receipts before selecting a parallel layout or an image shape-batching optimization.
 
 Keep the pinned control release `22e0391a7ea5d703e067f694f09c9ddc5b9c56b4` and its checkpoints for rollback. Resume the control with its original CLI. To switch to another training objective, start from a separately exported encoder and create a new run.
+
+### Single-GPU qualification and model FLOPs utilization
+
+Set `CUDA_VISIBLE_DEVICES` to a single physical GPU or four local GPUs for
+`release_replay`, `benchmark_only` and `benchmark_collectives`. For X20 the
+tensor, sequence and optimizer layouts require four communicating ranks.
+Choose the matching preset and use one fresh output directory per invocation.
+
+```bash
+export MEGATRON_JEPA_PROFILE=levjepa_video_v1
+export MEGATRON_JEPA_DEVICE="$exact_cuda_device_name"
+export MEGATRON_JEPA_DENSE_BF16_TFLOPS="$dense_bf16_tensor_peak_per_gpu"
+export MEGATRON_JEPA_PEAK_SOURCE="$specification_for_the_exact_gpu_sku"
+bash tests/functional_tests/test_cases/jepa_objectives/workflow.sh benchmark_only "$inputs" "$fresh_output"
+```
+
+The bounded case compares the eight-update checkpoints and work traces, then
+measures three alternating pairs. Each arm uses 20 warmup and 100 timed updates.
+It checks the final state of each pair, applies the throughput and memory
+criteria and requires a sustained MFU lower bound above 0.20 in **each**
+candidate arm. All six timing receipts must identify the same physical GPUs.
+A new hardware layout requires three new pairs. The v1/v2 candidates transfer
+retained patches. The 1.6 timing preset uses 120 updates with 20-update warmup
+and decay schedules. Its compact restart and evaluation preset uses eight.
+
+The MFU numerator counts useful QKV, output and feed-forward matrix products
+on retained rows of complete shared-view groups. It credits a multiply-add as
+two FLOPs, counting forward, input gradient and weight gradient once each.
+Weather counts three visible online rows, ten predictor rows, and seven or
+ten detached teacher rows depending on target visibility. The denominator
+is the sum of rank-maximum end-to-end update times times the GPU count and
+the SKU's dense BF16 peak. The numerator omits attention score/value products,
+tokenizers, projectors, auxiliary heads and objective math, giving a conservative
+lower bound. Padding, extra readout replay, optimizer work and collectives earn
+no FLOPs. The estimate covers the named default objectives. Custom term lists
+need an accounting rule for their live branches.
+
+For a kernel breakdown use `benchmark_collectives` in a separate run with
+the same control and candidate files. The trace reports kernel names, call
+counts, summed device times and the union of kernel-active intervals on each
+rank. For image SIGReg, `lejepa_image_bf16_sigreg_candidate.yaml` keeps the
+dense crop and projector path and enables `compile_sigreg` to compile the
+bounded characteristic-function reductions. Other shared-view profiles can
+use the same option. Its numerical and speed gates apply independently of
+the shape-batching candidate.
