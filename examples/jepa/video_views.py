@@ -31,14 +31,13 @@ def retained_patches(key, *, frames, grid, keep, profile, seed, epoch, per_frame
     else:
         n = frames * math.ceil(spatial * keep)
     if not per_frame:
-        return key.retain(
-            tuple((i,) for i in range(frames * spatial)), n, run_seed=seed, epoch=epoch
-        )
+        selected = key.retain(range(frames * spatial), n, run_seed=seed, epoch=epoch)
+        return tuple((index,) for index in selected)
     return tuple(
-        index
+        (index,)
         for frame in range(frames)
         for index in key.retain(
-            tuple((i,) for i in range(frame * spatial, (frame + 1) * spatial)),
+            range(frame * spatial, (frame + 1) * spatial),
             n // frames,
             run_seed=seed,
             epoch=epoch,

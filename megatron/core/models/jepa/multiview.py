@@ -86,11 +86,16 @@ class ViewKey:
 
     def retain(self, token_ids, count, *, run_seed, epoch, transform="retain", admission_attempt=0):
         """Draw without replacement from original token IDs in canonical order."""
-        ids = tuple(sorted(token_ids))
-        if len(set(ids)) != len(ids) or type(count) is not int or not 0 <= count <= len(ids):
-            raise ValueError("view drop requires distinct IDs and a feasible retained count")
+        if isinstance(token_ids, range):
+            ids = token_ids if token_ids.step > 0 else token_ids[::-1]
+        else:
+            ids = tuple(sorted(token_ids))
+            if len(set(ids)) != len(ids):
+                raise ValueError("view drop requires distinct IDs")
+        if type(count) is not int or not 0 <= count <= len(ids):
+            raise ValueError("view drop requires a feasible retained count")
         if count == len(ids):
-            return ids
+            return tuple(ids)
         generator = torch.Generator(device="cpu")
         generator.manual_seed(
             self.seed(run_seed, epoch, transform, admission_attempt=admission_attempt)

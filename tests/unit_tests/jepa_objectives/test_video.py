@@ -83,6 +83,41 @@ def test_scaling_video_stats_draw_locally_and_reduce_before_finalizing(monkeypat
     torch.testing.assert_close(torch.stack(losses), losses[0].expand(3), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize(
+    "profile,per_frame", [("v1", False), ("v16", False), ("v2", False), ("v2", True)]
+)
+def test_video_drop_preserves_patch_ids(profile, per_frame):
+    sample = SampleKey("clip", "1", "train", "source", "record", "window", 0, 16, 15)
+    key = ViewKey(sample, 1, ViewRole.LOCAL, profile)
+    for epoch in (0, 3):
+        draw = dict(run_seed=17, epoch=epoch)
+        if per_frame:
+            expected = tuple(
+                patch
+                for frame in range(3)
+                for patch in key.retain(
+                    [(i,) for i in range(frame * 6, (frame + 1) * 6)],
+                    2,
+                    transform=f"video_drop_frame_{frame}",
+                    **draw,
+                )
+            )
+        else:
+            count = 6 if profile == "v2" else 4
+            expected = key.retain([(i,) for i in range(18)], count, **draw)
+        actual = retained_patches(
+            key,
+            frames=3,
+            grid=(2, 3),
+            keep=0.25,
+            profile=profile,
+            seed=17,
+            epoch=epoch,
+            per_frame=per_frame,
+        )
+        assert actual == expected
+
+
 @pytest.mark.parametrize("profile,counts", [("v1", (157, 29)), ("v2", (160, 32))])
 def test_reference_profiles(profile, counts):
     torch.manual_seed(17)

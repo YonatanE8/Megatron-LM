@@ -58,6 +58,17 @@ def public_samples():
     return [first, replace(first, recording="r2", window="empty_local")]
 
 
+@pytest.mark.parametrize("ids", (range(19), range(31, 2, -3), range(-4, 13, 2), range(0)))
+def test_range_retention_matches_materialized_ids(ids):
+    key = ViewKey(public_samples()[0], 0, ViewRole.GLOBAL, "range")
+    for epoch in (0, 1):
+        for count in {0, len(ids) // 2, len(ids)}:
+            kwargs = dict(run_seed=17, epoch=epoch, transform="patches", admission_attempt=3)
+            actual = key.retain(ids, count, **kwargs)
+            assert type(actual) is tuple
+            assert actual == key.retain(list(ids), count, **kwargs)
+
+
 def test_keyed_view_identity():
     samples = public_samples()
     base = make_plans(samples, 0, 0)
