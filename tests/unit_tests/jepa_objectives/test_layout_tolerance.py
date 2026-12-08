@@ -76,6 +76,20 @@ def test_stacked_layers_cannot_hide_a_small_layer_error():
     assert report["max_relative_l2"] == 0
 
 
+def test_stacked_layers_preserve_opaque_transformer_engine_state():
+    key = "online.block.layers.self_attention.linear_qkv._extra_state/shard_0_2"
+    state = {
+        "iteration": 8,
+        "train_state": {"consumed_train_samples": torch.tensor(64)},
+        "online.weight": torch.ones(4),
+        key: torch.empty(0, dtype=torch.uint8),
+    }
+    assert _compare_generations(state, dict(state), "bf16")["max_relative_l2"] == 0
+    state[key] = torch.tensor([1, 2], dtype=torch.uint8)
+    with pytest.raises(AssertionError):
+        _compare_generations(state, {**state, key: torch.tensor([1, 3], dtype=torch.uint8)}, "bf16")
+
+
 def test_checkpoint_gate_requires_a_real_bf16_master():
     control = {
         "iteration": 8,

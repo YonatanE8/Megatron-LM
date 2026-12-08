@@ -21,7 +21,10 @@ def _logical_tensors(name, tensor):
     # A homogeneous Core TransformerBlock stores layers on an extra leading
     # axis. Heterogeneous checkpoints already include the layer index in the key.
     match = _STACKED_LAYERS.search(name)
-    if match is None:
+    # Transformer Engine also stores opaque, per-shard auxiliary state below
+    # the layer prefix. Its serialized bytes have no leading model-layer axis.
+    field = name.rsplit(".", 1)[-1].partition("/")[0]
+    if match is None or field == "_extra_state":
         yield name, tensor
         return
     if tensor.ndim == 0 or tensor.size(0) == 0:
