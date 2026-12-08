@@ -80,3 +80,47 @@ def test_logical_projector_dp_partitions():
         for group in subgroups:
             dist.destroy_process_group(group)
         Utils.destroy_model_parallel()
+
+
+def test_single_contributor_matches_native_projector_and_adamw():
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        group = dist.group.WORLD
+        device = torch.device("cuda", torch.cuda.current_device())
+        torch.manual_seed(29)
+        rows = torch.randn(6, 2, 4, device=device)
+        adjoint = torch.randn(6, 2, 3, device=device)
+        owns = group.rank() == group.size() - 1
+        local = rows[: len(rows) if owns else 0].detach().requires_grad_()
+        dense = rows.detach().requires_grad_()
+        roles = (ViewRole.GLOBAL, ViewRole.LOCAL)
+        projector = nn.Sequential(
+            nn.Linear(4, 6), nn.BatchNorm1d(6, momentum=None), nn.GELU(), nn.Linear(6, 3)
+        ).to(device)
+        reference = copy.deepcopy(projector)
+        actual = project_global(projector, GroupedReadouts(local, roles), group).values
+        expected = reference(dense.flatten(0, 1)).reshape(6, 2, 3)
+        torch.testing.assert_close(actual, expected[: len(local)], atol=0, rtol=0)
+        (actual * adjoint[: len(local)]).sum().backward()
+        (expected * adjoint).sum().backward()
+        torch.testing.assert_close(local.grad, dense.grad[: len(local)], atol=0, rtol=0)
+        for p, q in zip(projector.parameters(), reference.parameters(), strict=True):
+            dist.all_reduce(p.grad, group=group)
+            torch.testing.assert_close(p.grad, q.grad, atol=0, rtol=0)
+        for p, q in zip(projector.buffers(), reference.buffers(), strict=True):
+            torch.testing.assert_close(p, q, atol=0, rtol=0)
+        actual_opt = torch.optim.AdamW(projector.parameters())
+        expected_opt = torch.optim.AdamW(reference.parameters())
+        actual_opt.step()
+        expected_opt.step()
+        for p, q in zip(projector.parameters(), reference.parameters(), strict=True):
+            torch.testing.assert_close(p, q, atol=0, rtol=0)
+            torch.testing.assert_close(actual_opt.state[p], expected_opt.state[q], atol=0, rtol=0)
+
+        before = [buffer.clone() for buffer in projector.buffers()]
+        single = GroupedReadouts(local[:1, :1], roles[:1])
+        assert project_global(projector, single, group).values.shape == (0, 1, 3)
+        for buffer, saved in zip(projector.buffers(), before, strict=True):
+            torch.testing.assert_close(buffer, saved, atol=0, rtol=0)
+    finally:
+        Utils.destroy_model_parallel()

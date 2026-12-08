@@ -13,20 +13,39 @@ def project_global(projector, views, group):
     linear, bn, activation, output = projector
     rows = views.values.reshape(-1, views.values.size(-1)).float()
     z = linear(rows)
-    if not bn.training:
+    lanes = dist.get_world_size(group) if bn.training else 1
+    if not bn.training or (lanes == 1 and len(z) >= 2):
         projected = output(activation(bn(z)))
         return GroupedReadouts(
             projected.reshape(*views.values.shape[:2], output.out_features), views.roles
         )
 
-    count = torch.tensor(z.size(0), device=z.device, dtype=torch.int64)
-    dist.all_reduce(count, group=group)
+    rank = dist.get_rank(group)
+    inventory = torch.tensor([len(z), int(len(z) > 0), rank if len(z) else 0], device=z.device)
+    if lanes > 1:
+        dist.all_reduce(inventory, group=group)
+    total, contributors, owner = inventory.tolist()
     # Unsupported projector groups emit connected zeros and leave the running state alone.
-    if int(count) < 2:
+    if total < 2:
         projected = output(z[:0])
         return GroupedReadouts(
             projected.reshape(0, views.values.size(1), output.out_features), views.roles
         )
+    if contributors == 1:
+        # A single lane already holds the complete population. Use the native dense
+        # BN forward and backward there so a redundant affine shift has the same
+        # floating-point derivative as the dense training reference.
+        normalized = bn(z) if len(z) else z * bn.weight + bn.bias
+        with torch.no_grad():
+            for buffer in bn.buffers():
+                # Native BN saves its buffers for backward. Broadcast a copy on the owner.
+                shared = buffer.detach().clone() if rank == owner else buffer
+                dist.broadcast(shared, group_src=owner, group=group)
+        projected = output(activation(normalized))
+        return GroupedReadouts(
+            projected.reshape(*views.values.shape[:2], output.out_features), views.roles
+        )
+    count = inventory[0]
     mean = all_reduce(z.sum(dim=0), group=group) / count
     centered = z - mean
     variance = all_reduce(centered.square().sum(dim=0), group=group) / count
