@@ -5,8 +5,6 @@ from collections.abc import Mapping
 
 import yaml
 
-from megatron.core.models.jepa.objectives import compile_objectives
-
 
 class _StrictLoader(yaml.SafeLoader):
     """YAML loader which rejects duplicate declarations and merge aliases."""
@@ -42,6 +40,8 @@ def load_objectives(path, *, profiles, factories):
     Profiles map names to (objective defaults, adapter capabilities). The explicit
     terms list replaces the preset's entire list.
     """
+    from megatron.core.models.jepa.objectives import compile_objectives
+
     spec = _read_yaml(path)
     if not isinstance(spec, Mapping):
         raise ValueError("objective file must be a mapping")

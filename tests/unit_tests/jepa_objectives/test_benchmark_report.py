@@ -19,7 +19,7 @@ from examples.jepa.mfu import (
 )
 
 
-@pytest.mark.parametrize("workflow", ["benchmark_only", "benchmark_full"])
+@pytest.mark.parametrize("workflow", ["benchmark_only", "benchmark_full", "weather_scaling"])
 def test_benchmark_requires_peak_before_preparing_inputs(workflow, tmp_path, monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
     monkeypatch.setenv("MEGATRON_JEPA_DEVICE", "fixture")

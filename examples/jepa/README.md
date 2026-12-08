@@ -148,8 +148,10 @@ This measures 4, 8, 16 and 32 real windows per GPU in one microbatch,
 giving global batches of 16, 32, 64 and 128. The reference encoder has
 one layer, width 128 and two heads. The larger encoder has twelve layers,
 width 768 and twelve heads. Both use 64 features per attention head,
-a one-layer FP32 predictor, a BF16 online encoder and an FP32 full-window
-EMA teacher. Every window keeps the same three visible and seven masked
+a one-layer FP32 predictor and a BF16 online encoder. The full-window
+teacher stores its EMA weights in FP32, casts them to the online parameter
+dtypes for its forward pass, and normalizes its targets in FP32.
+Every window keeps the same three visible and seven masked
 32-row patches.
 
 The published Weather split contains only 105 eligible nonoverlapping

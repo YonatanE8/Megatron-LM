@@ -221,9 +221,12 @@ runpy.run_module('examples.timeseries.prepare', run_name='__main__')
 
 
 def test_weather_scaling_uses_complete_train_windows(tmp_path):
+    from examples.jepa.config import read_profile
+    from examples.jepa.weather_scaling import prepare
+
     source = Path(os.environ["MEGATRON_JEPA_INPUT_ROOT"]) / "weather.csv"
     original = prepare_weather(source, tmp_path / "original")
-    scaling = prepare_weather(source, tmp_path / "scaling", train_window_stride=32)
+    scaling = prepare_weather(source, tmp_path / "scaling/input", train_window_stride=32)
     a, b = (json.loads(path.read_text()) for path in (original, scaling))
     assert (a["version"], b["version"], b["train_window_stride"]) == (1, 2, 32)
     for key in ("normalizer", "source_sha256", "values", "observed"):
@@ -235,6 +238,18 @@ def test_weather_scaling_uses_complete_train_windows(tmp_path):
     assert set(a["splits"]["train"]["windows"]).issubset(data.windows)
     for i, origin in enumerate(data.windows):
         assert data[i][0] == origin and data.observed[origin : origin + 320].all()
+    prepare(tmp_path / "scaling", devices=4)
+    for name, shape in (("reference", (1, 128, 2)), ("larger", (12, 768, 12))):
+        for batch in (4, 8, 16, 32):
+            cell = tmp_path / "scaling" / f"{name}-{batch}"
+            control, candidate = (
+                read_profile(cell / f"{arm}.yaml") for arm in ("control", "candidate")
+            )
+            assert not control.pop("vectorized") and candidate.pop("vectorized")
+            assert candidate == control
+            assert tuple(candidate[k] for k in ("layers", "width", "heads")) == shape
+            assert (candidate["micro_batch"], candidate["global_batch"]) == (batch, 4 * batch)
+            assert candidate["prefix_limit"] == 1024 and candidate["predictor_fp32"]
     for stride in (0, 321, True):
         with pytest.raises(ValueError, match="stride"):
             prepare_weather(source, tmp_path / "invalid", train_window_stride=stride)
