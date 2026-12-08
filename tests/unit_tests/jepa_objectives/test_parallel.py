@@ -2,13 +2,17 @@
 """X19: rank-owned exact projector/statistics gradients on real GPU process groups."""
 
 import copy
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
 from torch import nn
 
+from examples.jepa.config import read_profile
 from examples.jepa.projector import project_global
+from examples.jepa.shared_training import SharedProfile, SharedTraining, _projector
 from examples.jepa.step import reduce_additive, reduce_statistics
+from megatron.core.models.jepa.learner import build_learner
 from megatron.core.models.jepa.multiview import GroupedReadouts, ViewRole
 from megatron.core.models.jepa.statistics import SIGReg, sample_directions
 from megatron.core.models.jepa.terms import ViewAgreement
@@ -122,5 +126,52 @@ def test_single_contributor_matches_native_projector_and_adamw():
         assert project_global(projector, single, group).values.shape == (0, 1, 3)
         for buffer, saved in zip(projector.buffers(), before, strict=True):
             torch.testing.assert_close(buffer, saved, atol=0, rtol=0)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def _check_empty_readout_replay(group, device):
+    profile = SharedProfile(**read_profile("examples/jepa/configs/lejepa_image_ci.yaml"))
+    runner = SharedTraining.__new__(SharedTraining)
+    runner.profile, runner.device, runner.group = profile, device, group
+    runner.roles = (ViewRole.GLOBAL,) * 2 + (ViewRole.LOCAL,) * 6
+    program = runner._program()
+    runner.coupled = program.terms
+    runner.model = build_learner(
+        None,
+        program,
+        encoder_factory=nn.Identity,
+        roles=runner.roles,
+        projector_factory=lambda: _projector(profile),
+        readout_width=profile.width,
+        projection_width=profile.projection_width,
+        pg_collection=group,
+    ).to(device)
+    plan = SimpleNamespace(coefficients={t.spec.name: t.spec.coefficient(0) for t in program.terms})
+    shape = (0, len(runner.roles), profile.width)
+    cached = tuple(torch.empty(shape, device=device) for _ in range(2))
+    replay, (value, reports, supported) = runner._readout_replay(cached, plan, 0)
+    assert not supported and value.item() == 0
+    assert all(report.tolist() == [0, 0] for report in reports.values())
+    assert all(grad is None for _, grad in replay.parameter_gradients)
+    assert runner.model.projector[1].num_batches_tracked.item() == 0
+    for i, (rows, grad) in enumerate(zip(cached, replay.readout_gradients, strict=True)):
+        assert grad is not None and grad.shape == rows.shape
+        rows.requires_grad_()
+        replay.surrogate(i, rows, include_parameters=i == 0).backward()
+        torch.testing.assert_close(rows.grad, grad, atol=0, rtol=0)
+
+    rows = torch.randn(2, len(runner.roles), profile.width, device=device)
+    _, (value, _, supported) = runner._readout_replay((rows,), plan, 0)
+    assert supported and torch.isfinite(value)
+    assert runner.model.projector[1].num_batches_tracked.item() == 1
+
+
+def test_replay_when_every_data_rank_has_no_admitted_readouts():
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        _check_empty_readout_replay(
+            dist.group.WORLD, torch.device("cuda", torch.cuda.current_device())
+        )
     finally:
         Utils.destroy_model_parallel()

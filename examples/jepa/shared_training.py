@@ -1404,7 +1404,8 @@ class SharedTraining(Callback):
         if footprint > self.profile.replay_bytes:
             raise ValueError(f"gathered compact readouts require {footprint} bytes")
         if max_rows == 0:
-            return tuple(local for _ in sizes)
+            # The local slot is replaced by the live autograd leaf during replay.
+            return tuple(None if i == rank else local for i in range(lanes))
         padded = local.new_zeros((max_rows, *local.shape[1:]))
         padded[: len(local)] = local
         gathered = [torch.empty_like(padded) for _ in sizes]
