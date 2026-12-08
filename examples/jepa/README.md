@@ -170,7 +170,17 @@ model and batch size, the worst trained-tensor error, actual visits, peak
 memory, step time, throughput and end-to-end model MFU. Status 3 identifies
 a numerical or MFU miss. Each cell is a single timing measurement. The
 three alternating pairs in `benchmark_only` are required to qualify an
-optimization.
+optimization. To repeat a specific cell with paired controls, use its
+generated configs and the same train stride. For example, after the ladder
+completes, run the following in the same four-GPU environment.
+
+```bash
+MEGATRON_JEPA_PROFILE=ts_jepa_weather \
+MEGATRON_JEPA_WEATHER_TRAIN_STRIDE=32 \
+MEGATRON_JEPA_BENCHMARK_CONTROL="$fresh_output/larger-32/control.yaml" \
+MEGATRON_JEPA_BENCHMARK_CANDIDATE="$fresh_output/larger-32/candidate.yaml" \
+bash tests/functional_tests/test_cases/jepa_objectives/workflow.sh benchmark_only "$inputs" "$paired_output"
+```
 
 The shared-view recipes accept a positive integer `sigreg_chunk_size`. It sets
 how many random projection directions SIGReg evaluates together. The default

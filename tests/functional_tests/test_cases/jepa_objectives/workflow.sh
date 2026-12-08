@@ -88,6 +88,13 @@ benchmark_configs() {
     candidate_cfg="${MEGATRON_JEPA_BENCHMARK_CANDIDATE:-examples/jepa/configs/${candidate}.yaml}"
 }
 
+prepare_benchmark() {
+    if [[ -n ${MEGATRON_JEPA_WEATHER_TRAIN_STRIDE:-} ]]; then
+        set -- "$@" --weather-train-stride "$MEGATRON_JEPA_WEATHER_TRAIN_STRIDE"
+    fi
+    prepare "$@"
+}
+
 case "$case_name" in
     step_contract|step_overflow)
         program=tests/functional_tests/test_cases/jepa_objectives/step_contract.py
@@ -342,7 +349,7 @@ PY
         ;;
     benchmark_collectives)
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
-        prepare "$profile" "$output/input"
+        prepare_benchmark "$profile" "$output/input"
         manifest="$output/input/manifest.json"
         benchmark_configs "$profile"
         for variant in control candidate; do
@@ -358,7 +365,7 @@ PY
         peak=(--device "${MEGATRON_JEPA_DEVICE:?set the measured CUDA device name}"
             --dense-bf16-tflops "${MEGATRON_JEPA_DENSE_BF16_TFLOPS:?set the SKU-specific dense peak per GPU}"
             --peak-source "${MEGATRON_JEPA_PEAK_SOURCE:?set the hardware specification source}")
-        prepare "$profile" "$output/input"
+        prepare_benchmark "$profile" "$output/input"
         manifest="$output/input/manifest.json"
         benchmark_configs "$profile"
         for variant in control candidate; do
