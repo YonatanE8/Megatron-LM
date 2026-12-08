@@ -73,6 +73,19 @@ def test_tensor_layout_presets_share_qualified_precision(profile, precision_keys
     assert sharded == {**sequence, "distributed_optimizer": True}
 
 
+@pytest.mark.parametrize("suffix", ("", "_raw"))
+def test_context_presets_use_qualified_exchange_and_precision(suffix):
+    configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
+    short = read_profile(configs / f"lejepa_temporal_cp2{suffix}_ci.yaml")
+    qualified = read_profile(
+        configs / f"lejepa_temporal_context_bf16_fp32_affines_cp2{suffix}_ci.yaml"
+    )
+    assert short == qualified
+    assert (short["context_parallel"], short["context_communication"]) == (2, "all_gather")
+    for method in ("replicated", "projections", "attention", "slots", "affines"):
+        assert short[f"context_fp32_{method}"] is True
+
+
 def test_objective_program(tmp_path):
     scalar = TensorSpec("scalar", (1,), "kW")
     adapter = AdapterCapabilities(
