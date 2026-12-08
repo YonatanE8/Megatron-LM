@@ -217,6 +217,30 @@ def _take(rows, indices):
     return torch.gather(rows, dim=1, index=indices[..., None].expand(-1, -1, rows.size(-1)))
 
 
+def _teacher_readout(encode, evidence, masked, policy):
+    if policy == "full_window":
+        full = encode(evidence)
+        return _take(F.layer_norm(full.float(), (full.size(-1),)), masked)
+    target = encode(_take(evidence, masked), masked)
+    return F.layer_norm(target.float(), (target.size(-1),))
+
+
+class _SamplewiseWeatherTarget(nn.Module):
+    """Apply one functional teacher-weight snapshot to the original one-window forwards."""
+
+    def __init__(self, encoder, policy):
+        super().__init__()
+        self.encoder = encoder
+        self.policy = policy
+
+    def forward(self, evidence, masked):
+        targets = [
+            _teacher_readout(self.encoder, row, hide, self.policy)
+            for row, hide in zip(evidence.split(1), masked.split(1), strict=True)
+        ]
+        return torch.cat(targets)
+
+
 class RegularGridJEPA(MegatronModule):
     """Separate online/predictor and full-window or masked-only EMA target graphs."""
 
@@ -308,35 +332,39 @@ class RegularGridJEPA(MegatronModule):
         self.committed_updates.add_(1)
 
     @torch.no_grad()
-    def target(self, evidence, masked):
-        """Normalize teacher features before gathering only observed masked rows."""
+    def target(self, evidence, masked, *, samplewise=False):
+        """Use current EMA weights and normalize each teacher token before selection."""
         online = dict(self.online.named_parameters())
         weights = {
             name: value.to(online[name].dtype) for name, value in self.target_ema.named_parameters()
         }
-        if self.teacher_policy == "full_window":
-            full = functional_call(self.target_ema, weights, (evidence,))
-            return _take(F.layer_norm(full.float(), (full.size(-1),)), masked)
-        target = functional_call(self.target_ema, weights, (_take(evidence, masked), masked))
-        return F.layer_norm(target.float(), (target.size(-1),))
+        if samplewise:
+            teacher = _SamplewiseWeatherTarget(self.target_ema, self.teacher_policy)
+            weights = {f"encoder.{name}": value for name, value in weights.items()}
+            return functional_call(teacher, weights, (evidence, masked))
+
+        def encode(*args):
+            return functional_call(self.target_ema, weights, args)
+
+        return _teacher_readout(encode, evidence, masked, self.teacher_policy)
 
     def forward(self, evidence, visible, masked):
         """Return live masked predictions and separately detached target vectors."""
         if evidence.ndim != 3 or evidence.shape[1:] != (10, 32):
             raise ValueError("Weather JEPA expects [batch,10,32] windows")
-        if self.vectorized:
-            return self._forward_batch(evidence, visible, masked)
-        rows = [
-            self._forward_batch(row, show, hide)
+        if self.vectorized or evidence.size(0) == 1:
+            return self._predict(evidence, visible, masked), self.target(evidence, masked)
+        predictions = [
+            self._predict(row, show, hide)
             for row, show, hide in zip(
                 evidence.split(1), visible.split(1), masked.split(1), strict=True
             )
         ]
-        return tuple(torch.cat(group) for group in zip(*rows, strict=True))
+        return torch.cat(predictions), self.target(evidence, masked, samplewise=True)
 
-    def _forward_batch(self, evidence, visible, masked):
+    def _predict(self, evidence, visible, masked):
         context = self.online(_take(evidence, visible), visible)
-        return self.predictor(context, visible, masked), self.target(evidence, masked)
+        return self.predictor(context, visible, masked)
 
 
 def import_reference_weights(model, source, *, component):

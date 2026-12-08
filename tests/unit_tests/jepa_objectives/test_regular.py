@@ -12,6 +12,7 @@ from examples.jepa.evaluate import _accumulate, score_weather
 from examples.jepa.fit import WeatherFit
 from examples.jepa.prepare_series import prepare_weather
 from examples.jepa.regular import RegularGridDataset, weather_clock
+from megatron.core.models.timeseries import regular_grid
 from megatron.core.models.timeseries.regular_grid import RegularGridJEPA
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -72,6 +73,43 @@ def test_weather_reference(tmp_path):
         previous.lerp(full.online.tokenizer.conv.weight.detach(), 0.002),
     )
     assert int(full.committed_updates) == 1
+
+
+@pytest.mark.parametrize("policy", ("full_window", "masked_only"))
+def test_weather_samplewise_teacher_snapshot(policy, monkeypatch):
+    cfg = SimpleNamespace(hidden_size=32, num_attention_heads=2, num_layers=1)
+    model = RegularGridJEPA(cfg, pg_collection=object(), teacher_policy=policy, vectorized=False)
+    model.online.bfloat16()
+    inputs = torch.randn(4, 10, 32)
+    order = torch.stack([torch.randperm(10) for _ in inputs])
+    visible, masked = order[:, :3], order[:, 3:]
+    calls = []
+    apply_weights = regular_grid.functional_call
+
+    def record(module, weights, args):
+        calls.append(len(weights))
+        return apply_weights(module, weights, args)
+
+    monkeypatch.setattr(regular_grid, "functional_call", record)
+    for _ in range(2):
+        predictions, targets = [], []
+        rows = zip(inputs.split(1), visible.split(1), masked.split(1), strict=True)
+        for row, show, hide in rows:
+            context = model.online(regular_grid._take(row, show), show)
+            predictions.append(model.predictor(context, show, hide))
+            targets.append(model.target(row, hide))
+        control, target = torch.cat(predictions), torch.cat(targets)
+        calls.clear()
+        candidate, actual = model(inputs, visible, masked)
+        assert calls == [len(list(model.target_ema.parameters()))]
+        assert torch.equal(actual, target) and not actual.requires_grad
+        assert torch.equal(candidate, control)
+        params = tuple(p for p in model.parameters() if p.requires_grad)
+        expected_grads = torch.autograd.grad((control - target).abs().mean(), params)
+        actual_grads = torch.autograd.grad((candidate - actual).abs().mean(), params)
+        assert all(torch.equal(a, b) for a, b in zip(actual_grads, expected_grads, strict=True))
+        with torch.no_grad():
+            model.target_ema.tokenizer.conv.weight.add_(0.25)
 
 
 def test_weather_rollout():

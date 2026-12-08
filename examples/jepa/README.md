@@ -16,7 +16,7 @@ The video `*_bf16_patches_candidate.yaml` presets prepare the same crops and ret
 
 The matched UCI candidate prepares normalized features once for the union of the tokens retained across views. Each view keeps its original token IDs, and bidirectional views recompute preceding-observation gaps within their own retained history.
 
-The Weather benchmark uses `ts_jepa_weather_bf16_fp32_predictor_control.yaml` and `ts_jepa_weather_bf16_fp32_predictor_candidate.yaml`. Both keep the predictor in FP32 and the encoder in BF16. This preserves the vectorized candidate's throughput while keeping every reconstructed training tensor below the 1% limit. Choose a matched control and candidate with `MEGATRON_JEPA_BENCHMARK_CONTROL` and `MEGATRON_JEPA_BENCHMARK_CANDIDATE` when comparing other precision settings.
+The Weather benchmark uses `ts_jepa_weather_bf16_fp32_predictor_control.yaml` and `ts_jepa_weather_bf16_fp32_predictor_candidate.yaml`. Both keep the predictor in FP32 and the encoder in BF16. On the reference one-layer, width-128 model, the vectorized candidate passed the strict 1% trained-tensor limit at updates eight and 120. The twelve-layer scaling model exceeded that limit. Choose a matched control and candidate with `MEGATRON_JEPA_BENCHMARK_CONTROL` and `MEGATRON_JEPA_BENCHMARK_CANDIDATE` when comparing other precision settings.
 
 The `*_bf16_cache_candidate.yaml` UCI presets retain up to 256 as-of public prefixes per reader. Every draw still selects its own views and computes view-specific history gaps. Supervision continues through the ordinary target reader.
 
@@ -155,6 +155,23 @@ teacher stores its EMA weights in FP32, casts them to the online parameter
 dtypes for its forward pass, and normalizes its targets in FP32.
 Every window keeps the same three visible and seven masked
 32-row patches.
+
+On four GB300s the reference-size vectorized model's worst tensor deviations
+at update eight were 0.227%, 0.231%, 0.309% and 0.415% for 4, 8, 16 and 32
+windows per GPU. At the same batch sizes the larger vectorized model's
+deviations were 7.352%, 6.079%, 5.164% and 4.220%. In each case the reference
+was the samplewise model with the same parameter shapes, data and masks.
+The highest end-to-end model MFUs across the four batch sizes were 0.00302%
+and 0.122%, respectively. Use `vectorized: false` for the larger model's
+samplewise reference.
+
+The samplewise Weather encoder casts its current FP32 EMA teacher weights
+once per microbatch, then applies the same snapshot to each window. At update
+120 the four larger-model batch sizes matched all 810 logical training tensors
+from the original per-window casting implementation. In one matched timing
+at each size, reusing the cast increased throughput by 8.5%, 13.2%, 14.0%
+and 18.1%. The native implementation at 32 windows per GPU processed
+224.4 windows/s at 0.00879% model MFU.
 
 The published Weather split contains only 105 eligible nonoverlapping
 training windows. This scaling case prepares a separate manifest from the
