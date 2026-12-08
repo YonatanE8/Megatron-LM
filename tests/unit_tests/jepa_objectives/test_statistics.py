@@ -65,6 +65,26 @@ def test_characteristic_function():
     torch.testing.assert_close(finite_difference, grad[2, 1, 0], atol=2e-6, rtol=2e-4)
 
 
+@pytest.mark.parametrize("samples", (0, 1, 7))
+def test_sigreg_unmasked_rows_match_explicit_mask(samples):
+    generator = torch.Generator().manual_seed(19)
+    rows = torch.randn(samples, 3, 10, dtype=torch.float64, generator=generator)
+    rows = rows[..., ::2].requires_grad_()
+    directions = torch.randn(5, 11, dtype=rows.dtype, generator=generator, requires_grad=True)
+    term = SIGReg(multiply_by_n=True, chunk_size=4)
+
+    def evaluate(mask):
+        sums = term.statistics(grouped(rows), mask, directions=directions)
+        value = term.finalize(sums).value
+        first = torch.autograd.grad(value, (rows, directions), create_graph=True)
+        curvature = torch.autograd.grad(sum(g.square().sum() for g in first), (rows, directions))
+        return sums.real, sums.imaginary, sums.counts, value, *first, *curvature
+
+    expected = evaluate(torch.ones(samples, 3, dtype=torch.bool))
+    for actual, control in zip(evaluate(None), expected, strict=True):
+        torch.testing.assert_close(actual, control, rtol=0, atol=0)
+
+
 def test_regularizer_composition():
     floor = ViewMomentPenalty(covariance=False)
     covariance = ViewMomentPenalty(covariance=True, covariance_max_width=4)
@@ -156,16 +176,19 @@ def test_compiled_sigreg_matches_eager_gradients():
     data = torch.randn(7, 3, 5, device=device, generator=generator)
     valid = torch.rand(7, 3, device=device, generator=generator) > 0.25
     directions = sample_directions(5, 11, seed=27, device=device)
-    values = data.masked_fill(~valid[..., None], torch.nan).requires_grad_()
-    results = []
-    for compiled in (False, True):
-        term = SIGReg(multiply_by_n=True, chunk_size=4, compile_chunks=compiled)
-        sums = term.statistics(grouped(values), valid, directions=directions)
-        loss = term.finalize(sums).value
-        (gradient,) = torch.autograd.grad(loss, values)
-        results.append((loss.detach(), gradient))
-    torch.testing.assert_close(results[1], results[0], rtol=2e-5, atol=2e-6)
-    assert torch.count_nonzero(results[1][1][~valid]) == 0
+    terms = [SIGReg(multiply_by_n=True, chunk_size=4, compile_chunks=c) for c in (False, True)]
+    for mask in (valid, None):
+        values = data.masked_fill(~mask[..., None], torch.nan) if mask is not None else data
+        values = values.requires_grad_()
+        results = []
+        for term in terms:
+            sums = term.statistics(grouped(values), mask, directions=directions)
+            loss = term.finalize(sums).value
+            (gradient,) = torch.autograd.grad(loss, values)
+            results.append((loss.detach(), gradient))
+        torch.testing.assert_close(results[1], results[0], rtol=2e-5, atol=2e-6)
+        if mask is not None:
+            assert torch.count_nonzero(results[1][1][~mask]) == 0
 
 
 @pytest.mark.parametrize(

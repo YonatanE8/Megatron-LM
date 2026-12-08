@@ -64,6 +64,8 @@ class CharacteristicSums:
 def _characteristic_chunk(values, valid, directions, knots):
     with torch.autocast(device_type=values.device.type, enabled=False):
         phase = (values @ directions).unsqueeze(-1) * knots
+        if valid is None:
+            return phase.cos().sum(dim=1), phase.sin().sum(dim=1)
         mask = valid[..., None, None]
         real = phase.cos().masked_fill(~mask, 0).sum(dim=1)
         imaginary = phase.sin().masked_fill(~mask, 0).sum(dim=1)
@@ -88,8 +90,14 @@ class SIGReg(nn.Module):
 
     def statistics(self, projected, valid=None, *, directions):
         """Compute additive ECF sufficient statistics in bounded direction chunks."""
-        values, valid = _valid_rows(projected, valid)
-        values = values.masked_fill(~valid[..., None], 0)
+        if valid is None:
+            # Keep the matrix layout of the masked path without allocating an all-true mask.
+            values = loss_precision(projected.values).transpose(0, 1).contiguous()
+            counts = values.new_full((values.size(0),), values.size(1), dtype=torch.int64)
+        else:
+            values, valid = _valid_rows(projected, valid)
+            values = values.masked_fill(~valid[..., None], 0)
+            counts = valid.sum(1)
         if directions.ndim != 2 or directions.size(0) != values.size(-1) or not directions.size(1):
             raise ValueError("SIGReg directions must have shape [feature, num_directions]")
         knots = torch.linspace(0, 3, 17, dtype=values.dtype, device=values.device)
@@ -108,7 +116,7 @@ class SIGReg(nn.Module):
             else:
                 sums.append(self.chunk(*args))
         real, imaginary = zip(*sums, strict=True)
-        return CharacteristicSums(torch.cat(real, dim=1), torch.cat(imaginary, dim=1), valid.sum(1))
+        return CharacteristicSums(torch.cat(real, dim=1), torch.cat(imaginary, dim=1), counts)
 
     def finalize(self, statistics):
         """Apply the chosen count convention after reducing sums and counts."""
