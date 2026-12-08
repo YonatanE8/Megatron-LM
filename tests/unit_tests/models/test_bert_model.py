@@ -1,5 +1,6 @@
 # Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
+import inspect
 import os
 
 import pytest
@@ -259,25 +260,51 @@ class TestBertModelAttentionDimensions:
         ), f"Expected b11s for attn_mask_dimensions but got {attn_mask_dimensions}"
 
     @pytest.mark.internal
-    @pytest.mark.flaky
-    @pytest.mark.flaky_in_dev
-    def test_transformer_engine_version_1_7_to_1_10_rng_error(self, mocker):
+    @pytest.mark.parametrize("legacy_signature", (False, True), ids=("installed", "pre-1.7"))
+    def test_transformer_engine_version_1_7_to_1_10_rng_error(self, mocker, legacy_signature):
+        te = pytest.importorskip("transformer_engine.pytorch")
+        init = te.Linear.__init__
+        signature = inspect.signature(init)
+        if legacy_signature:
+            # TE 1.7 added rng_tracker_name. Simulate a constructor that predates it
+            # while Megatron sees 1.8, independently of the installed TE version.
+            signature = signature.replace(
+                parameters=[
+                    p for p in signature.parameters.values() if p.name != "rng_tracker_name"
+                ]
+            )
+        calls = []
+
+        def init_linear(module, *args, **kwargs):
+            calls.append((module, kwargs))
+            signature.bind(module, *args, **kwargs)
+            return init(module, *args, **kwargs)
+
+        mocker.patch.object(te.Linear, "__init__", init_linear)
         submodules = get_bert_layer_with_transformer_engine_submodules()
         submodules.self_attention.params['attn_mask_type'] = AttnMaskType.padding
         mocker.patch("megatron.core.utils.get_te_version", return_value=PkgVersion("1.8"))
-        with pytest.raises(Exception) as exc_info:
-            self.bert_model = BertModel(
+
+        def build():
+            return BertModel(
                 config=self.transformer_config,
                 num_tokentypes=0,
                 transformer_layer_spec=ModuleSpec(module=TransformerLayer, submodules=submodules),
                 vocab_size=100,
                 max_sequence_length=4,
             )
-        assert str(exc_info.value) == (
-            "Linear.__init__() got an unexpected keyword argument 'rng_tracker_name' when "
-            "instantiating TERowParallelLinear when instantiating SelfAttention when "
-            "instantiating TransformerLayer"
-        )
+
+        if "rng_tracker_name" in signature.parameters:
+            projection = build().encoder.layers[0].self_attention.linear_proj
+            assert any(
+                layer is projection and "rng_tracker_name" in kwargs for layer, kwargs in calls
+            )
+        else:
+            with pytest.raises(TypeError, match="unexpected keyword argument 'rng_tracker_name'"):
+                build()
+            module, kwargs = calls[-1]
+            assert isinstance(module, submodules.self_attention.submodules.linear_proj)
+            assert "rng_tracker_name" in kwargs
 
     @pytest.mark.internal
     def test_transformer_engine_version_1_7_to_1_10_unfused_attention(self, mocker):
