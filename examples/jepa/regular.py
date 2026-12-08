@@ -16,13 +16,23 @@ class RegularGridDataset:
     def __init__(self, manifest, split):
         self.manifest = Path(manifest)
         data = self.document = json.loads(self.manifest.read_text())
+        version = data.get("version")
         if (
             data.get("format") != "jepa_regular_grid"
-            or type(data.get("version")) is not int
-            or data["version"] != 1
+            or type(version) is not int
+            or version not in (1, 2)
             or (data["patches_per_window"], data["patch_length"]) != (10, 32)
         ):
             raise ValueError("unsupported regular-grid data version or patch geometry")
+        stride = 320 if version == 1 else data.get("train_window_stride")
+        if (
+            type(stride) is not int
+            or not 1 <= stride <= 320
+            or (version == 1 and "train_window_stride" in data)
+        ):
+            raise ValueError("invalid regular-grid training window stride")
+        if split != "train":
+            stride = 320
         self.values = np.load(
             checked_object(self.manifest, data["values"]), mmap_mode="r", allow_pickle=False
         )
@@ -44,7 +54,10 @@ class RegularGridDataset:
         self.start, self.stop = entry["start"], entry["stop"]
         self.windows = tuple(entry["windows"])
         if self.windows != tuple(sorted(set(self.windows))) or any(
-            not self.start <= i <= self.stop - 320 or (i - self.start) % 320 for i in self.windows
+            type(i) is not int
+            or not self.start <= i <= self.stop - 320
+            or (i - self.start) % stride
+            for i in self.windows
         ):
             raise ValueError("regular-grid window inventory crosses a split or is duplicated")
 

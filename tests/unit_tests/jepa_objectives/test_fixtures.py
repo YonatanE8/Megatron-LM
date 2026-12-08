@@ -17,6 +17,8 @@ from zipfile import ZipFile
 import numpy as np
 import pytest
 
+from examples.jepa.prepare_series import prepare_weather
+from examples.jepa.regular import RegularGridDataset
 from examples.timeseries.data import TemporalDataset
 from megatron.temporal_data.schema import SchemaError
 
@@ -216,3 +218,27 @@ runpy.run_module('examples.timeseries.prepare', run_name='__main__')
         stream.write(b"corrupt!")
     with pytest.raises(SchemaError, match="hash mismatch"):
         TemporalDataset(corrupted / "manifest.json")
+
+
+def test_weather_scaling_uses_complete_train_windows(tmp_path):
+    source = Path(os.environ["MEGATRON_JEPA_INPUT_ROOT"]) / "weather.csv"
+    original = prepare_weather(source, tmp_path / "original")
+    scaling = prepare_weather(source, tmp_path / "scaling", train_window_stride=32)
+    a, b = (json.loads(path.read_text()) for path in (original, scaling))
+    assert (a["version"], b["version"], b["train_window_stride"]) == (1, 2, 32)
+    for key in ("normalizer", "source_sha256", "values", "observed"):
+        assert a[key] == b[key]
+    for split in ("validation", "test"):
+        assert a["splits"][split] == b["splits"][split]
+    data = RegularGridDataset(scaling, "train")
+    assert len(data) == 1040 and len(set(data.windows)) == len(data)
+    assert set(a["splits"]["train"]["windows"]).issubset(data.windows)
+    for i, origin in enumerate(data.windows):
+        assert data[i][0] == origin and data.observed[origin : origin + 320].all()
+    for stride in (0, 321, True):
+        with pytest.raises(ValueError, match="stride"):
+            prepare_weather(source, tmp_path / "invalid", train_window_stride=stride)
+    b["train_window_stride"] = 0
+    scaling.write_text(json.dumps(b))
+    with pytest.raises(ValueError, match="stride"):
+        RegularGridDataset(scaling, "train")

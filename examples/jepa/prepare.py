@@ -18,8 +18,11 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--sentinel-preserving", action="store_true")
+    parser.add_argument("--weather-train-stride", type=int, metavar="ROWS")
     parser.add_argument("--irregular", action="store_true")
     args = parser.parse_args()
+    if args.weather_train_stride is not None and args.recipe not in REGULAR:
+        parser.error("--weather-train-stride requires the Weather recipe")
     if args.recipe in IMAGE:
         from examples.jepa.prepare_media import prepare_images
 
@@ -32,7 +35,12 @@ def main():
         from examples.jepa.prepare_series import prepare_weather
 
         result = prepare_weather(
-            args.source, args.output, preserve_sentinel=args.sentinel_preserving
+            args.source,
+            args.output,
+            preserve_sentinel=args.sentinel_preserving,
+            train_window_stride=(
+                320 if args.weather_train_stride is None else args.weather_train_stride
+            ),
         )
     else:
         from examples.jepa.prepare_series import prepare_temporal

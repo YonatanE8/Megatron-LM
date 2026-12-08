@@ -147,6 +147,37 @@ case "$case_name" in
             fi
         fi
         ;;
+    weather_scaling)
+        : "${MEGATRON_JEPA_DEVICE:?set the exact GPU model}"
+        : "${MEGATRON_JEPA_DENSE_BF16_TFLOPS:?set the dense BF16 TFLOPs per GPU}"
+        : "${MEGATRON_JEPA_PEAK_SOURCE:?identify the peak specification}"
+        prepare ts_jepa_weather "$output/input" --weather-train-stride 32
+        manifest="$output/input/manifest.json"
+        python -m examples.jepa.weather_scaling prepare "$output" --devices "$ranks"
+        for size in reference larger; do
+            for batch in 4 8 16 32; do
+                cell="$output/$size-$batch"
+                for arm in control candidate; do
+                    "${launcher[@]}" -m examples.jepa.pretrain --data-manifest "$manifest" \
+                        --run-config "$cell/$arm.yaml" --save "$cell/eight-$arm" \
+                        --audit-dir "$cell/trace-$arm" --save-interval 8 --exit-interval 8 \
+                        > "$cell/eight-$arm.log" 2>&1
+                done
+                diff -qr "$cell/trace-control" "$cell/trace-candidate"
+                comparison=0
+                python -m examples.jepa.compare_layouts --precision bf16 --report-rejection \
+                    --control "$cell/eight-control" --candidate "$cell/eight-candidate" \
+                    --output "$cell/parity.json" > "$cell/parity.log" 2>&1 || comparison=$?
+                if [[ $comparison != 0 && $comparison != 3 ]]; then exit "$comparison"; fi
+                "${launcher[@]}" -m examples.jepa.pretrain --data-manifest "$manifest" \
+                    --run-config "$cell/candidate.yaml" --save "$cell/timed" \
+                    --benchmark-output "$cell/timing.json" > "$cell/timing.log" 2>&1
+            done
+        done
+        python -m examples.jepa.weather_scaling report "$output" --devices "$ranks" \
+            --device "$MEGATRON_JEPA_DEVICE" --peak "$MEGATRON_JEPA_DENSE_BF16_TFLOPS" \
+            --peak-source "$MEGATRON_JEPA_PEAK_SOURCE"
+        ;;
     forecast_composition)
         profile=shared_temporal_forecast
         for timeline in measured irregular; do

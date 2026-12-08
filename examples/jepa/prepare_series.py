@@ -23,8 +23,10 @@ def _write_array(publication, array):
     return publication.write_object(stream, ".npy")
 
 
-def prepare_weather(source, output, *, preserve_sentinel=False):
+def prepare_weather(source, output, *, preserve_sentinel=False, train_window_stride=320):
     """Keep original ordinal spacing, with explicitly masked missing OT values."""
+    if type(train_window_stride) is not int or not 1 <= train_window_stride <= 320:
+        raise ValueError("Weather training window stride must be an integer from 1 to 320 rows")
     source = Path(source)
     with source.open(newline="", encoding="utf-8") as stream:
         rows = [(row["date"], float(row["OT"])) for row in csv.DictReader(stream)]
@@ -50,7 +52,8 @@ def prepare_weather(source, output, *, preserve_sentinel=False):
     with DatasetPublication(output) as pub:
         splits = {}
         for name, start, stop in zip(SPLITS, bounds[:-1], bounds[1:], strict=True):
-            starts = range(start, stop - 319, 320)
+            stride = train_window_stride if name == "train" else 320
+            starts = range(start, stop - 319, stride)
             valid_starts = [i for i in starts if observed[i : i + 320].all()]
             splits[name] = {
                 "start": start,
@@ -61,7 +64,12 @@ def prepare_weather(source, output, *, preserve_sentinel=False):
         return pub.publish(
             {
                 "format": "jepa_regular_grid",
-                "version": 1,
+                "version": 1 if train_window_stride == 320 else 2,
+                **(
+                    {"train_window_stride": train_window_stride}
+                    if train_window_stride != 320
+                    else {}
+                ),
                 "axis": "stable timestamp-sorted row ordinal",
                 "channel": "OT",
                 "patch_length": 32,

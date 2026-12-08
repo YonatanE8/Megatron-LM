@@ -72,11 +72,16 @@ def require_layout_tensor(actual, expected, name):
     )
 
 
-def compare_layouts(control, candidate, *, precision):
+def compare_layouts(control, candidate, *, precision, report_rejection=False):
     """Audit every model and optimizer tensor against the agreed precision limits."""
     from examples.timeseries.verify_resume import load_generation
 
-    return _compare_generations(load_generation(control), load_generation(candidate), precision)
+    return _compare_generations(
+        load_generation(control),
+        load_generation(candidate),
+        precision,
+        report_rejection=report_rejection,
+    )
 
 
 def _optimizer_masters(state, other):
@@ -106,7 +111,7 @@ def _optimizer_masters(state, other):
     return mapped
 
 
-def _compare_generations(lhs, rhs, precision):
+def _compare_generations(lhs, rhs, precision, *, report_rejection=False):
     # RNG and metadata are bound to the selected execution layout. Same-layout
     # strict comparison remains the responsibility of verify_resume.
     lhs, rhs = _logical_state(lhs), _logical_state(rhs)
@@ -156,21 +161,30 @@ def _compare_generations(lhs, rhs, precision):
         raise ValueError("layout comparison found no floating-point checkpoint tensors")
     worst = max(result, key=lambda key: result[key]["relative_l2"])
     error = result[worst]["relative_l2"]
-    if error >= MAX_RELATIVE_L2:
+    if not report_rejection and error >= MAX_RELATIVE_L2:
         failures = sum(row["relative_l2"] >= MAX_RELATIVE_L2 for row in result.values())
         raise ValueError(
             f"{failures}/{len(result)} {precision} tensors outside the relative L2 limit "
             f"< {MAX_RELATIVE_L2}. Largest deviation: {worst}: {error:.8g}"
         )
-    if elementwise_failures:
+    if not report_rejection and elementwise_failures:
         raise AssertionError("\n".join(elementwise_failures))
-    return {
+    report = {
         "precision": precision,
         "attempt": lhs["iteration"],
         "max_relative_l2": error,
         "worst_tensor": worst,
         "tensors": result,
     }
+    if report_rejection:
+        report["passed"] = error < MAX_RELATIVE_L2 and not elementwise_failures
+        report["elementwise_failures"] = elementwise_failures
+        for row in result.values():
+            for field, value in row.items():
+                if not math.isfinite(value):
+                    row[field] = str(value)
+        report["max_relative_l2"] = result[worst]["relative_l2"]
+    return report
 
 
 def main():
@@ -180,23 +194,33 @@ def main():
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--precision", required=True, choices=("fp32", "bf16"))
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--report-rejection",
+        action="store_true",
+        help="write failed numerical comparisons and exit with status 3",
+    )
     args = parser.parse_args()
     with TemporaryDirectory() as scratch:
         dist.init_process_group(
             "nccl", rank=0, world_size=1, init_method=f"file://{scratch}/compare"
         )
         try:
-            report = json.dumps(
-                compare_layouts(args.control, args.candidate, precision=args.precision),
-                sort_keys=True,
+            outcome = compare_layouts(
+                args.control,
+                args.candidate,
+                precision=args.precision,
+                report_rejection=args.report_rejection,
             )
         finally:
             dist.destroy_process_group()
+    report = json.dumps(outcome, sort_keys=True, allow_nan=False)
     if args.output is None:
         print(report)
     else:
         with args.output.open("x", encoding="utf-8") as stream:
             stream.write(report + "\n")
+    if not outcome.get("passed", True):
+        raise SystemExit(3)
 
 
 if __name__ == "__main__":

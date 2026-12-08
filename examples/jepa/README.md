@@ -135,6 +135,41 @@ by the number of GPUs and the SKU's dense BF16 peak. Reports identify the
 metric used for the 20% gate in `mfu_basis`. Older timing receipts with only
 transformer projection counts retain the `projection_mfu_lower_bound` measure.
 
+### Bounded Weather batch-size benchmark
+
+On four GPUs, run the following with the same GPU name, dense BF16 peak and
+source as the paired benchmark.
+
+```bash
+bash tests/functional_tests/test_cases/jepa_objectives/workflow.sh weather_scaling "$inputs" "$fresh_output"
+```
+
+This measures 4, 8, 16 and 32 real windows per GPU in one microbatch,
+giving global batches of 16, 32, 64 and 128. The reference encoder has
+one layer, width 128 and two heads. The larger encoder has twelve layers,
+width 768 and twelve heads. Both use 64 features per attention head,
+a one-layer FP32 predictor, a BF16 online encoder and an FP32 full-window
+EMA teacher. Every window keeps the same three visible and seven masked
+32-row patches.
+
+The published Weather split contains only 105 eligible nonoverlapping
+training windows. This scaling case prepares a separate manifest from the
+same public observations with a 32-row stride in the training split. Of
+1,040 eligible overlapping windows, it uses the first 1,024 to give all
+eight configurations full batches. A window visit counts once even when
+it overlaps another window. Validation, test and train-only normalization
+use the original rows. The ordinary Weather recipe uses its original
+320-row stride and keeps the short batch at each epoch boundary.
+
+Each configuration compares eight updates of serial and vectorized training
+with matching sample and mask traces. It then measures the vectorized
+trainer for 20 warmup and 100 timed updates. `scaling.json` records each
+model and batch size, the worst trained-tensor error, actual visits, peak
+memory, step time, throughput and end-to-end model MFU. Status 3 identifies
+a numerical or MFU miss. Each cell is a single timing measurement. The
+three alternating pairs in `benchmark_only` are required to qualify an
+optimization.
+
 The shared-view recipes accept a positive integer `sigreg_chunk_size`. It sets
 how many random projection directions SIGReg evaluates together. The default
 is 64. The three temporal `*_bf16_sigreg_candidate.yaml` presets keep the
