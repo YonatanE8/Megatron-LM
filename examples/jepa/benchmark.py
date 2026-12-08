@@ -66,7 +66,7 @@ class Benchmark(Callback):
         self.input_seconds = time.perf_counter() - start
         return result
 
-    def record(self, context, attempt, work, trace):
+    def record(self, context, attempt, work, trace, model_flops=None):
         if attempt < self.warmup or attempt >= self.warmup + self.measured:
             return
         if context.skipped_iter:
@@ -86,6 +86,11 @@ class Benchmark(Callback):
             dtype=torch.float64,
             device=self.device,
         )
+        # Irregular attention and target eligibility are counted outside the timed window.
+        if model_flops is not None:
+            total = model_flops()
+            if total is not None:
+                work = (*work, total)
         counts = torch.tensor(work, dtype=torch.int64, device=self.device)
         traces = [trace]
         if self.group.size() > 1:
@@ -95,7 +100,7 @@ class Benchmark(Callback):
             dist.all_gather_object(traces, trace, group=self.group)
         work_digest = hashlib.sha256(json_bytes(traces)).hexdigest()
         timing, preparation, input_time, allocated, reserved = maxima.tolist()
-        windows, kept, targets, flops = counts.tolist()
+        windows, kept, targets, flops, *model_work = counts.tolist()
         self.steps.append(
             {
                 "seconds": timing,
@@ -107,6 +112,7 @@ class Benchmark(Callback):
                 "kept_tokens": kept,
                 "target_elements": targets,
                 "block_projection_flops": flops,
+                **({"model_flops": model_work[0]} if model_work else {}),
                 "work_digest": work_digest,
             }
         )

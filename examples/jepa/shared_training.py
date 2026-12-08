@@ -6,7 +6,7 @@ import json
 import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import torch
 import torch.distributed as dist
@@ -16,7 +16,7 @@ from torch import nn
 from examples.jepa.checkpoint import encoder_payload, restore_encoder
 from examples.jepa.image_views import image_views
 from examples.jepa.media import ClipDataset, ImageDataset
-from examples.jepa.mfu import shared_projection_flops
+from examples.jepa.mfu import shared_model_flops, shared_projection_flops
 from examples.jepa.projector import project_global
 from examples.jepa.step import (
     ConditionalAdamWHeads,
@@ -1040,7 +1040,10 @@ class SharedTraining(Callback):
                 dist.broadcast(buffer, group_src=0, group=self.context_group)
         self._pending_bn = None
         if self.benchmark is not None:
-            self.benchmark.record(context, context.train_state.iteration, self._work, self._trace)
+            self.benchmark.record(
+                context, context.train_state.iteration, self._work, self._trace, self._model_flops
+            )
+            self._model_flops = None
         if self.audit_dir is not None and self.audit_owner:
             path = self.audit_dir / f"rank-{self.group.rank()}.jsonl"
             with path.open("a") as stream:
@@ -1608,6 +1611,15 @@ class SharedTraining(Callback):
             for term in self.auxiliary
         }
         if self.benchmark is not None:
+            self._model_flops = partial(
+                shared_model_flops,
+                batches,
+                evidence,
+                p,
+                self.roles,
+                video_window=getattr(model.online, "window", None),
+                heads=model.heads,
+            )
             self._work = (
                 len(local),
                 sum(len(view.token_ids) for batch in batches for view in batch.views),

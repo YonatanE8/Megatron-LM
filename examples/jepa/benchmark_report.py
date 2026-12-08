@@ -7,7 +7,7 @@ import math
 import statistics
 from pathlib import Path
 
-from examples.jepa.mfu import projection_mfu
+from examples.jepa.mfu import measured_mfu, projection_mfu
 
 
 def collective_activity(events):
@@ -62,6 +62,10 @@ def compare_pairs(paths, *, device=None, dense_bf16_tflops=None, peak_source=Non
         raise ValueError("supply the exact device, dense BF16 peak and its source together")
     if len({Path(path).resolve() for path in paths}) != 6:
         raise ValueError("each timed arm needs a distinct receipt")
+    model_counts = {"model_flops" in row for report in reports for row in report["steps"]}
+    if len(model_counts) > 1:
+        raise ValueError("model FLOPs must be recorded for all timed updates or none")
+    mfu_basis = "model_mfu" if model_counts == {True} else "projection_mfu_lower_bound"
     for report in reports[1:]:
         for key in ("identity", "warmup", "device", "devices"):
             if report[key] != reports[0][key]:
@@ -108,6 +112,10 @@ def compare_pairs(paths, *, device=None, dense_bf16_tflops=None, peak_source=Non
             summary["projection_mfu_lower_bound"] = projection_mfu(
                 report, device, dense_bf16_tflops
             )
+            if mfu_basis == "model_mfu":
+                summary["model_mfu"] = measured_mfu(
+                    report, device, dense_bf16_tflops, field="model_flops"
+                )
         return summary
 
     pairs = []
@@ -115,6 +123,8 @@ def compare_pairs(paths, *, device=None, dense_bf16_tflops=None, peak_source=Non
         for left, right in zip(control["steps"], candidate["steps"], strict=True):
             if left.get("block_projection_flops") != right.get("block_projection_flops"):
                 raise ValueError("paired measurements differ in projection FLOPs")
+            if left.get("model_flops") != right.get("model_flops"):
+                raise ValueError("paired measurements differ in model FLOPs")
             for field in ("windows", "kept_tokens", "target_elements", "work_digest"):
                 if left[field] != right[field]:
                     raise ValueError(f"paired measurements differ in {field}")
@@ -150,9 +160,8 @@ def compare_pairs(paths, *, device=None, dense_bf16_tflops=None, peak_source=Non
             device=device,
             dense_bf16_tflops_per_gpu=dense_bf16_tflops,
             peak_source=peak_source,
-            mfu_threshold_met=all(
-                pair["candidate"]["projection_mfu_lower_bound"] > 0.20 for pair in pairs
-            ),
+            mfu_basis=mfu_basis,
+            mfu_threshold_met=all(pair["candidate"][mfu_basis] > 0.20 for pair in pairs),
         )
     return result
 

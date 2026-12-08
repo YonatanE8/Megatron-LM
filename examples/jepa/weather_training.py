@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
-from examples.jepa.mfu import weather_projection_flops
+from examples.jepa.mfu import weather_model_flops, weather_projection_flops
 from examples.jepa.regular import RegularGridDataset, weather_clock
 from examples.jepa.step import CountedStep, synchronized_preflight
 from megatron.core.models.jepa.objectives import (
@@ -261,12 +261,21 @@ class WeatherTraining(Callback):
                 "masked": [item[0][2][: item[1]].cpu().tolist() for item in items],
             }
         if self.benchmark is not None:
+            tokenizer = self.model.online.tokenizer
             self._work = (
                 len(local),
                 3 * len(local),
                 7 * len(local) * self.profile.width,
                 weather_projection_flops(
                     len(local), self.profile.width, self.profile.layers, self.profile.teacher
+                ),
+                weather_model_flops(
+                    len(local),
+                    self.profile.width,
+                    self.profile.layers,
+                    self.profile.teacher,
+                    patch_length=tokenizer.patch_length,
+                    kernel=tokenizer.conv.kernel_size[0],
                 ),
             )
         plan = CountedStep.preflight(

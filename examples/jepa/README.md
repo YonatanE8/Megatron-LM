@@ -113,23 +113,27 @@ bash tests/functional_tests/test_cases/jepa_objectives/workflow.sh benchmark_onl
 The bounded case compares the eight-update checkpoints and work traces, then
 measures three alternating pairs. Each arm uses 20 warmup and 100 timed updates.
 It checks the final state of each pair, applies the throughput and memory
-criteria and requires a sustained MFU lower bound above 0.20 in **each**
+criteria and requires sustained model FLOP utilization above 0.20 in **each**
 candidate arm. All six timing receipts must identify the same physical GPUs.
 A new hardware layout requires three new pairs. The v1/v2 candidates transfer
 retained patches. The 1.6 timing preset uses 120 updates with 20-update warmup
 and decay schedules. Its compact restart and evaluation preset uses eight.
 
-The MFU numerator counts useful QKV, output and feed-forward matrix products
-on retained rows of complete shared-view groups. It credits a multiply-add as
-two FLOPs, counting forward, input gradient and weight gradient once each.
-Weather counts three visible online rows, ten predictor rows, and seven or
-ten detached teacher rows depending on target visibility. The denominator
-is the sum of rank-maximum end-to-end update times times the GPU count and
-the SKU's dense BF16 peak. The numerator omits attention score/value products,
-tokenizers, projectors, auxiliary heads and objective math, giving a conservative
-lower bound. Padding, extra readout replay, optimizer work and collectives earn
-no FLOPs. The estimate covers the named default objectives. Custom term lists
-need an accounting rule for their live branches.
+For the named default objectives, `model_flops` counts learned matrix products
+and convolutions on the admitted rows and score/value products on visible
+attention edges. Video uses the actual retained patches and frame mask.
+Temporal forecasting includes supported prediction heads and the detached
+teacher forward on eligible targets. Weather counts its tokenizer, three
+visible online rows, ten predictor rows and the configured teacher population.
+A multiply-add is two FLOPs. A trainable product receives credit for its
+forward and the derivatives required by its inputs and weights. Padding,
+replay, fixed random projections, collectives and optimizer updates receive
+zero credit. Custom objectives require accounting for their own active paths.
+
+The denominator is the sum of rank-maximum end-to-end update times multiplied
+by the number of GPUs and the SKU's dense BF16 peak. Reports identify the
+metric used for the 20% gate in `mfu_basis`. Older timing receipts with only
+transformer projection counts retain the `projection_mfu_lower_bound` measure.
 
 The shared-view recipes accept a positive integer `sigreg_chunk_size`. It sets
 how many random projection directions SIGReg evaluates together. The default
