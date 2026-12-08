@@ -332,7 +332,7 @@ def main():
             "profile": {
                 k: v
                 for k, v in asdict(profile).items()
-                if k not in ("compile_sigreg", "sigreg_chunk_size")
+                if k not in ("compile_sigreg", "sigreg_chunk_size", "batch_image_prepass")
             },
             "encoder": exported,
             "encoder_sha256": digest(encoder_path),

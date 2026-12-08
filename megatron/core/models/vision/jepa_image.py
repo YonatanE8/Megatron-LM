@@ -105,6 +105,10 @@ class JepaImageEncoder(MegatronModule):
         """Batch independent crops by actual resolution and restore keyed ordering."""
         if not self.batch_by_shape:
             return tuple(self(view) for view in views)
+        return self.encode_by_shape(views)
+
+    def encode_by_shape(self, views):
+        """Run each distinct crop shape once and return encodings in the original order."""
         groups = defaultdict(list)
         for i, view in enumerate(views):
             groups[view.payload.shape].append((i, view.payload))

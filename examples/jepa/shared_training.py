@@ -163,6 +163,7 @@ class SharedProfile:
     warmup_updates: int | None = None
     decay_updates: int | None = None
     sigreg_chunk_size: int = 64
+    batch_image_prepass: bool = False
 
     def __post_init__(self):
         if (
@@ -240,6 +241,10 @@ class SharedProfile:
             raise ValueError("FP32 temporal affines require a single-view BF16 tensor profile")
         if type(self.compile_sigreg) is not bool:
             raise ValueError("compile_sigreg must be Boolean")
+        if type(self.batch_image_prepass) is not bool or (
+            self.batch_image_prepass and (self.modality != "image" or self.shape_batching)
+        ):
+            raise ValueError("image prepass batching requires a per-view image encoder")
         if type(self.compile_video_rope) is not bool or (
             self.compile_video_rope and self.modality != "video"
         ):
@@ -1665,8 +1670,14 @@ class SharedTraining(Callback):
         with torch.no_grad():
             try:
                 if self.pipeline_group is None:
+                    encode_options = (
+                        {"encode_batch": model.online.encode_by_shape}
+                        if p.batch_image_prepass
+                        else {}
+                    )
                     cached = tuple(
-                        model.readouts(model.encode_views(batch)).values for batch in batches
+                        model.readouts(model.encode_views(batch, **encode_options)).values
+                        for batch in batches
                     )
                 else:
                     encoded = tuple(self._pipeline_pass(batch) for batch in batches)

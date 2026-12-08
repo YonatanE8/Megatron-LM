@@ -8,6 +8,8 @@ Full image and video presets use four CPU threads per data owner for reading and
 
 The `*_bf16_input_candidate.yaml` media presets reuse the source image conversion and reuse each video shard handle within a clip. They use the same encoder calls and statistics as the matched control. Select one with `MEGATRON_JEPA_BENCHMARK_CANDIDATE` when running the benchmark and collective diagnostics.
 
+The `lejepa_image_bf16_prepass_candidate.yaml` preset groups equal-resolution image crops for the forward pass that collects readouts for the objective. The gradient-carrying pass keeps the control's per-view order. In the first full-size four-GB300 timing pair, the candidate processed 11.84 images/s versus 8.42 for the control, and all 624 trained tensors matched exactly at update 120. Candidate model FLOP utilization was 0.0512%.
+
 The video `*_bf16_prefetch_candidate.yaml` presets add one batch of host-side public crop and mask preparation ahead of the current GPU update. The scheduled attempt determines every view and mask. The training thread admits the prepared batch and reads any supervision. On the four-rank full video profiles the prepared view tensors occupy about 1 GiB of extra host memory per rank. The benchmark's input stall includes wait time for the prepared batch and its device transfer.
 
 The video `*_bf16_patches_candidate.yaml` presets prepare the same crops and retain their original patch coordinates. They select the admitted RGB patches on the host and transfer those values to the existing per-view encoder. The encoder's attention mask, rotary positions and statistics see the same sequence as the dense crop input. The host normalizes only selected RGB values. For v1, it also renders only frames with retained patches.

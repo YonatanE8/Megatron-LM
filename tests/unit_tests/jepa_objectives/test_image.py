@@ -1,6 +1,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """X10: source crop coordinates and grouped versus per-crop Core execution."""
 
+from unittest.mock import patch
+
 import numpy as np
 import torch
 
@@ -63,14 +65,22 @@ def test_multicrop_encoder():
         normal_grad = torch.autograd.grad(
             sum(view.readout[:3].square().sum() for view in normal), tuple(model.parameters())
         )
+        with (
+            torch.no_grad(),
+            patch.object(model, "encode_images", wraps=model.encode_images) as run,
+        ):
+            prepass = model.encode_by_shape(views)
+            assert run.call_count == len({view.payload.shape for view in views})
+        assert not model.batch_by_shape
         model.batch_by_shape = True
         grouped = model.encode_batch(views)
         grouped_grad = torch.autograd.grad(
             sum(view.readout[:3].square().sum() for view in grouped), tuple(model.parameters())
         )
-        for expected, actual in zip(normal, grouped, strict=True):
+        for expected, actual, cached in zip(normal, grouped, prepass, strict=True):
             torch.testing.assert_close(actual.tokens, expected.tokens, atol=1e-5, rtol=1e-4)
             torch.testing.assert_close(actual.readout, expected.readout, atol=1e-5, rtol=1e-4)
+            torch.testing.assert_close(cached.readout, expected.readout, atol=1e-5, rtol=1e-4)
         for expected, actual in zip(normal_grad, grouped_grad, strict=True):
             torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
         _, probe = model.encode_images(views[0].payload.unsqueeze(0), probe=True)

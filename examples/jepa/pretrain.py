@@ -100,6 +100,7 @@ def main():
             "sigreg_chunk_size",
             "compile_video_rope",
             "shape_batching",
+            "batch_image_prepass",
             "distributed_stats",
             "vectorized",
             "reuse_media_source",
@@ -254,6 +255,8 @@ def main():
                 "single-forward readouts require one microbatch per data-parallel lane"
             )
         profile_state = asdict(profile)
+        if not weather and not profile.batch_image_prepass:
+            del profile_state["batch_image_prepass"]
         if not weather and profile.sigreg_chunk_size == SharedProfile.sigreg_chunk_size:
             del profile_state["sigreg_chunk_size"]
         if not weather and not profile.compile_sigreg:

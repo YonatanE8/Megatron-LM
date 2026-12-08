@@ -1,0 +1,2 @@
+extends: lejepa_image_bf16_control
+batch_image_prepass: true

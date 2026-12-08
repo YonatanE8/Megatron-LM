@@ -122,12 +122,13 @@ class SharedViewLearner(MegatronModule):
                 copy_ema_state(self.online, self.eval_ema, self.evaluation_average.decay)
                 self.eval_average_updates.add_(1)
 
-    def encode_views(self, public, *, encoder=None):
-        """Return tokens and readouts from the online encoder or an explicit evaluation encoder."""
+    def encode_views(self, public, *, encoder=None, encode_batch=None):
+        """Encode valid views in key order, optionally supplying a batched encoding method."""
         if encoder is None:
             encoder = self.online
         views = tuple(view for view in public.views if view.valid)
-        encode_batch = getattr(encoder, "encode_batch", None)
+        if encode_batch is None:
+            encode_batch = getattr(encoder, "encode_batch", None)
         outputs = (
             encode_batch(views)
             if encode_batch is not None
