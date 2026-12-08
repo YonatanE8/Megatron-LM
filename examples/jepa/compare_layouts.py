@@ -4,6 +4,7 @@
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -13,6 +14,34 @@ import torch.distributed as dist
 MAX_RELATIVE_L2 = 0.01
 _MASTER = "optimizer.state.fp32_param."
 _RESHARDED_MASTER = "optimizer.state.param."
+_STACKED_LAYERS = re.compile(r"\bblock\.layers\.(?=[a-zA-Z_])")
+
+
+def _logical_tensors(name, tensor):
+    # A homogeneous Core TransformerBlock stores layers on an extra leading
+    # axis. Heterogeneous checkpoints already include the layer index in the key.
+    match = _STACKED_LAYERS.search(name)
+    if match is None:
+        yield name, tensor
+        return
+    if tensor.ndim == 0 or tensor.size(0) == 0:
+        raise ValueError(f"{name}: missing TransformerBlock layer axis")
+    split = match.end()
+    for layer, value in enumerate(tensor.unbind(0)):
+        yield f"{name[:split]}{layer}.{name[split:]}", value
+
+
+def _logical_state(state):
+    result = {}
+    for key, value in state.items():
+        members = (
+            _logical_tensors(key, value) if isinstance(value, torch.Tensor) else [(key, value)]
+        )
+        for name, member in members:
+            if name in result:
+                raise ValueError(f"duplicate logical checkpoint key: {name}")
+            result[name] = member
+    return result
 
 
 def relative_l2(actual, expected):
@@ -31,9 +60,10 @@ def require_layout_tensor(actual, expected, name):
     """Enforce the same strict ceiling for a layout's activation or gradient."""
     if actual.shape != expected.shape:
         raise AssertionError(f"{name}: tensor shapes differ")
-    error = relative_l2(actual, expected)
+    members = zip(_logical_tensors(name, actual), _logical_tensors(name, expected), strict=True)
+    error, key = max((relative_l2(observed, ref), key) for (key, observed), (_, ref) in members)
     if error >= MAX_RELATIVE_L2:
-        raise AssertionError(f"{name}: relative L2 error {error:.8g} must be < {MAX_RELATIVE_L2}")
+        raise AssertionError(f"{key}: relative L2 error {error:.8g} must be < {MAX_RELATIVE_L2}")
     torch.testing.assert_close(
         actual, expected, atol=0.02, rtol=0.02, msg=lambda why: f"{name}: {why}"
     )
@@ -76,6 +106,7 @@ def _optimizer_masters(state, other):
 def _compare_generations(lhs, rhs, precision):
     # RNG and metadata are bound to the selected execution layout. Same-layout
     # strict comparison remains the responsibility of verify_resume.
+    lhs, rhs = _logical_state(lhs), _logical_state(rhs)
     lhs, rhs = _optimizer_masters(lhs, rhs), _optimizer_masters(rhs, lhs)
     keys = {
         key

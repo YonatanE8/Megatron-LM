@@ -60,6 +60,22 @@ def test_checkpoint_gate_compares_regular_and_resharded_masters():
         _compare_generations(control, candidate, "bf16")
 
 
+def test_stacked_layers_cannot_hide_a_small_layer_error():
+    key = "optimizer.state.exp_avg.online.block.layers.mlp.linear_fc1.bias"
+    dense = torch.tensor([[10.0], [0.01]])
+    actual = dense.clone()
+    actual[1] *= 1.02
+    state = {"iteration": 8, "train_state": {"consumed_train_samples": torch.tensor(64)}}
+    with pytest.raises(ValueError, match=r"1/2.*layers\.1\.mlp"):
+        _compare_generations({**state, key: dense}, {**state, key: actual}, "bf16")
+    with pytest.raises(AssertionError, match=r"layers\.1\.mlp"):
+        require_layout_tensor(actual, dense, "SP=True block.layers.mlp.linear_fc1.bias")
+    indexed = {key.replace("layers.", f"layers.{i}."): v for i, v in enumerate(dense)}
+    report = _compare_generations({**state, key: dense}, {**state, **indexed}, "bf16")
+    assert report["tensors"].keys() == indexed.keys()
+    assert report["max_relative_l2"] == 0
+
+
 def test_checkpoint_gate_requires_a_real_bf16_master():
     control = {
         "iteration": 8,
