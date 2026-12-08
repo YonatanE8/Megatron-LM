@@ -283,7 +283,7 @@ PY
                 --run-config "$cfg" --data-manifest "$manifest" --save "$output/$mode" \
                 --audit-dir "$output/$mode-trace" --save-interval 8 --exit-interval 8
             diff -r "$output/dense-trace" "$output/$mode-trace"
-            if ! python -m examples.jepa.compare_layouts --control "$output/dense" \
+            if ! python -m examples.jepa.compare_layouts --report-rejection --control "$output/dense" \
                 --candidate "$output/$mode" --precision bf16 --output "$output/$mode-parity.json"; then
                 failed=1
                 continue
@@ -338,7 +338,7 @@ PY
                 --data-manifest "$manifest" --save "$output/$scope-cp" \
                 --audit-dir "$output/$scope-cp-trace" --save-interval 8 --exit-interval 8
             diff -r "$output/$scope-control-trace" "$output/$scope-cp-trace"
-            python -m examples.jepa.compare_layouts --control "$output/$scope-control" \
+            python -m examples.jepa.compare_layouts --report-rejection --control "$output/$scope-control" \
                 --candidate "$output/$scope-cp" --precision bf16 --output "$output/$scope-parity.json"
         done
         restart "${family}_cp2" "$manifest" "$output/restart-pure"
@@ -376,7 +376,7 @@ PY
                 --exit-interval 8 --save-interval 8
         done
         diff -r "$output/trace-control" "$output/trace-candidate"
-        python -m examples.jepa.compare_layouts --control "$output/parity-control" \
+        python -m examples.jepa.compare_layouts --report-rejection --control "$output/parity-control" \
             --candidate "$output/parity-candidate" --precision bf16 --output "$output/parity.json"
         paths=()
         for pair in 0 1 2; do
@@ -388,7 +388,7 @@ PY
                 "${launcher[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
                     --save "$output/pair-$pair-$variant" --benchmark-output "$output/pair-$pair-$variant.json"
             done
-            python -m examples.jepa.compare_layouts --control "$output/pair-$pair-control" \
+            python -m examples.jepa.compare_layouts --report-rejection --control "$output/pair-$pair-control" \
                 --candidate "$output/pair-$pair-candidate" --precision bf16 \
                 --output "$output/pair-$pair-parity.json"
             paths+=("$output/pair-$pair-control.json" "$output/pair-$pair-candidate.json")
