@@ -2,6 +2,7 @@
 """Check MFU evidence, matched hardware and overlapping kernel intervals."""
 
 import json
+import subprocess
 from collections import namedtuple
 from types import SimpleNamespace
 
@@ -16,6 +17,28 @@ from examples.jepa.mfu import (
     weather_model_flops,
     weather_projection_flops,
 )
+
+
+@pytest.mark.parametrize("workflow", ["benchmark_only", "benchmark_full"])
+def test_benchmark_requires_peak_before_preparing_inputs(workflow, tmp_path, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("MEGATRON_JEPA_DEVICE", "fixture")
+    monkeypatch.delenv("MEGATRON_JEPA_DENSE_BF16_TFLOPS", raising=False)
+    output = tmp_path / "benchmark"
+    result = subprocess.run(
+        [
+            "bash",
+            "tests/functional_tests/test_cases/jepa_objectives/workflow.sh",
+            workflow,
+            str(tmp_path),
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "MEGATRON_JEPA_DENSE_BF16_TFLOPS" in result.stderr
+    assert not (output / "input").exists()
 
 
 def test_block_and_teacher_work():

@@ -82,7 +82,7 @@ benchmark_configs() {
     if [[ "$1" == ts_jepa_weather ]]; then stem+=_fp32_predictor; fi
     control_cfg="${MEGATRON_JEPA_BENCHMARK_CONTROL:-examples/jepa/configs/${stem}_control.yaml}"
     local candidate=${stem}_candidate
-    if [[ ( "$case_name" == benchmark_only || "$case_name" == benchmark_collectives ) && ( "$1" == levjepa_video_v1 || "$1" == levjepa_video_v2 ) ]]; then
+    if [[ "$1" == levjepa_video_v1 || "$1" == levjepa_video_v2 ]]; then
         candidate=${stem}_patches_candidate
     fi
     candidate_cfg="${MEGATRON_JEPA_BENCHMARK_CANDIDATE:-examples/jepa/configs/${candidate}.yaml}"
@@ -324,6 +324,9 @@ PY
         ;;
     benchmark_only|benchmark_full)
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
+        peak=(--device "${MEGATRON_JEPA_DEVICE:?set the measured CUDA device name}"
+            --dense-bf16-tflops "${MEGATRON_JEPA_DENSE_BF16_TFLOPS:?set the SKU-specific dense peak per GPU}"
+            --peak-source "${MEGATRON_JEPA_PEAK_SOURCE:?set the hardware specification source}")
         prepare "$profile" "$output/input"
         manifest="$output/input/manifest.json"
         benchmark_configs "$profile"
@@ -352,15 +355,9 @@ PY
                 --output "$output/pair-$pair-parity.json"
             paths+=("$output/pair-$pair-control.json" "$output/pair-$pair-candidate.json")
         done
-        peak=()
-        if [[ "$case_name" == benchmark_only ]]; then
-            peak=(--device "${MEGATRON_JEPA_DEVICE:?set the measured CUDA device name}"
-                --dense-bf16-tflops "${MEGATRON_JEPA_DENSE_BF16_TFLOPS:?set the SKU-specific dense peak per GPU}"
-                --peak-source "${MEGATRON_JEPA_PEAK_SOURCE:?set the hardware specification source}")
-        fi
         python -m examples.jepa.benchmark_report "${paths[@]}" "${peak[@]}" > "$output/paired.json"
         winner=$(python -c 'import json,sys; print("candidate" if json.load(open(sys.argv[1]))["performance_threshold_met"] else "control")' "$output/paired.json")
-        if [[ "$winner" == control && ( "$case_name" == benchmark_only || ${MEGATRON_JEPA_REQUIRE_OPTIMIZATION:-0} == 1 ) ]]; then
+        if [[ "$winner" == control && ( "$case_name" == benchmark_only || "$profile" == levjepa_video* || ${MEGATRON_JEPA_REQUIRE_OPTIMIZATION:-0} == 1 ) ]]; then
             exit 3
         fi
         cfg=$control_cfg
@@ -370,6 +367,7 @@ PY
         "${launcher[@]}" -m examples.jepa.pretrain --run-config "$cfg" --data-manifest "$manifest" \
             --save "$output/full"
         terminal_fit "$cfg" "$manifest" "$output"
+        [[ "$winner" == candidate ]] || exit 3
         ;;
     full_dense)
         profile=${MEGATRON_JEPA_PROFILE:-ts_jepa_weather}
