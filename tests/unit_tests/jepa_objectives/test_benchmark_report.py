@@ -2,6 +2,7 @@
 """Check MFU evidence, matched hardware and overlapping kernel intervals."""
 
 import json
+import os
 import subprocess
 from collections import namedtuple
 from types import SimpleNamespace
@@ -39,6 +40,40 @@ def test_benchmark_requires_peak_before_preparing_inputs(workflow, tmp_path, mon
     assert result.returncode != 0
     assert "MEGATRON_JEPA_DENSE_BF16_TFLOPS" in result.stderr
     assert not (output / "input").exists()
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_image_benchmark_selects_readout_prepass(tmp_path, monkeypatch, override):
+    launcher = tmp_path / "python"
+    launcher.write_text(
+        '#!/bin/sh\nwhile [ "$#" -gt 1 ]; do\n'
+        '  if [ "$1" = "--run-config" ]; then echo "$2"; break; fi\n'
+        '  shift\ndone\n'
+    )
+    launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("MEGATRON_JEPA_PROFILE", "lejepa_image")
+    monkeypatch.delenv("MEGATRON_JEPA_BENCHMARK_CONTROL", raising=False)
+    monkeypatch.delenv("MEGATRON_JEPA_BENCHMARK_CANDIDATE", raising=False)
+    stem = "examples/jepa/configs/lejepa_image_bf16"
+    candidate = f"{stem}_prepass_candidate.yaml"
+    if override:
+        candidate = f"{stem}_candidate.yaml"
+        monkeypatch.setenv("MEGATRON_JEPA_BENCHMARK_CANDIDATE", candidate)
+    run = subprocess.run(
+        [
+            "bash",
+            "tests/functional_tests/test_cases/jepa_objectives/workflow.sh",
+            "benchmark_collectives",
+            str(tmp_path),
+            str(tmp_path / "output"),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert run.stdout.splitlines() == [f"{stem}_control.yaml", candidate]
 
 
 def test_block_and_teacher_work():

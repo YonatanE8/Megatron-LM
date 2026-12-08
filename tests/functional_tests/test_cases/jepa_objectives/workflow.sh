@@ -82,7 +82,9 @@ benchmark_configs() {
     if [[ "$1" == ts_jepa_weather ]]; then stem+=_fp32_predictor; fi
     control_cfg="${MEGATRON_JEPA_BENCHMARK_CONTROL:-examples/jepa/configs/${stem}_control.yaml}"
     local candidate=${stem}_candidate
-    if [[ "$1" == levjepa_video_v1 || "$1" == levjepa_video_v2 ]]; then
+    if [[ "$1" == lejepa_image ]]; then
+        candidate=${stem}_prepass_candidate
+    elif [[ "$1" == levjepa_video_v1 || "$1" == levjepa_video_v2 ]]; then
         candidate=${stem}_patches_candidate
     fi
     candidate_cfg="${MEGATRON_JEPA_BENCHMARK_CANDIDATE:-examples/jepa/configs/${candidate}.yaml}"
