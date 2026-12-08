@@ -1,10 +1,35 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""Test the per-tensor topology gate at and around the strict cutoff."""
+"""Check cross-layout numerical tolerances and same-layout exact recovery."""
 
+import numpy as np
 import pytest
 import torch
 
 from examples.jepa.compare_layouts import _compare_generations, require_layout_tensor
+from examples.timeseries.verify_resume import compare
+
+
+@pytest.mark.parametrize(
+    "positive,negative",
+    [
+        (torch.tensor(0.0, dtype=torch.bfloat16), torch.tensor(-0.0, dtype=torch.bfloat16)),
+        (torch.tensor(complex(2, 0.0)), torch.tensor(complex(2, -0.0))),
+        (np.array([0.0], dtype=np.float32), np.array([-0.0], dtype=np.float32)),
+        (np.float32(0.0), np.float32(-0.0)),
+        (0.0, -0.0),
+        (complex(0, 0.0), complex(0, -0.0)),
+    ],
+)
+def test_restart_detects_signed_zero(positive, negative):
+    compare({"value": negative}, {"value": negative}, "state", {})
+    with pytest.raises(AssertionError, match="state/value: floating-point bit patterns differ"):
+        compare({"value": positive}, {"value": negative}, "state", {})
+
+
+def test_restart_compares_logical_elements_across_strides():
+    view = torch.tensor([[-0.0, 1.0], [-1.0, 0.0]], dtype=torch.float64).T
+    compare(view, view.contiguous(), "state", {})
+    compare(view[:0], view[:0].clone(), "empty", {})
 
 
 @pytest.mark.parametrize(

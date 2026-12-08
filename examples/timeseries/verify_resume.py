@@ -12,13 +12,13 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from examples.timeseries.checkpoint import complete_iteration
-from megatron.core import dist_checkpointing
-from megatron.core.dist_checkpointing.serialization import load_sharded_metadata
-
 
 def load_generation(root):
     """Restore the selected generation to CPU tensors for independent comparison."""
+    from examples.timeseries.checkpoint import complete_iteration
+    from megatron.core import dist_checkpointing
+    from megatron.core.dist_checkpointing.serialization import load_sharded_metadata
+
     path = complete_iteration(root)
     templates = {
         k: v for k, v in load_sharded_metadata(str(path)).items() if v.key != "common_state"
@@ -54,13 +54,27 @@ def compare(left, right, path, errors):
         if left.is_floating_point() and left.numel():
             errors[path] = float((left.double() - right.double()).abs().max())
         torch.testing.assert_close(left, right, rtol=0, atol=0, msg=lambda why: f"{path}: {why}")
+        if left.layout == torch.strided and (left.is_floating_point() or left.is_complex()):
+            # Numeric equality accepts opposite signs of zero. Compare logical elements
+            # in the same order even when the two loaded tensors have different strides.
+            bits = [
+                value.resolve_conj().resolve_neg().contiguous().reshape(-1).view(torch.uint8)
+                for value in (left, right)
+            ]
+            if not torch.equal(*bits):
+                raise AssertionError(f"{path}: floating-point bit patterns differ")
     elif isinstance(left, np.ndarray):
         np.testing.assert_array_equal(left, right, strict=True, err_msg=path)
+        if left.dtype.kind in "fc" and left.tobytes() != right.tobytes():
+            raise AssertionError(f"{path}: floating-point bit patterns differ")
     elif isinstance(left, io.BytesIO):
         if left.getvalue() != right.getvalue():
             raise AssertionError(f"{path}: serialized bytes differ")
     elif left != right:
         raise AssertionError(f"{path}: values differ")
+    elif isinstance(left, (float, complex, np.floating, np.complexfloating)):
+        if np.asarray(left).tobytes() != np.asarray(right).tobytes():
+            raise AssertionError(f"{path}: floating-point bit patterns differ")
 
 
 def verify(control, resumed, control_trace, resumed_trace, updates):
