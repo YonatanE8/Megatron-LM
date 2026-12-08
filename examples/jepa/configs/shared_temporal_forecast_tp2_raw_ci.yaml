@@ -15,6 +15,8 @@ decay: 0.01
 prefix_limit: 16
 num_projections: 32
 tensor_parallel: 2
+sequence_parallel: false
+temporal_fp32_affines: true
 terms:
   - {name: agreement, kind: global_to_all_mse, version: 1, input: projected_views, weight: 1}
   - {name: gaussian, kind: sigreg_n, version: 1, input: projected_views, weight: 0.02, min_support: 2}

@@ -1,3 +1,5 @@
 extends: ts_jepa_weather_ci
 precision: bf16
 tensor_parallel: 2
+sequence_parallel: false
+layout_fp32: true

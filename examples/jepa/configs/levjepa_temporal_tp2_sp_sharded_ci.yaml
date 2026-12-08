@@ -1,5 +1,6 @@
 extends: levjepa_temporal_ci
 precision: bf16
 tensor_parallel: 2
+temporal_fp32_affines: true
 sequence_parallel: true
 distributed_optimizer: true

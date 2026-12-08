@@ -19,5 +19,7 @@ prefix_limit: 16
 num_projections: 32
 shape_batching: true
 tensor_parallel: 2
+image_fp32_reductions: true
+image_fp32_affines: true
 sequence_parallel: true
 distributed_optimizer: true

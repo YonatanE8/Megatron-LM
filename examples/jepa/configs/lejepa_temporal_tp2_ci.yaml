@@ -15,3 +15,5 @@ decay: 0.01
 prefix_limit: 16
 num_projections: 32
 tensor_parallel: 2
+sequence_parallel: false
+temporal_fp32_affines: true

@@ -223,21 +223,12 @@ import yaml
 from examples.jepa.config import read_profile
 
 profile, suffix, output = sys.argv[1:]
-candidate = read_profile(f"examples/jepa/configs/{profile}_tp2_sp{suffix}_ci.yaml")
-if profile == "lejepa_image":
-    candidate.update(image_fp32_reductions=True, image_fp32_affines=True)
-elif profile in ("levjepa_video_v1", "levjepa_video_v2"):
-    candidate["video_fp32_backbone"] = True
-elif profile in ("lejepa_temporal", "levjepa_temporal", "shared_temporal_forecast"):
-    candidate["temporal_fp32_affines"] = True
-elif profile == "ts_jepa_weather":
-    candidate["layout_fp32"] = True
+configs = Path("examples/jepa/configs")
 variants = {
-    "dense": dict(candidate, tensor_parallel=1, sequence_parallel=False),
-    "tp2": dict(candidate, sequence_parallel=False),
-    "tp2_sp": candidate,
-    "tp2_sp_sharded": dict(candidate, distributed_optimizer=True),
+    mode: read_profile(configs / f"{profile}_{mode}{suffix}_ci.yaml")
+    for mode in ("tp2", "tp2_sp", "tp2_sp_sharded")
 }
+variants["dense"] = dict(variants["tp2"], tensor_parallel=1, sequence_parallel=False)
 for mode, preset in variants.items():
     (Path(output) / f"{mode}.yaml").write_text(yaml.safe_dump(preset), encoding="utf-8")
 PY

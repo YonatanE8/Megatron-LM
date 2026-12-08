@@ -1,5 +1,6 @@
 extends: ts_jepa_weather_ci
 precision: bf16
 tensor_parallel: 2
+layout_fp32: true
 sequence_parallel: true
 distributed_optimizer: true

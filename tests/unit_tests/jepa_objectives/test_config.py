@@ -46,6 +46,33 @@ def test_raw_tensor_presets_use_complete_base(mode, sequence, sharded):
     assert [term["name"] for term in raw["terms"]] == ["agreement", "gaussian", "forecast_power"]
 
 
+@pytest.mark.parametrize(
+    ("profile", "precision_keys"),
+    [
+        ("lejepa_image", ("image_fp32_affines", "image_fp32_reductions")),
+        ("levjepa_video_v1", ("video_fp32_backbone",)),
+        ("levjepa_video_v2", ("video_fp32_backbone",)),
+        ("ts_jepa_weather", ("layout_fp32",)),
+        ("lejepa_temporal", ("temporal_fp32_affines",)),
+        ("levjepa_temporal", ("temporal_fp32_affines",)),
+        ("shared_temporal_forecast", ("temporal_fp32_affines",)),
+    ],
+)
+def test_tensor_layout_presets_share_qualified_precision(profile, precision_keys):
+    configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
+    suffix = "_raw" if profile == "shared_temporal_forecast" else ""
+    base = read_profile(configs / f"{profile}_tp2{suffix}_ci.yaml")
+    assert base["precision"] == "bf16" and base["tensor_parallel"] == 2
+    assert base["sequence_parallel"] is False and not base.get("distributed_optimizer", False)
+    for key in precision_keys:
+        assert base[key] is True
+
+    sequence = read_profile(configs / f"{profile}_tp2_sp{suffix}_ci.yaml")
+    sharded = read_profile(configs / f"{profile}_tp2_sp_sharded{suffix}_ci.yaml")
+    assert sequence == {**base, "sequence_parallel": True}
+    assert sharded == {**sequence, "distributed_optimizer": True}
+
+
 def test_objective_program(tmp_path):
     scalar = TensorSpec("scalar", (1,), "kW")
     adapter = AdapterCapabilities(

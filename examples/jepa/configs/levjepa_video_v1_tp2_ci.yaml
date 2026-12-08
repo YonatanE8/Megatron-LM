@@ -1,3 +1,5 @@
 extends: levjepa_video_v1_ci
 precision: bf16
 tensor_parallel: 2
+sequence_parallel: false
+video_fp32_backbone: true
