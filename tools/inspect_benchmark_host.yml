@@ -1,0 +1,17 @@
+---
+- name: Read the SSH host public key on the allocated benchmark machine
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Read the existing ED25519 public key
+      ansible.builtin.command:
+        argv:
+          - cat
+          - /etc/ssh/ssh_host_ed25519_key.pub
+      register: public_key
+      changed_when: false
+
+    - name: Report the public key for host verification
+      ansible.builtin.debug:
+        msg: "JEPA_PUBLIC_ED25519={{ public_key.stdout.split()[1] }}"
+      when: public_key.stdout.split()[0] == 'ssh-ed25519'
