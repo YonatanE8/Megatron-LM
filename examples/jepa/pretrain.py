@@ -105,6 +105,7 @@ def main():
             "batch_image_prepass",
             "distributed_stats",
             "vectorized",
+            "three_patch_attention",
             "reuse_media_source",
             "prefetch_video_views",
             "pack_video_patches",
@@ -112,6 +113,7 @@ def main():
             "cache_temporal_prefixes",
             "reuse_single_forward",
             "rank_ordered_video_dp",
+            "rank_ordered_dp",
         ):
             identity.pop(variant, None)
         identity = {
@@ -240,7 +242,7 @@ def main():
     sys.argv[1:] = flags
 
     def configure(megatron_args, config):
-        if not weather and profile.rank_ordered_video_dp:
+        if not weather and profile.uses_ordered_dp:
             config.ddp.rank_ordered_grad_reduce = True
             config.ddp.grad_reduce_in_fp32 = True
         config.optimizer.exclude_bias_norm_from_weight_decay = video
@@ -291,8 +293,11 @@ def main():
             del profile_state["cache_temporal_prefixes"]
         if not weather and not profile.reuse_single_forward:
             del profile_state["reuse_single_forward"]
-        if not weather and not profile.rank_ordered_video_dp:
-            del profile_state["rank_ordered_video_dp"]
+        if not weather:
+            del profile_state["rank_ordered_dp"], profile_state["rank_ordered_video_dp"]
+            if profile.uses_ordered_dp:
+                # Preserve the descriptor of existing ordered video checkpoints for either spelling.
+                profile_state["rank_ordered_video_dp" if video else "rank_ordered_dp"] = True
         if not weather and profile.context_communication is None:
             del profile_state["context_communication"]
         if not weather and not profile.context_fp32_replicated:
@@ -313,6 +318,8 @@ def main():
             del profile_state["pack_video_patches"]
         if not weather and profile.view_threads == 0:
             del profile_state["view_threads"]
+        if weather and not profile.three_patch_attention:
+            del profile_state["three_patch_attention"]
         if weather and profile.tensor_parallel == 1:
             for option in ("tensor_parallel", "sequence_parallel", "distributed_optimizer"):
                 del profile_state[option]

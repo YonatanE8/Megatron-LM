@@ -2,21 +2,53 @@
 """X13: Weather data counts, reference patch geometry and teacher policies."""
 
 import os
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from examples.jepa.config import read_profile
 from examples.jepa.evaluate import _accumulate, score_weather
 from examples.jepa.fit import WeatherFit
 from examples.jepa.prepare_series import prepare_weather
 from examples.jepa.regular import RegularGridDataset, weather_clock
+from examples.jepa.weather_training import WeatherProfile
 from megatron.core.models.timeseries import regular_grid
 from megatron.core.models.timeseries.regular_grid import RegularGridJEPA
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
+
+
+def test_three_patch_attention_profile():
+    configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
+    base = WeatherProfile(**read_profile(configs / "ts_jepa_weather_bf16_candidate.yaml"))
+    assert not base.three_patch_attention
+    candidate = replace(base, three_patch_attention=True)
+    for override in ({"heads": 4}, {"precision": "fp32"}, {"layout_fp32": True}):
+        with pytest.raises(ValueError, match="three-patch attention"):
+            replace(candidate, **override)
+
+
+def test_three_patch_attention_gradients():
+    from megatron.core.models.timeseries.short_attention import _ThreeTokenAttention
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    generator = torch.Generator(device=device).manual_seed(17)
+    projection = torch.randn(
+        3, 3, 17, 4, 64, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    qkv = tuple(slab.permute(1, 2, 0, 3).requires_grad_() for slab in projection.unbind())
+    upstream = torch.randn(qkv[0].shape, device=device, dtype=torch.bfloat16, generator=generator)
+    native = torch.nn.functional.scaled_dot_product_attention(*qkv)
+    candidate = _ThreeTokenAttention.apply(*qkv)
+    expected = (native, *torch.autograd.grad(native, qkv, upstream))
+    actual = (candidate, *torch.autograd.grad(candidate, qkv, upstream))
+    for value, control in zip(actual, expected, strict=True):
+        torch.testing.assert_close(value, control, rtol=0.02, atol=0.02)
+        assert (value.double() - control.double()).norm() < 0.01 * control.double().norm()
 
 
 def test_weather_reference(tmp_path):

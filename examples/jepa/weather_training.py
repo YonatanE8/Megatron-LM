@@ -48,6 +48,7 @@ class WeatherProfile:
     tensor_parallel: int = 1
     sequence_parallel: bool = False
     distributed_optimizer: bool = False
+    three_patch_attention: bool = False
 
     def __post_init__(self):
         if type(self.version) is not int or self.version != 2 or self.profile != "ts_jepa_weather":
@@ -73,6 +74,18 @@ class WeatherProfile:
             type(self.prefix_limit) is not int or self.prefix_limit < 1
         ):
             raise ValueError("prefix limit must be a positive integer")
+        if type(self.three_patch_attention) is not bool or (
+            self.three_patch_attention
+            and (
+                self.precision != "bf16"
+                or self.width // self.heads != 64
+                or self.tensor_parallel != 1
+                or self.layout_fp32
+            )
+        ):
+            raise ValueError(
+                "three-patch attention requires a dense BF16 encoder with head width 64"
+            )
         if type(self.tensor_parallel) is not int or self.tensor_parallel not in (1, 2):
             raise ValueError("Weather tensor parallel size must be one or two")
         if self.tensor_parallel == 2 and (self.precision != "bf16" or self.heads % 2):
@@ -144,6 +157,7 @@ class WeatherTraining(Callback):
             teacher_policy=self.profile.teacher,
             vectorized=self.profile.vectorized,
             predictor_fp32=self.profile.predictor_fp32,
+            three_patch_attention=self.profile.three_patch_attention,
             layout_fp32=self.profile.layout_fp32,
         )
 

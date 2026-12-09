@@ -107,8 +107,16 @@ builds the batch-level objective from the live encoder readouts, then applies
 its gradient through that same encoder forward. The option preserves per-view
 encoding order. It requires enough device memory for the local microbatch.
 
-For the gathered v1 and v2 objectives, `rank_ordered_video_dp: true` assigns
-complete contiguous microbatches to each data replica. One replica contributes
+Set `three_patch_attention: true` to run Weather's three visible online patches
+through a BF16 Triton attention kernel with 64 channels per head. It keeps the
+normal query/key/value and output projection parameters. The option applies to
+training with dense replicated encoders. The teacher, predictor, longer
+sequences and exported encoders retain their ordinary attention operators.
+
+For the gathered video v1/v2 and pure temporal LeJEPA/LeVJEPA objectives,
+`rank_ordered_dp: true` assigns complete contiguous microbatches to each data
+replica. Video checkpoints also accept the original `rank_ordered_video_dp`
+setting. One replica contributes
 the shared projector derivative. Megatron sums FP32 gradient shards in ascending
 data-rank order and replicates the result. This mode uses synchronous replicated
 gradients and TP, PP and CP sizes of one. Keep the microbatch size fixed when

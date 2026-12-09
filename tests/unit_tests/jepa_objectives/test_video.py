@@ -47,7 +47,7 @@ def test_rank_ordered_video_dp_preserves_whole_microbatches():
             assert lane == canonical[rank * 2 : (rank + 1) * 2]
             lanes.extend(lane)
         assert lanes == canonical
-    with pytest.raises(ValueError, match="rank-ordered video DP"):
+    with pytest.raises(ValueError, match="rank-ordered DP"):
         replace(runner.profile, distributed_stats=True)
 
 

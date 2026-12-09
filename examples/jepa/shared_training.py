@@ -166,6 +166,7 @@ class SharedProfile:
     batch_image_prepass: bool = False
     muon_source_ranks: bool = False
     rank_ordered_video_dp: bool = False
+    rank_ordered_dp: bool = False
 
     def __post_init__(self):
         if (
@@ -284,15 +285,21 @@ class SharedProfile:
             self.cache_temporal_prefixes and self.modality != "temporal"
         ):
             raise ValueError("prefix caching requires a temporal profile")
-        if type(self.rank_ordered_video_dp) is not bool or (
-            self.rank_ordered_video_dp
-            and (
-                self.profile not in ("levjepa_video_v1", "levjepa_video_v2")
-                or self.distributed_stats
-                or (self.tensor_parallel, self.pipeline_parallel, self.context_parallel) != (1, 1, 1)
-            )
+        ordered_video = self.profile in ("levjepa_video_v1", "levjepa_video_v2")
+        if (
+            type(self.rank_ordered_dp) is not bool
+            or type(self.rank_ordered_video_dp) is not bool
+            or (self.rank_ordered_video_dp and not ordered_video)
         ):
-            raise ValueError("rank-ordered video DP requires a dense gathered v1 or v2 objective")
+            raise ValueError("invalid rank-ordered data-parallel option for this profile")
+        if self.uses_ordered_dp and (
+            not (ordered_video or self.profile in ("lejepa_temporal", "levjepa_temporal"))
+            or self.distributed_stats
+            or (self.tensor_parallel, self.pipeline_parallel, self.context_parallel) != (1, 1, 1)
+        ):
+            raise ValueError(
+                "rank-ordered DP requires a dense gathered video or temporal objective"
+            )
         if type(self.reuse_single_forward) is not bool or (
             self.reuse_single_forward
             and (
@@ -420,6 +427,10 @@ class SharedProfile:
             self.global_size % self.patch_size or self.local_size % self.patch_size
         ):
             raise ValueError("crop size must divide evenly into patches")
+
+    @property
+    def uses_ordered_dp(self):
+        return self.rank_ordered_dp or self.rank_ordered_video_dp
 
     @property
     def modality(self):
@@ -1535,7 +1546,7 @@ class SharedTraining(Callback):
         else:
             ids = torch.randint(self.size, (p.global_batch,), generator=rng).tolist()
         rows = list(enumerate(ids))
-        if p.rank_ordered_video_dp:
+        if p.uses_ordered_dp:
             # Retain the single-replica microbatch boundaries, including a short final batch.
             capacity = p.global_batch // self.group.size()
             start = self.group.rank() * capacity
@@ -1756,7 +1767,7 @@ class SharedTraining(Callback):
         replay = ReadoutReplay.differentiate(
             cached, model.projector.parameters(), objective, max_bytes=p.replay_bytes
         )
-        if lanes is not None and p.rank_ordered_video_dp:
+        if lanes is not None and p.uses_ordered_dp:
             # Each replica differentiated the complete projector. Contribute it once.
             if self.group.rank() != 0:
                 replay = replace(

@@ -2,6 +2,7 @@
 """X02: compile a typed program and use an independent loss provider."""
 
 import copy
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,38 @@ class IndependentSmoothL1(nn.Module):
         residual = (predicted[valid] - target[valid]).abs()
         numerator = torch.where(residual < 1, 0.5 * residual.square(), residual - 0.5).sum()
         return LocalSumAndCount(numerator, valid.sum())
+
+
+@pytest.mark.parametrize(
+    ("method", "allowed"),
+    [
+        ("levjepa_video_v1", True),
+        ("levjepa_video_v2", True),
+        ("lejepa_temporal", True),
+        ("levjepa_temporal", True),
+        ("levjepa_video_v16", False),
+        ("lejepa_image", False),
+        ("shared_temporal_forecast", False),
+    ],
+)
+def test_rank_ordered_dp_profile(method, allowed):
+    from examples.jepa.shared_training import SharedProfile
+
+    configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
+    profile = SharedProfile(**read_profile(configs / f"{method}_ci.yaml"))
+    assert not profile.uses_ordered_dp
+    if allowed:
+        assert replace(profile, rank_ordered_dp=True).uses_ordered_dp
+        with pytest.raises(ValueError, match="rank-ordered"):
+            replace(profile, rank_ordered_dp=True, distributed_stats=True)
+    else:
+        with pytest.raises(ValueError, match="rank-ordered"):
+            replace(profile, rank_ordered_dp=True)
+    if method in ("levjepa_video_v1", "levjepa_video_v2"):
+        assert replace(profile, rank_ordered_video_dp=True).uses_ordered_dp
+    else:
+        with pytest.raises(ValueError, match="rank-ordered"):
+            replace(profile, rank_ordered_video_dp=True)
 
 
 @pytest.mark.parametrize(

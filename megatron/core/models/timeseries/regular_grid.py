@@ -80,10 +80,15 @@ class RegularParallelBlock(nn.Module):
         return tokens + self.linear2(F.gelu(self.linear1(self.norm2(tokens))))
 
 
-def _block(width, heads, group, sequence, *, zero_key_bias=False):
+def _block(width, heads, group, sequence, *, zero_key_bias=False, three_patch_attention=False):
     if group is not None:
         return RegularParallelBlock(width, heads, group, sequence, zero_key_bias=zero_key_bias)
-    return nn.TransformerEncoderLayer(
+    layer = nn.TransformerEncoderLayer
+    if three_patch_attention:
+        from megatron.core.models.timeseries.short_attention import ThreePatchEncoderLayer
+
+        layer = ThreePatchEncoderLayer
+    return layer(
         width,
         heads,
         dim_feedforward=4 * width,
@@ -140,7 +145,16 @@ class RegularGridEncoder(nn.Module):
     """Regular-grid encoder with a fixed absolute position table."""
 
     def __init__(
-        self, width, heads, depth, patches=10, *, group=None, sequence=False, zero_key_bias=False
+        self,
+        width,
+        heads,
+        depth,
+        patches=10,
+        *,
+        group=None,
+        sequence=False,
+        zero_key_bias=False,
+        three_patch_attention=False,
     ):
         super().__init__()
         self.tokenizer = RegularPatchTokenizer(width)
@@ -149,7 +163,14 @@ class RegularGridEncoder(nn.Module):
         self.group, self.sequence = group, sequence
         self.layers = nn.Sequential(
             *(
-                _block(width, heads, group, sequence, zero_key_bias=zero_key_bias)
+                _block(
+                    width,
+                    heads,
+                    group,
+                    sequence,
+                    zero_key_bias=zero_key_bias,
+                    three_patch_attention=three_patch_attention,
+                )
                 for _ in range(depth)
             )
         )
@@ -254,6 +275,7 @@ class RegularGridJEPA(MegatronModule):
         vectorized=True,
         predictor_fp32=False,
         layout_fp32=False,
+        three_patch_attention=False,
     ):
         super().__init__(config)
         if pg_collection is None:
@@ -276,7 +298,9 @@ class RegularGridJEPA(MegatronModule):
         }
         if layout["sequence"] and self.tensor_group is None:
             raise ValueError("Weather sequence sharding requires a tensor parallel group")
-        self.online = RegularGridEncoder(width, heads, depth, **layout)
+        self.online = RegularGridEncoder(
+            width, heads, depth, three_patch_attention=three_patch_attention, **layout
+        )
         self.predictor = RegularMaskPredictor(width, width, heads, 1, **layout)
         if layout_fp32:
             for parameter in self.online.parameters():
