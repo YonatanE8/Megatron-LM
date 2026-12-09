@@ -20,6 +20,16 @@ from megatron.core.models.vision.jepa_video import (
 )
 
 
+@pytest.mark.parametrize("version", ("v1", "v16", "v2"))
+def test_dense_video_single_forward_profile(version):
+    configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
+    options = read_profile(configs / f"levjepa_video_{version}_ci.yaml")
+    profile = shared_training.SharedProfile(**options)
+    single = replace(profile, reuse_single_forward=True, micro_batch=profile.global_batch)
+    with pytest.raises(ValueError, match="single-forward readouts require a dense"):
+        replace(single, tensor_parallel=2)
+
+
 def test_scaling_video_profile():
     configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
     profile = shared_training.SharedProfile(**read_profile(configs / "levjepa_video_v16_ci.yaml"))

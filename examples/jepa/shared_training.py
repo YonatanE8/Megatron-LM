@@ -286,12 +286,12 @@ class SharedProfile:
         if type(self.reuse_single_forward) is not bool or (
             self.reuse_single_forward
             and (
-                self.modality != "temporal"
+                self.modality not in ("temporal", "video")
                 or (self.tensor_parallel, self.pipeline_parallel, self.context_parallel)
                 != (1, 1, 1)
             )
         ):
-            raise ValueError("single-forward readouts require a dense temporal profile")
+            raise ValueError("single-forward readouts require a dense temporal or video profile")
         if self.tensor_parallel == 2 and (
             self.profile
             not in (

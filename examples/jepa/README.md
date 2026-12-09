@@ -99,6 +99,14 @@ Keep the pinned control release `22e0391a7ea5d703e067f694f09c9ddc5b9c56b4` and i
 
 ### Single-GPU qualification and model FLOPs utilization
 
+For video v1, 1.6, v2 and the shared temporal recipes, set
+`reuse_single_forward: true` when each data-parallel replica processes its
+whole local batch in one microbatch. Set `global_batch` to `micro_batch`
+times the number of replicas and use TP, PP and CP sizes of one. The trainer
+builds the batch-level objective from the live encoder readouts, then applies
+its gradient through that same encoder forward. The option preserves per-view
+encoding order. It requires enough device memory for the local microbatch.
+
 Set `CUDA_VISIBLE_DEVICES` to a single physical GPU or four local GPUs for
 `release_replay`, `benchmark_only` and `benchmark_collectives`. For X20 the
 tensor, sequence and optimizer layouts require four communicating ranks.
