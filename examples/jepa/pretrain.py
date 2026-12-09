@@ -111,6 +111,7 @@ def main():
             "reuse_temporal_features",
             "cache_temporal_prefixes",
             "reuse_single_forward",
+            "rank_ordered_video_dp",
         ):
             identity.pop(variant, None)
         identity = {
@@ -239,6 +240,9 @@ def main():
     sys.argv[1:] = flags
 
     def configure(megatron_args, config):
+        if not weather and profile.rank_ordered_video_dp:
+            config.ddp.rank_ordered_grad_reduce = True
+            config.ddp.grad_reduce_in_fp32 = True
         config.optimizer.exclude_bias_norm_from_weight_decay = video
         # Keep empty master-parameter groups when native FP32 parameters and
         # BF16 forecast-head parameters occupy different optimizer groups.
@@ -287,6 +291,8 @@ def main():
             del profile_state["cache_temporal_prefixes"]
         if not weather and not profile.reuse_single_forward:
             del profile_state["reuse_single_forward"]
+        if not weather and not profile.rank_ordered_video_dp:
+            del profile_state["rank_ordered_video_dp"]
         if not weather and profile.context_communication is None:
             del profile_state["context_communication"]
         if not weather and not profile.context_fp32_replicated:

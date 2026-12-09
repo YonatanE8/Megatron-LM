@@ -30,6 +30,27 @@ def test_dense_video_single_forward_profile(version):
         replace(single, tensor_parallel=2)
 
 
+def test_rank_ordered_video_dp_preserves_whole_microbatches():
+    configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
+    profile = shared_training.SharedProfile(**read_profile(configs / "levjepa_video_v1_ci.yaml"))
+    runner = shared_training.SharedTraining.__new__(shared_training.SharedTraining)
+    runner.profile = replace(profile, rank_ordered_video_dp=True, micro_batch=2)
+    runner.size, runner.epoch_attempts = 11, 2
+    for attempt, expected_count in ((0, 8), (1, 3)):
+        runner.group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
+        _, canonical = runner._training_schedule(attempt)
+        assert len(canonical) == expected_count
+        lanes = []
+        for rank in range(4):
+            runner.group = SimpleNamespace(size=lambda: 4, rank=lambda: rank)
+            _, lane = runner._training_schedule(attempt)
+            assert lane == canonical[rank * 2 : (rank + 1) * 2]
+            lanes.extend(lane)
+        assert lanes == canonical
+    with pytest.raises(ValueError, match="rank-ordered video DP"):
+        replace(runner.profile, distributed_stats=True)
+
+
 def test_scaling_video_profile():
     configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
     profile = shared_training.SharedProfile(**read_profile(configs / "levjepa_video_v16_ci.yaml"))

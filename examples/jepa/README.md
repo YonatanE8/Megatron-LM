@@ -107,6 +107,14 @@ builds the batch-level objective from the live encoder readouts, then applies
 its gradient through that same encoder forward. The option preserves per-view
 encoding order. It requires enough device memory for the local microbatch.
 
+For the gathered v1 and v2 objectives, `rank_ordered_video_dp: true` assigns
+complete contiguous microbatches to each data replica. One replica contributes
+the shared projector derivative. Megatron sums FP32 gradient shards in ascending
+data-rank order and replicates the result. This mode uses synchronous replicated
+gradients and TP, PP and CP sizes of one. Keep the microbatch size fixed when
+comparing replica counts. Multiple local microbatches introduce an additional
+level of FP32 accumulation. The checkpoint records the selected mode.
+
 Set `CUDA_VISIBLE_DEVICES` to a single physical GPU or four local GPUs for
 `release_replay`, `benchmark_only` and `benchmark_collectives`. For X20 the
 tensor, sequence and optimizer layouts require four communicating ranks.

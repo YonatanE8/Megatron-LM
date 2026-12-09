@@ -79,6 +79,27 @@ def shard_buffer(buffer: torch.Tensor, data_parallel_world_size: int):
     return sharded_buffer
 
 
+def _rank_ordered_all_reduce(buffer, group, average):
+    """Reduce each shard in ascending rank order, then replicate the result."""
+    world = group.size()
+    if world == 1 or buffer.numel() == 0:
+        return
+    flat = buffer.view(-1)
+    pad = -flat.numel() % world
+    padded = torch.nn.functional.pad(flat, (0, pad)) if pad else flat
+    pieces = torch.empty_like(padded)
+    torch.distributed.all_to_all_single(pieces, padded, group=group)
+    contributions = pieces.view(world, -1)
+    result = contributions[0]
+    for contribution in contributions[1:]:
+        result.add_(contribution)
+    if average:
+        result.div_(world)
+    torch.distributed.all_gather_into_tensor(padded, result, group=group)
+    if pad:
+        flat.copy_(padded[: flat.numel()])
+
+
 def _param_uses_quantized_storage(param: torch.nn.Parameter) -> bool:
     """Return whether the parameter owns TE quantized storage instead of plain tensor storage."""
     # In TE2, is_float8tensor() checks QuantizedTensor, so it includes plain MXFP8Tensor.
@@ -764,6 +785,13 @@ class _ParamAndGradBucketGroup:
             communication_group = self.intra_distributed_optimizer_instance_group
         else:
             communication_group = self.data_parallel_group
+
+        if self.ddp_config.rank_ordered_grad_reduce:
+            for bucket in self.buckets:
+                _rank_ordered_all_reduce(
+                    bucket.grad_data, communication_group, self.ddp_config.average_in_collective
+                )
+            return
 
         # Coalesce communication kernels across buckets in the bucket group.
         grad_reduce_handle = None

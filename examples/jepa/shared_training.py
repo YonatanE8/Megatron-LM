@@ -165,6 +165,7 @@ class SharedProfile:
     sigreg_chunk_size: int = 64
     batch_image_prepass: bool = False
     muon_source_ranks: bool = False
+    rank_ordered_video_dp: bool = False
 
     def __post_init__(self):
         if (
@@ -283,6 +284,15 @@ class SharedProfile:
             self.cache_temporal_prefixes and self.modality != "temporal"
         ):
             raise ValueError("prefix caching requires a temporal profile")
+        if type(self.rank_ordered_video_dp) is not bool or (
+            self.rank_ordered_video_dp
+            and (
+                self.profile not in ("levjepa_video_v1", "levjepa_video_v2")
+                or self.distributed_stats
+                or (self.tensor_parallel, self.pipeline_parallel, self.context_parallel) != (1, 1, 1)
+            )
+        ):
+            raise ValueError("rank-ordered video DP requires a dense gathered v1 or v2 objective")
         if type(self.reuse_single_forward) is not bool or (
             self.reuse_single_forward
             and (
@@ -1524,7 +1534,13 @@ class SharedTraining(Callback):
             ids = order[within * p.global_batch : (within + 1) * p.global_batch]
         else:
             ids = torch.randint(self.size, (p.global_batch,), generator=rng).tolist()
-        return epoch, list(enumerate(ids))[self.group.rank() :: self.group.size()]
+        rows = list(enumerate(ids))
+        if p.rank_ordered_video_dp:
+            # Retain the single-replica microbatch boundaries, including a short final batch.
+            capacity = p.global_batch // self.group.size()
+            start = self.group.rank() * capacity
+            return epoch, rows[start : start + capacity]
+        return epoch, rows[self.group.rank() :: self.group.size()]
 
     def _training_batches(self, attempt, epoch, local, micro, device):
         p = self.profile
@@ -1740,7 +1756,17 @@ class SharedTraining(Callback):
         replay = ReadoutReplay.differentiate(
             cached, model.projector.parameters(), objective, max_bytes=p.replay_bytes
         )
-        if lanes is not None:
+        if lanes is not None and p.rank_ordered_video_dp:
+            # Each replica differentiated the complete projector. Contribute it once.
+            if self.group.rank() != 0:
+                replay = replace(
+                    replay,
+                    parameter_gradients=tuple(
+                        (parameter, torch.zeros_like(grad) if grad is not None else None)
+                        for parameter, grad in replay.parameter_gradients
+                    ),
+                )
+        elif lanes is not None:
             # Every replica evaluated the same union for projector parameters.
             replay = replace(
                 replay,

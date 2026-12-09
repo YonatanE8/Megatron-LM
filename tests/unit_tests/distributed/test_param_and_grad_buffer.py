@@ -10,10 +10,51 @@ import torch
 
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
-from megatron.core.distributed.param_and_grad_buffer import _ParamAndGradBuffer, partition_buckets
+from megatron.core.distributed.param_and_grad_buffer import (
+    _ParamAndGradBuffer,
+    _rank_ordered_all_reduce,
+    partition_buckets,
+)
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.transformer import TransformerConfig
 from tests.unit_tests.test_utilities import TestModel, Utils
+
+
+@pytest.mark.parametrize("average", [False, True])
+def test_rank_ordered_gradient_bucket(average):
+    Utils.initialize_model_parallel()
+    try:
+        group = parallel_state.get_data_parallel_group()
+        rank, world = group.rank(), group.size()
+        # These terms distinguish sequential FP32 addition from a tree reduction.
+        contributions = [1e8, 1, -1e8, 3]
+        expected = torch.zeros((), device="cuda")
+        for index in range(world):
+            expected.add_(contributions[index % 4])
+        if average:
+            expected.div_(world)
+        for length in (0, 4 * world, 4 * world + 1):
+            tensor = torch.full((length,), float(contributions[rank % 4]), device="cuda")
+            _rank_ordered_all_reduce(tensor, group, average)
+            torch.testing.assert_close(tensor, expected.expand_as(tensor), rtol=0, atol=0)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"grad_reduce_in_fp32": False},
+        {"overlap_grad_reduce": True},
+        {"use_distributed_optimizer": True},
+        {"use_megatron_fsdp": True},
+        {"num_distributed_optimizer_instances": 2},
+    ],
+)
+def test_rank_ordered_gradient_config(overrides):
+    options = {"rank_ordered_grad_reduce": True, "grad_reduce_in_fp32": True, **overrides}
+    with pytest.raises(ValueError, match="rank-ordered gradient reduction"):
+        DistributedDataParallelConfig(**options).finalize()
 
 
 class TestModelWithExperts(torch.nn.Module):
