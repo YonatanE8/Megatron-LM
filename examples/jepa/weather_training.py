@@ -178,25 +178,7 @@ class WeatherTraining(Callback):
                 stream.write(json.dumps({**self._trace, "skipped": context.skipped_iter}) + "\n")
 
     def _records(self, dataset, indices, *, epoch, validation=False):
-        records, visible, masked = [], [], []
-        seed = self.profile.seed
-        if self.reader_pool is None:
-            data = (dataset[index] for index in indices)
-        else:
-            split = "validation" if validation else "train"
-            data = self.reader_pool.read("regular", dataset.manifest, split, indices)
-        for origin, patches in data:
-            # Independent seed domains for the data permutation, masking and validation.
-            local_seed = (
-                seed + origin * 104729 + epoch * 1_000_003 + int(validation) * 2**47
-            ) % 2**63
-            permutation = torch.randperm(10, generator=torch.Generator().manual_seed(local_seed))
-            masked.append(permutation[:7])
-            visible.append(permutation[7:].sort().values)
-            records.append(patches)
-        if records:
-            arrays = tuple(torch.stack(x).to(self.device) for x in (records, visible, masked))
-        else:
+        if len(indices) == 0:
             # The physical fallback keeps every trainable parameter in the graph
             # on an empty lane. Its targets and windows are cut before the loss.
             arrays = (
@@ -204,7 +186,25 @@ class WeatherTraining(Callback):
                 torch.arange(3, device=self.device).reshape(1, 3),
                 torch.arange(3, 10, device=self.device).reshape(1, 7),
             )
-        return arrays, len(records)
+            return arrays, 0
+        if self.reader_pool is None:
+            origins, patches = dataset.read_windows(indices)
+        else:
+            split = "validation" if validation else "train"
+            data = self.reader_pool.read("regular", dataset.manifest, split, indices)
+            origins, rows = zip(*data, strict=True)
+            patches = torch.stack(rows)
+        # Keep the original per-origin CPU RNG stream, independent of rank and batch size.
+        base_seed = self.profile.seed + epoch * 1_000_003 + int(validation) * 2**47
+        generator = torch.Generator()
+        permutations = []
+        for origin in origins:
+            generator.manual_seed((base_seed + origin * 104729) % 2**63)
+            permutations.append(torch.randperm(10, generator=generator))
+        permutations = torch.stack(permutations)
+        visible = permutations[:, 7:].sort(dim=1).values
+        arrays = tuple(x.to(self.device) for x in (patches, visible, permutations[:, :7]))
+        return arrays, len(origins)
 
     def _replicated_records(self, dataset, indices, *, epoch, validation=False):
         group = self.tensor_group

@@ -85,6 +85,18 @@ class RegularGridDataset:
             raise ValueError("pretraining window includes invalid Weather observations")
         return start, values.reshape(10, 32)
 
+    def read_windows(self, indices):
+        """Gather admitted windows in request order, including repeated indices."""
+        starts = tuple(self.windows[index] for index in indices)
+        if not starts:
+            return starts, torch.empty(0, 10, 32, dtype=torch.float32)
+        offsets = np.asarray(starts, dtype=np.intp)
+        observed = np.lib.stride_tricks.sliding_window_view(self.observed, 320)
+        if not observed[offsets].all():
+            raise ValueError("pretraining window includes invalid Weather observations")
+        values = np.lib.stride_tricks.sliding_window_view(self.values, 320)
+        return starts, torch.from_numpy(values[offsets]).reshape(-1, 10, 32)
+
     def forecast_origins(self, context=10):
         """Enumerate scheduled next patches without consulting validity or values."""
         return range(self.start + context * 32, self.stop - 31, 32)

@@ -235,6 +235,12 @@ def test_weather_scaling_uses_complete_train_windows(tmp_path):
         assert a["splits"][split] == b["splits"][split]
     data = RegularGridDataset(scaling, "train")
     assert len(data) == 1040 and len(set(data.windows)) == len(data)
+    for indices in ((), (3,), (8, 4, 8, len(data) - 1)):
+        starts, patches = data.read_windows(indices)
+        assert starts == tuple(data.windows[i] for i in indices)
+        assert patches.shape == (len(indices), 10, 32)
+        for row, i in enumerate(indices):
+            np.testing.assert_array_equal(patches[row].numpy(), data[i][1].numpy())
     assert set(a["splits"]["train"]["windows"]).issubset(data.windows)
     for i, origin in enumerate(data.windows):
         assert data[i][0] == origin and data.observed[origin : origin + 320].all()
