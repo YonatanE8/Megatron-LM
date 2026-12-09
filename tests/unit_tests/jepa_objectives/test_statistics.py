@@ -181,12 +181,18 @@ def test_compiled_sigreg_matches_eager_gradients():
         values = data.masked_fill(~mask[..., None], torch.nan) if mask is not None else data
         values = values.requires_grad_()
         results = []
-        for term in terms:
+        eager, compiled = terms
+        for term in (eager, compiled, compiled):
             sums = term.statistics(grouped(values), mask, directions=directions)
             loss = term.finalize(sums).value
             (gradient,) = torch.autograd.grad(loss, values)
             results.append((loss.detach(), gradient))
         torch.testing.assert_close(results[1], results[0], rtol=2e-5, atol=2e-6)
+        for actual, replay in zip(results[1], results[2], strict=True):
+            assert torch.equal(
+                actual.contiguous().reshape(-1).view(torch.uint8),
+                replay.contiguous().reshape(-1).view(torch.uint8),
+            )
         if mask is not None:
             assert torch.count_nonzero(results[1][1][~mask]) == 0
 

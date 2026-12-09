@@ -284,8 +284,13 @@ def test_compiled_rotary_encoder_matches_eager(profile):
         gradients = torch.autograd.grad(objective, (pixels, *model.parameters()))
         return (encoding.tokens, encoding.readout, *gradients)
 
-    for actual, expected in zip(evaluate(candidate), evaluate(control), strict=True):
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    expected, actual, replay = evaluate(control), evaluate(candidate), evaluate(candidate)
+    for reference, output, repeated in zip(expected, actual, replay, strict=True):
+        torch.testing.assert_close(output, reference, rtol=0, atol=0)
+        assert torch.equal(
+            output.contiguous().reshape(-1).view(torch.uint8),
+            repeated.contiguous().reshape(-1).view(torch.uint8),
+        )
 
 
 @pytest.mark.parametrize("profile", ("v1", "v2"))

@@ -109,6 +109,34 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="jepa_context_partition",
+        sources=("megatron/core/models/jepa/context.py",),
+        tests=(K + "test_jepa_kernels.py",),
+        kind="dispatch",
+        notes="TE thd_get_partitioned_indices mirrored rows, logical padding and gradient replay.",
+    ),
+    KernelEntry(
+        name="jepa_view_statistics",
+        sources=("megatron/core/models/jepa/statistics.py",),
+        tests=("tests/unit_tests/jepa_objectives/test_statistics.py",),
+        kind="torch.compile",
+        notes="Compiled SIGReg masked and unmasked chunk reductions and readout gradients.",
+    ),
+    KernelEntry(
+        name="three_token_time_series_attention",
+        sources=("megatron/core/models/timeseries/short_attention.py",),
+        tests=(K + "test_jepa_kernels.py",),
+        kind="triton",
+        notes="Three-patch BF16 attention and all three input gradients with nonuniform adjoints.",
+    ),
+    KernelEntry(
+        name="jepa_video_rotary",
+        sources=("megatron/core/models/vision/jepa_video.py",),
+        tests=("tests/unit_tests/jepa_objectives/test_video.py",),
+        kind="torch.compile",
+        notes="Compiled rotary encoding and gradients in the retained-token video encoder.",
+    ),
+    KernelEntry(
         name="mtp_kl_loss",
         sources=("megatron/core/ops/mtp_kl_loss.py",),
         tests=(K + "test_mtp_kl_loss.py",),
@@ -755,6 +783,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(
             K + "test_optimizer_kernels.py",
+            "tests/unit_tests/jepa_objectives/test_step.py",
+            "tests/unit_tests/optimizer/test_param_group_identifier_keys.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
             "tests/unit_tests/distributed/mfsdp_v2/test_mcore_muon.py",
         ),
@@ -778,6 +808,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/core/distributed/param_and_grad_buffer.py",),
         tests=(
             C + "test_gpt_model.py",
+            "tests/unit_tests/distributed/test_param_and_grad_buffer.py",
             "tests/unit_tests/distributed/test_param_storage_copyback.py",
             "tests/unit_tests/distributed/test_gradient_scaling.py",
             "tests/unit_tests/rl/test_rl_utils.py",
