@@ -50,6 +50,32 @@ def test_scaling_video_profile():
     assert all(view.key.policy == profile.profile for view in views)
 
 
+@pytest.mark.parametrize("source_ranks", [True, False])
+def test_scaling_video_optimizer_groups(source_ranks):
+    from megatron.core.optimizer.emerging_optimizers import _is_muon_excluded
+
+    configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
+    profile = shared_training.SharedProfile(**read_profile(configs / "levjepa_video_v16_ci.yaml"))
+    assert profile.muon_source_ranks
+    config = SimpleNamespace(
+        hidden_size=profile.width,
+        num_attention_heads=profile.heads,
+        num_layers=profile.layers,
+        layernorm_epsilon=1e-6,
+    )
+    model = shared_training.build_shared_encoder(
+        {"profile": profile.profile, "patch_size": profile.patch_size},
+        config,
+        object(),
+        muon_source_ranks=source_ranks,
+    )
+    for name, param in model.named_parameters():
+        source_nonmatrix = source_ranks and name in ("readout", "patch.weight")
+        assert _is_muon_excluded(param) == (param.ndim != 2 or source_nonmatrix), name
+    for name, param in shared_training._projector(profile).named_parameters():
+        assert _is_muon_excluded(param) == (param.ndim != 2), name
+
+
 def test_scaling_video_stats_draw_locally_and_reduce_before_finalizing(monkeypatch):
     configs = Path(__file__).resolve().parents[3] / "examples" / "jepa" / "configs"
     profile = shared_training.SharedProfile(**read_profile(configs / "levjepa_video_v16_ci.yaml"))

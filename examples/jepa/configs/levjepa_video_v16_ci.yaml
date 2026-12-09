@@ -4,3 +4,4 @@ precision: bf16
 warmup_updates: 2
 decay_updates: 2
 distributed_stats: true
+muon_source_ranks: true

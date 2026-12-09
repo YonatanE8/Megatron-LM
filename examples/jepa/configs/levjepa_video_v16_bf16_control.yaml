@@ -17,3 +17,4 @@ lr: 0.0004
 decay: 0.04
 stride: 2
 distributed_stats: true
+muon_source_ranks: true

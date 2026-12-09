@@ -164,6 +164,7 @@ class SharedProfile:
     decay_updates: int | None = None
     sigreg_chunk_size: int = 64
     batch_image_prepass: bool = False
+    muon_source_ranks: bool = False
 
     def __post_init__(self):
         if (
@@ -183,6 +184,10 @@ class SharedProfile:
             raise ValueError("unsupported shared objective profile")
         if (self.epochs is None) == (self.updates is None):
             raise ValueError("choose exactly one epoch or successful-update budget")
+        if type(self.muon_source_ranks) is not bool or (
+            self.muon_source_ranks and self.profile != "levjepa_video_v16"
+        ):
+            raise ValueError("source-rank Muon groups require LeVJEPA 1.6")
         if self.profile == "levjepa_video_v16":
             if (
                 type(self.updates) is not int
@@ -456,6 +461,7 @@ def build_shared_encoder(
     *,
     shape_batching=False,
     compile_video_rope=False,
+    muon_source_ranks=False,
     pre_process=True,
     post_process=True,
 ):
@@ -503,7 +509,7 @@ def build_shared_encoder(
             fp32_embedding=fp32_affines,
         )
     if mode in ("levjepa_video_v1", "levjepa_video_v2", "levjepa_video_v16"):
-        return JepaVideoEncoder(
+        encoder = JepaVideoEncoder(
             config,
             profile="v2" if mode == "levjepa_video_v2" else "v1",
             patch_size=patch,
@@ -512,6 +518,12 @@ def build_shared_encoder(
             fp32_backbone=description.get("video_fp32_backbone", False),
             compile_rope=compile_video_rope,
         )
+        if muon_source_ranks:
+            # Megatron flattens the reference convolution and stores CLS as [1, D].
+            # Both have rank greater than two in the released video encoder.
+            encoder.patch.weight.use_muon = False
+            encoder.readout.use_muon = False
+        return encoder
     if mode not in ("lejepa_temporal", "levjepa_temporal", "shared_temporal_forecast"):
         raise ValueError("unknown shared encoder profile")
     spec = get_bert_layer_with_transformer_engine_spec()
@@ -853,6 +865,7 @@ class SharedTraining(Callback):
                 pg_collection,
                 shape_batching=p.shape_batching,
                 compile_video_rope=p.compile_video_rope,
+                muon_source_ranks=p.muon_source_ranks,
                 pre_process=pre_process,
                 post_process=post_process,
             )

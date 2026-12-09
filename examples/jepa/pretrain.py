@@ -77,6 +77,8 @@ def main():
             del identity["predictor_fp32"]
         if weather and not profile.layout_fp32:
             del identity["layout_fp32"]
+        if not weather and not profile.muon_source_ranks:
+            del identity["muon_source_ranks"]
         if not weather and not video_scaling:
             del identity["warmup_updates"], identity["decay_updates"]
         if not weather and not profile.image_fp32_reductions:
@@ -255,6 +257,8 @@ def main():
                 "single-forward readouts require one microbatch per data-parallel lane"
             )
         profile_state = asdict(profile)
+        if not weather and not profile.muon_source_ranks:
+            del profile_state["muon_source_ranks"]
         if not weather and not profile.batch_image_prepass:
             del profile_state["batch_image_prepass"]
         if not weather and profile.sigreg_chunk_size == SharedProfile.sigreg_chunk_size:
