@@ -109,6 +109,13 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="jepa_latent_target_pooling",
+        sources=("megatron/core/models/jepa/loss.py",),
+        tests=(K + "test_jepa_kernels.py",),
+        kind="torch-op",
+        notes="Sparse detached target and grouped residual index_add_ reductions in deterministic mode.",
+    ),
+    KernelEntry(
         name="jepa_context_partition",
         sources=("megatron/core/models/jepa/context.py",),
         tests=(K + "test_jepa_kernels.py",),

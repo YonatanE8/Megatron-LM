@@ -61,3 +61,40 @@ def test_context_partition_replays():
         torch.testing.assert_close(gradient, reference, rtol=0, atol=0)
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires the CUDA kernel replay harness")
+def test_sparse_latent_target_pooling_replays():
+    from megatron.core.models.jepa.loss import latent_loss_sum
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    generator = torch.Generator(device=device).manual_seed(123)
+    pred = torch.randn(32, 17, generator=generator, device=device, requires_grad=True)
+    teacher = torch.randn(128, 17, generator=generator, device=device, requires_grad=True)
+    p_idx = torch.arange(32, device=device)
+    t_idx = torch.randperm(128, generator=generator, device=device)
+    owners = p_idx.repeat(4)
+    groups = p_idx % 4
+
+    def loss(p, t):
+        total, count, _ = latent_loss_sum(
+            p, t, (p_idx, t_idx, owners), grouped_terms=((0.25, groups, 4),)
+        )
+        return total, count
+
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        outputs, grads = assert_replays_bit_exact(loss, (pred, teacher), what="sparse latent MAE")
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+
+    residual = pred - teacher.detach()[t_idx].reshape(4, 32, 17).mean(0)
+    pooled = residual.reshape(8, 4, 17).sum(0)
+    reference = residual.abs().mean(-1).sum() + 0.25 * pooled.abs().mean(-1).sum()
+    (gradient,) = torch.autograd.grad(reference, pred)
+    assert outputs["out[1]"].item() == 32
+    torch.testing.assert_close(outputs["out[0]"], reference)
+    assert set(grads) == {"in[0]"}
+    torch.testing.assert_close(grads["in[0]"], gradient)
