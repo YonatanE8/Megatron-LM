@@ -11,11 +11,12 @@ from torch.func import functional_call
 
 from megatron.core.models.jepa.model import copy_ema_state
 from megatron.core.models.jepa.parallel_linear import BatchFirstParallelLinear
+from megatron.core.models.jepa.precision import JepaModule
 from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
     scatter_to_sequence_parallel_region,
 )
-from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
 
 
@@ -262,7 +263,7 @@ class _SamplewiseWeatherTarget(nn.Module):
         return torch.cat(targets)
 
 
-class RegularGridJEPA(MegatronModule):
+class RegularGridJEPA(JepaModule):
     """Separate online/predictor and full-window or masked-only EMA target graphs."""
 
     def __init__(

@@ -9,7 +9,8 @@ from torch import nn
 
 from megatron.core.models.jepa.model import JointEmbeddingModel, copy_ema_state
 from megatron.core.models.jepa.multiview import EncodedViews, GroupedReadouts, ViewRole
-from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.models.jepa.precision import JepaModule
+from megatron.core.transformer.module import mark_keep_in_fp32
 
 
 @dataclass(frozen=True)
@@ -30,7 +31,7 @@ class EvaluationAverage:
             raise ValueError("invalid evaluation average decay or update interval")
 
 
-class SharedViewLearner(MegatronModule):
+class SharedViewLearner(JepaModule):
     """Encode every public view through the same online module."""
 
     def __init__(

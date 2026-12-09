@@ -2495,6 +2495,17 @@ def _reduce_sum_across_data_parallel_group(
     return None if value.item() == 0.0 else value.item()
 
 
+class _ModelProviderWithOptimizer:
+    """Pair an application model provider with its optimizer factory for this run."""
+
+    def __init__(self, model_provider, optimizer_factory):
+        self.model_provider = model_provider
+        self.optimizer_factory = optimizer_factory
+
+    def __call__(self, **kwargs):
+        return self.model_provider(**kwargs)
+
+
 def setup_model_and_optimizer(
     model_type,
     model_provider_func=None,
@@ -2680,7 +2691,13 @@ def setup_model_and_optimizer(
             if mup_overrides:
                 optim_cfg_overrides = {**(optim_cfg_overrides or {}), **mup_overrides}
 
-        optimizer = get_megatron_optimizer(
+        # A caller-supplied model provider can own recipe-specific optimizer state.
+        optimizer_factory = (
+            model_provider_func.optimizer_factory
+            if isinstance(model_provider_func, _ModelProviderWithOptimizer)
+            else get_megatron_optimizer
+        )
+        optimizer = optimizer_factory(
             optim_cfg,
             model,
             config_overrides=optim_cfg_overrides,

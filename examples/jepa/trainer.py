@@ -9,6 +9,7 @@ from megatron.training import pretrain
 from megatron.training.argument_utils import gpt_config_from_args, pretrain_cfg_container_from_args
 from megatron.training.arguments import parse_and_validate_args
 from megatron.training.global_vars import set_run_config
+from megatron.training.training import _ModelProviderWithOptimizer
 
 
 def run_dense(
@@ -18,6 +19,7 @@ def run_dense(
     next_train_iterator=None,
     run_eval=None,
     configure=None,
+    optimizer_factory=None,
     tensor_parallel=False,
     context_parallel=False,
     pipeline_parallel=False,
@@ -81,12 +83,16 @@ def run_dense(
     def input_stage(ranks):
         return ranks[:1]
 
+    model_provider = recipe.model_provider
+    if optimizer_factory is not None:
+        model_provider = _ModelProviderWithOptimizer(model_provider, optimizer_factory)
+
     pretrain(
         config,
         provider,
         ModelType.encoder_or_decoder,
         recipe.forward_step,
-        model_provider=recipe.model_provider,
+        model_provider=model_provider,
         get_embedding_ranks=input_stage,
         get_position_embedding_ranks=input_stage,
         callbacks=list(callbacks),

@@ -9,12 +9,13 @@ from torch.nn import functional as F
 
 from megatron.core.models.jepa.multiview import Encoding
 from megatron.core.models.jepa.packing import run_block
+from megatron.core.models.jepa.precision import JepaModule
 from megatron.core.models.vision.vit_model import PatchEmbedding
-from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.transformer_block import TransformerBlock
 
 
-class JepaImageEncoder(MegatronModule):
+class JepaImageEncoder(JepaModule):
     """Bidirectional Core blocks, separate CLS and interpolated image patch positions."""
 
     def __init__(

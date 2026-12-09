@@ -269,11 +269,3 @@ def test_filter_reorder_handles_nemo_pre_prefix():
     saved = [_make_pg(**common, pre_wd_mult=1.0, pre_lr_mult=1.0, _tag="from_nemo")]
     reordered = MegatronOptimizer._filter_and_reorder_param_groups(current, saved)
     assert reordered[0]["_tag"] == "from_nemo"
-
-
-def test_filter_reorder_preserves_conditional_update_clocks():
-    """A restarted raw head must recover its own Adam step alongside an always-on encoder."""
-    current = [_make_pg(), _make_pg(update_clock="forecast")]
-    saved = [_make_pg(update_clock="forecast", step=2), _make_pg(step=8)]
-    restored = MegatronOptimizer._filter_and_reorder_param_groups(current, saved)
-    assert [group["step"] for group in restored] == [8, 2]

@@ -12,6 +12,8 @@ import torch
 from examples.jepa.benchmark import Benchmark
 from examples.jepa.checkpoint import bind_run
 from examples.jepa.config import read_profile
+from examples.jepa.optimizer import RecipeOptimizerFactory
+from examples.jepa.ordered_gradients import finalize_ordered_gradients, validate_ordered_ddp
 from examples.jepa.shared_training import SharedProfile, SharedTraining
 from examples.jepa.trainer import run_dense
 from examples.jepa.weather_training import WeatherProfile, WeatherTraining
@@ -243,14 +245,9 @@ def main():
 
     def configure(megatron_args, config):
         if not weather and profile.uses_ordered_dp:
-            config.ddp.rank_ordered_grad_reduce = True
             config.ddp.grad_reduce_in_fp32 = True
-        config.optimizer.exclude_bias_norm_from_weight_decay = video
-        # Keep empty master-parameter groups when native FP32 parameters and
-        # BF16 forecast-head parameters occupy different optimizer groups.
-        config.optimizer.pipeline_local_checkpoint = local_optimizer_metadata
-        if runner.program.heads:
-            config.optimizer.conditional_head_groups = list(runner.program.heads)
+            validate_ordered_ddp(config.ddp)
+            config.model.transformer.finalize_model_grads_func = finalize_ordered_gradients
         lanes = megatron_args.data_parallel_size
         if profile.global_batch % (profile.micro_batch * lanes):
             raise ValueError("global batch must be divisible by local microbatch times DP")
@@ -382,6 +379,9 @@ def main():
             next_train_iterator=timed_iterator if benchmark is not None else iterator,
             run_eval=runner.run_eval,
             configure=configure,
+            optimizer_factory=RecipeOptimizerFactory(
+                video, tuple(runner.program.heads), local_optimizer_metadata
+            ),
             tensor_parallel=profile.tensor_parallel == 2,
             context_parallel=context_parallel,
             pipeline_parallel=pipelined,

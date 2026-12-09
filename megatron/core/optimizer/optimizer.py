@@ -39,7 +39,7 @@ except ImportError:
 
 from .. import parallel_state, tensor_parallel
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
-from ..dist_checkpointing.mapping import ShardedObject, ShardedStateDict
+from ..dist_checkpointing.mapping import ShardedStateDict
 from ..dist_checkpointing.optimizer import (
     get_param_id_to_sharded_param_map,
     make_sharded_optimizer_tensor,
@@ -1488,54 +1488,19 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             )
         ]
 
-        inner = state_dict['optimizer']
-        groups = inner['param_groups']
-        step = self._extract_common_per_param_step(inner)
+        step = self._extract_common_per_param_step(state_dict['optimizer'])
 
         # Convert regular optimizer state
         # all optimizer parameters passed to optim_state_to_sharding_state are
         # expected to have the same shape as the model parameters,
         # so we save the step separately and ignore it here
-        optim_state_to_sharding_state(inner, id_to_sharded_param_map, exclude_keys="step")
+        optim_state_to_sharding_state(
+            state_dict['optimizer'], id_to_sharded_param_map, exclude_keys="step"
+        )
         # save step as a shared step among all parameters. Separate per-parameter
         # steps are not supported
         if step is not None:
-            inner['state']['common_step'] = step
-        if self.config.pipeline_local_checkpoint:
-            pipeline = parallel_state.get_pipeline_model_parallel_group()
-            tensor = parallel_state.get_tensor_model_parallel_group()
-            replicas = parallel_state.get_data_parallel_group(with_context_parallel=True)
-
-            def stage(name, value):
-                return ShardedObject(
-                    f'optimizer.pipeline.stage_{pipeline.rank()}.{name}',
-                    value,
-                    (tensor.size(),),
-                    (tensor.rank(),),
-                    replica_id=replicas.rank(),
-                )
-
-            # The set of groups, private clocks and empty master groups can differ
-            # across stages and tensor lanes. Keep model-space tensor keys stable
-            # and restore each lane's metadata around its own tensors.
-            inner['param_groups'] = stage('param_groups', groups)
-            local_state = inner['state']
-            inner['state'] = (
-                {
-                    key: (
-                        value if isinstance(value, dict) and value else stage(f'state.{key}', value)
-                    )
-                    for key, value in local_state.items()
-                }
-                if local_state
-                else stage('empty_state', {})
-            )
-            state_dict['fp32_from_fp16_params'] = [
-                group if group else stage(f'empty_master_group.{index}', [])
-                for index, group in enumerate(state_dict['fp32_from_fp16_params'])
-            ]
-            if 'grad_scaler' in state_dict:
-                state_dict['grad_scaler'] = stage('grad_scaler', state_dict['grad_scaler'])
+            state_dict['optimizer']['state']['common_step'] = step
         return state_dict
 
     def load_state_dict(self, state_dict):

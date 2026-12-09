@@ -8,6 +8,7 @@ from torch import nn
 from torch.func import functional_call
 
 from megatron.core.models.jepa.packing import SegmentedTokens, run_block
+from megatron.core.models.jepa.precision import JepaModule
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.transformer_block import TransformerBlock
 
@@ -88,7 +89,7 @@ class Predictor(MegatronModule):
         return self.output(out[len(context) : len(context) + len(q)])
 
 
-class JointEmbeddingModel(MegatronModule):
+class JointEmbeddingModel(JepaModule):
     """Online encoder, predictor and frozen FP32 target. Only the loss joins supervision."""
 
     def __init__(self, config, encoder_factory, predictor, *, pg_collection, momentum=0.99) -> None:

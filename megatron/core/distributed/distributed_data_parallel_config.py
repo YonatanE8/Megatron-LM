@@ -319,9 +319,6 @@ class DistributedDataParallelConfig:
     Only effective with ``outer_dp_sharding_strategy='optim'``.
     """
 
-    rank_ordered_grad_reduce: bool = field(default=False, kw_only=True)
-    """Sum replicated FP32 gradient buckets in data-rank order during synchronous reduction."""
-
     @property
     def param_sync_via_bucket_group(self) -> bool:
         """Whether DP parameter synchronization is dispatched through DDP bucket groups.
@@ -389,16 +386,6 @@ class DistributedDataParallelConfig:
         is checked by the training container and at DDP wrapper construction.
         Unresolved defaults are checked without requiring canonicalization first.
         """
-        if self.rank_ordered_grad_reduce and (
-            not self.grad_reduce_in_fp32
-            or self.overlap_grad_reduce
-            or self.use_distributed_optimizer
-            or self.use_megatron_fsdp
-            or self.num_distributed_optimizer_instances != 1
-        ):
-            raise ValueError(
-                "rank-ordered gradient reduction requires synchronous replicated FP32 gradients"
-            )
         for name in (
             "data_parallel_sharding_strategy",
             "expert_data_parallel_sharding_strategy",

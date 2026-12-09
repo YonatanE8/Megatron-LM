@@ -166,12 +166,6 @@ class OptimizerConfig:
     weight_decay: float = 0.01
     """Weight decay coefficient for L2 regularization."""
 
-    conditional_head_groups: Optional[list[str]] = None
-    """Private head names that require separate groups for conditional AdamW updates."""
-
-    pipeline_local_checkpoint: bool = False
-    """Persist mixed-precision optimizer group structure separately for each fixed pipeline stage."""
-
     rmsnorm_weight_decay_mult: Optional[float] = None
     """Multiplier on scheduled global weight decay for RMSNorm gamma parameters.
 
@@ -188,9 +182,6 @@ class OptimizerConfig:
     ``None`` and requires the distributed optimizer. Exact-zero rows are left unchanged because
     they have no direction along which to rescale.
     """
-
-    exclude_bias_norm_from_weight_decay: bool = True
-    """Use the standard Megatron bias and vector-parameter decay exemption."""
 
     apply_wd_to_qk_layernorm: bool = False
     """If true, apply weight decay to qk layernorm as a special case."""

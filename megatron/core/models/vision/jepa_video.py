@@ -12,11 +12,12 @@ from torch import nn
 
 from megatron.core.models.jepa.multiview import Encoding
 from megatron.core.models.jepa.parallel_linear import BatchFirstParallelLinear
+from megatron.core.models.jepa.precision import JepaModule
 from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
     scatter_to_sequence_parallel_region,
 )
-from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
 
 
@@ -185,7 +186,7 @@ class _VideoBlock(nn.Module):
         return x + self.mlp_output(hidden)
 
 
-class JepaVideoEncoder(MegatronModule):
+class JepaVideoEncoder(JepaModule):
     """One independent video prefix with either source profile's mask and rotary positions."""
 
     def __init__(

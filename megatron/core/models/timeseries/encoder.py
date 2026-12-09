@@ -9,7 +9,8 @@ from torch import nn
 from torch.nn import functional as F
 
 from megatron.core.models.jepa.packing import SegmentedTokens, run_block
-from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.models.jepa.precision import JepaModule
+from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.transformer_block import TransformerBlock
 
 
@@ -121,7 +122,7 @@ class TemporalPatchEmbedding(nn.Module):
         return self.norm(values + modality)
 
 
-class TemporalEncoder(MegatronModule):
+class TemporalEncoder(JepaModule):
     """Sequence-first continuous encoder for one independent compact recording window."""
 
     def __init__(

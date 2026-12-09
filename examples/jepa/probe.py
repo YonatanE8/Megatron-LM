@@ -25,14 +25,14 @@ from examples.jepa.video_views import MEAN, STD
 from examples.timeseries.data import TemporalDataset, digest
 from megatron.core.models.jepa.multiview import PublicView, SampleKey, ViewKey, ViewRole
 from megatron.core.models.jepa.objectives import LocalSumAndCount
+from megatron.core.models.jepa.precision import JepaModule
 from megatron.core.models.jepa.terms import MaskedRegression
-from megatron.core.transformer.module import MegatronModule
 from megatron.temporal_data.patches import PatchPolicy
 
 MINUTE = 60_000_000
 
 
-class SharedProbe(MegatronModule):
+class SharedProbe(JepaModule):
     """Linear image/forecast head or an attentive video classification probe."""
 
     def __init__(self, config, encoder, descriptor, *, task, outputs, mode, groups):

@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from examples.jepa.optimizer import RecipeOptimizerFactory
 from examples.jepa.step import ConditionalAdamWHeads, CountedStep
 from examples.jepa.trainer import run_dense
 from megatron.core.models.jepa.objectives import (
@@ -268,11 +269,12 @@ def main():
     sys.argv[1:] = tail
     recipe = ContractRecipe(overflow=options.force_overflow)
 
-    def configure(_args, config):
-        config.optimizer.conditional_head_groups = ["power"]
-
     verify = CompareOverflow if options.force_overflow else CompareUpdates
-    run_dense(recipe, callbacks=[verify(options.audit_output, recipe)], configure=configure)
+    run_dense(
+        recipe,
+        callbacks=[verify(options.audit_output, recipe)],
+        optimizer_factory=RecipeOptimizerFactory(heads=("power",)),
+    )
 
 
 if __name__ == "__main__":

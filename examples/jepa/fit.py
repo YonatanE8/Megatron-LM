@@ -16,18 +16,19 @@ from torch import nn
 
 from examples.jepa.checkpoint import bind_run, load_encoder
 from examples.jepa.config import read_profile
+from examples.jepa.optimizer import RecipeOptimizerFactory
 from examples.jepa.regular import RegularGridDataset, forecast_history
 from examples.jepa.trainer import run_dense
 from examples.jepa.weather_training import WeatherProfile
 from examples.timeseries.data import _fsync_dir, digest, json_bytes
+from megatron.core.models.jepa.precision import JepaModule
 from megatron.core.models.jepa.terms import MaskedRegression
 from megatron.core.rerun_state_machine import RerunDataIterator
-from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import unwrap_model
 from megatron.training.callbacks import Callback
 
 
-class WeatherForecast(MegatronModule):
+class WeatherForecast(JepaModule):
     """Predict one 32-element patch from the sum of context embeddings."""
 
     def __init__(self, config, encoder, *, mode, groups):
@@ -322,7 +323,6 @@ def main():
     sys.argv[1:] = flags
 
     def configure(runtime, config):
-        config.optimizer.exclude_bias_norm_from_weight_decay = False
         descriptor = {
             "format": "jepa_weather_fit" if weather else "jepa_shared_fit",
             "version": 1,
@@ -351,6 +351,7 @@ def main():
         recipe,
         callbacks=(recipe,),
         configure=configure,
+        optimizer_factory=RecipeOptimizerFactory(exempt_bias_and_norm=False),
         next_train_iterator=recipe.next_train_iterator,
         run_eval=recipe.run_eval,
     )

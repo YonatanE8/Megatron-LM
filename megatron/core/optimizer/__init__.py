@@ -130,11 +130,7 @@ def get_standard_config_overrides(config: OptimizerConfig) -> Dict[ParamKey, Par
         )
         param_wd_mult_key = ParamKey(name="*.bias", predicate=param_length_1_match)
 
-    if config.exclude_bias_norm_from_weight_decay:
-        config_overrides[param_wd_mult_key] = ParamGroupOverride(wd_mult=0.0)
-
-    for name in config.conditional_head_groups or ():
-        config_overrides[ParamKey(name=f"*heads.{name}.*")] = ParamGroupOverride(update_clock=name)
+    config_overrides[param_wd_mult_key] = ParamGroupOverride(wd_mult=0.0)
 
     if config.rmsnorm_weight_decay_mult is not None:
         # Norm constructors mark gamma, including TE's fused layer_norm_weight.
