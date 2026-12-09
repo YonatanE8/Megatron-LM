@@ -117,7 +117,7 @@ For the gathered video v1/v2 and pure temporal LeJEPA/LeVJEPA objectives,
 `rank_ordered_dp: true` assigns complete contiguous microbatches to each data
 replica. Video checkpoints also accept the original `rank_ordered_video_dp`
 setting. One replica contributes
-the shared projector derivative. Megatron sums FP32 gradient shards in ascending
+the shared projector derivative. The recipe sums FP32 gradient shards in ascending
 data-rank order and replicates the result. This mode uses synchronous replicated
 gradients and TP, PP and CP sizes of one. Keep the microbatch size fixed when
 comparing replica counts. Multiple local microbatches introduce an additional
@@ -251,3 +251,5 @@ encoder format for v1, v2 and 1.6. Run the bounded comparisons to measure
 its effect on a particular model and crop schedule. For example, set
 `MEGATRON_JEPA_BENCHMARK_CANDIDATE=examples/jepa/configs/levjepa_video_v1_bf16_rotary_candidate.yaml`
 with `MEGATRON_JEPA_PROFILE=levjepa_video_v1` in the `benchmark_only` workflow.
+
+The [data-parallel scaling design](data_parallel_scaling.md) describes the proposed layouts, matched public controls, batch ladder and end-to-end qualification for encoders up to 10B parameters.
