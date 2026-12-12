@@ -60,6 +60,10 @@ def train(a, c=Architecture()):
         precision=a.precision,
         schedule=a.schedule,
     )
+    if a.phase_timings and device.type != "cuda":
+        raise ValueError("phase timings require CUDA events")
+    if a.peak_tflops is not None and (device.type != "cuda" or a.peak_tflops <= 0):
+        raise ValueError("MFU requires CUDA and the positive dense peak for this precision")
     start = 0
     if a.resume:
         state = torch.load(a.resume, map_location=device, weights_only=True)
@@ -85,33 +89,49 @@ def train(a, c=Architecture()):
         if device.type == "cuda":
             torch.cuda.synchronize(device)
 
+    events = []
+
+    def mark(name):
+        if a.phase_timings and i >= a.warmup:
+            event = torch.cuda.Event(enable_timing=True)
+            event.record()
+            events.append((name, event))
+
     for i in range(a.steps):
         if i == a.warmup:
             sync()
             began = time.perf_counter()
+        mark("begin")
         step = start + i
         torch.manual_seed(a.seed + step + 1)
         origins = torch.randint(len(series) - length + 1, (a.batch,), device=device)
         raw = series[origins[:, None] + offsets].transpose(1, 2)
         frames = patch_features(raw, c.patch)
         indices = view_indices(a.batch, a.patches, device, a.keep)
+        mark("window_and_views")
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=dtype == torch.bfloat16):
             z = model(frames, indices, packed=a.packed)
+        mark("encoder_and_projector")
         directions = torch.randn(c.projection, a.directions, device=device)
         loss, msr, reg = loss_fn(z, directions)
+        mark("objective")
         loss.backward()
+        mark("backward")
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         if not torch.isfinite(loss).item():
             raise FloatingPointError("nonfinite training objective")
+        mark("clip_and_finite_checks")
         ramp = max(1, a.schedule // 6)
         lr = 4e-4 * min(0.25 + 0.75 * step / ramp, 1.0, (a.schedule - step) / ramp)
-        for opt in (muon, adam):
+        for name, opt in (("muon", muon), ("adamw", adam)):
             for group in opt.param_groups:
                 group["lr"] = lr
             opt.step()
             opt.zero_grad(set_to_none=True)
+            mark(name)
         with torch.no_grad():
             torch._foreach_lerp_(averaged, online, 0.01)
+        mark("ema")
     sync()
     seconds = time.perf_counter() - began
     measured = a.steps - a.warmup
@@ -143,9 +163,13 @@ def train(a, c=Architecture()):
             gpu=torch.cuda.get_device_name(device),
             peak_allocated=torch.cuda.max_memory_allocated(device),
         )
+    if events:
+        totals = {}
+        for (_, previous), (name, event) in zip(events, events[1:]):
+            if name != "begin":
+                totals[name] = totals.get(name, 0.0) + previous.elapsed_time(event)
+        result["instrumented_phase_ms_per_update"] = {k: v / measured for k, v in totals.items()}
     if a.peak_tflops:
-        if device.type != "cuda" or a.peak_tflops <= 0:
-            raise ValueError("supply the measured device SKU's positive dense peak on CUDA")
         result.update(
             peak_tflops=a.peak_tflops, mfu_pct=100 * result["achieved_tflops"] / a.peak_tflops
         )
@@ -182,6 +206,9 @@ def parser():
     p.add_argument("--compile", action="store_true")
     p.add_argument(
         "--packed", action="store_true", help="combine all seven views in shared projection GEMMs"
+    )
+    p.add_argument(
+        "--phase-timings", action="store_true", help="instrument measured steps with CUDA events"
     )
     p.add_argument("--save", type=Path)
     p.add_argument("--resume", type=Path)
