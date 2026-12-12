@@ -45,7 +45,7 @@ class Attention(nn.Module):
         self.gate = nn.Linear(c.width, c.width, bias=False)
         self.out = nn.Linear(c.width, c.width, bias=False)
 
-    def forward(self, x, rotary=None):
+    def forward(self, x, rotary=None, segments=None):
         batch, length, width = x.shape
         qkv = self.qkv(x)
         gate = self.gate(x)
@@ -56,7 +56,25 @@ class Attention(nn.Module):
                 t * cos + torch.cat((-t.chunk(2, -1)[1], t.chunk(2, -1)[0]), -1) * sin
                 for t in (q, k)
             ]
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=rotary is not None)
+        if segments is None:
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=rotary is not None)
+        else:
+            # GEMMs span every view; attention stays inside each view. Folding
+            # the six equal-length locals into batch avoids a dense block mask.
+            global_len, local_len = segments
+            global_y = F.scaled_dot_product_attention(
+                q[:, :, :global_len], k[:, :, :global_len], v[:, :, :global_len], is_causal=True
+            )
+            locals_qkv = [
+                t[:, :, global_len:]
+                .unflatten(2, (-1, local_len))
+                .transpose(1, 2)
+                .reshape(-1, self.heads, local_len, t.shape[-1])
+                for t in (q, k, v)
+            ]
+            local_y = F.scaled_dot_product_attention(*locals_qkv, is_causal=True)
+            local_y = local_y.unflatten(0, (batch, -1)).transpose(1, 2).flatten(2, 3)
+            y = torch.cat((global_y, local_y), 2)
         return self.out(y.transpose(1, 2).reshape(batch, length, width) * gate.sigmoid())
 
 
@@ -77,10 +95,10 @@ class Block(nn.Module):
         self.gate_up = nn.Linear(c.width, 2 * c.hidden, bias=False)
         self.down = nn.Linear(c.hidden, c.width, bias=False)
 
-    def forward(self, x, rotary):
+    def forward(self, x, rotary, segments=None):
         b, v, t, d = x.shape
         time_x = self.time_norm(x).to(x.dtype).reshape(b * v, t, d)
-        x = x + self.time(time_x, rotary).reshape_as(x)
+        x = x + self.time(time_x, rotary, segments).reshape_as(x)
         if self.variate is not None:
             var_x = self.variate_norm(x).to(x.dtype).transpose(1, 2).reshape(b * t, v, d)
             x = x + self.variate(var_x).reshape(b, t, v, d).transpose(1, 2)
@@ -103,18 +121,26 @@ class Encoder(nn.Module):
         freq[: head // 4] = 10000 ** (-torch.arange(0, head // 2, 2).float() / (head // 2))
         self.register_buffer("frequencies", freq, persistent=False)
 
-    def forward(self, features, positions):
-        """features [view batch, variate, retained patch, 2*patch], positions [view batch, patch]."""
+    def tokens(self, features):
+        """Embed [view batch, variate, retained patch, 2 * patch] and append CLS."""
         x = self.embed_skip(features) + self.embed_out(F.silu(self.embed_hidden(features)))
         b, v, t, d = x.shape
         # Placing CLS last makes its all-token visibility and the no-patch-to-CLS
         # rule exactly triangular. Its rotary coordinate stays separate from data.
         x = torch.cat((x, self.cls.to(x.dtype).expand(b, v, 1, d)), dim=2)
-        phase = F.pad(positions, (0, 1)).float().unsqueeze(-1) * self.frequencies
+        return x
+
+    def transform(self, x, positions, segments=None):
+        v = x.size(1)
+        phase = positions.float().unsqueeze(-1) * self.frequencies
         phase = torch.cat((phase, phase), -1).repeat_interleave(v, dim=0).unsqueeze(1)
         rotary = (phase.cos().to(x.dtype), phase.sin().to(x.dtype))
         for block in self.blocks:
-            x = block(x, rotary)
+            x = block(x, rotary, segments)
+        return x
+
+    def forward(self, features, positions):
+        x = self.transform(self.tokens(features), F.pad(positions, (0, 1)))
         return self.norm(x[:, :, -1]).mean(1)
 
 
@@ -129,20 +155,31 @@ class TrainingModel(nn.Module):
             nn.Linear(c.projector_hidden, c.projection),
         )
 
-    def forward(self, features, indices):
+    def forward(self, features, indices, packed=False):
         # All seven views use independent ordered draws from the same interval.
         # The six locals use subintervals of that interval and are batched together.
-        results = []
+        results, positions = [], []
         for idx in indices:
             b, views, t = idx.shape
             batch = torch.arange(b, device=idx.device)[:, None, None]
-            selected = features.transpose(1, 2)[batch, idx].permute(0, 1, 3, 2, 4)
-            results.append(
-                self.encoder(selected.flatten(0, 1), idx.reshape(b * views, t)).reshape(
-                    b, views, -1
+            selected = features.transpose(1, 2)[batch, idx].permute(0, 1, 3, 2, 4).flatten(0, 1)
+            if packed:
+                tokens = self.encoder.tokens(selected).unflatten(0, (b, views))
+                results.append(tokens.transpose(1, 2).flatten(2, 3))
+                positions.append(F.pad(idx, (0, 1)).flatten(1))
+            else:
+                results.append(
+                    self.encoder(selected, idx.reshape(b * views, t)).reshape(b, views, -1)
                 )
+        if packed:
+            g, local = (idx.size(-1) + 1 for idx in indices)
+            hidden = self.encoder.transform(
+                torch.cat(results, 2), torch.cat(positions, 1), (g, local)
             )
-        readouts = torch.cat(results, dim=1)
+            cls = torch.cat((hidden[:, :, g - 1 : g], hidden[:, :, g + local - 1 :: local]), 2)
+            readouts = self.encoder.norm(cls).mean(1)
+        else:
+            readouts = torch.cat(results, dim=1)
         return self.projector(readouts.flatten(0, 1)).unflatten(0, readouts.shape[:2]).float()
 
 

@@ -10,7 +10,7 @@ The default global interval covers 1,024 patches. Each of six locals covers half
 
 Muon updates two-dimensional linear weights, including continuous patch projections and both projector matrices. The learned CLS, biases and normalization affine parameters use AdamW. Muon uses Nesterov momentum 0.95, five Newton–Schulz iterations and matrix-specific RMS scaling. AdamW uses betas (0.9, 0.95). Weight decay is 0.04 for rank two or higher. Gradient clipping uses a global norm of 1.0. Both optimizers share a warmup–stable–decay schedule. The bounded default uses one sixth of the schedule for warmup and one sixth for cooldown. The evaluation encoder receives an FP32 EMA update with decay 0.99 after each optimizer update.
 
-The six local views share a batched encoder call. The encoder uses PyTorch SDPA, fused QKV and fused gate/up MLP projections. The hybrid update batches equal-shaped Muon matrices, keeps each matrix's normalization independent, uses fused AdamW on CUDA and updates EMA with a multi-tensor operation. The single-device trainer accumulates gradients into local parameters in one backward pass. PyTorch compilation is optional.
+The six local views share a batched encoder call. The encoder uses PyTorch SDPA, fused QKV and fused gate/up MLP projections. The hybrid update batches equal-shaped Muon matrices, keeps each matrix's normalization independent, uses fused AdamW on CUDA and updates EMA with a multi-tensor operation. The single-device trainer accumulates gradients into local parameters in one backward pass. With `--packed`, all seven views share the per-layer projection and MLP matrix products, while two causal attention calls preserve the global and local view boundaries. PyTorch compilation is optional.
 
 ## Train from real time series
 

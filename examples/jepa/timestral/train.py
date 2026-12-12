@@ -96,7 +96,7 @@ def train(a, c=Architecture()):
         frames = patch_features(raw, c.patch)
         indices = view_indices(a.batch, a.patches, device, a.keep)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=dtype == torch.bfloat16):
-            z = model(frames, indices)
+            z = model(frames, indices, packed=a.packed)
         directions = torch.randn(c.projection, a.directions, device=device)
         loss, msr, reg = loss_fn(z, directions)
         loss.backward()
@@ -123,6 +123,7 @@ def train(a, c=Architecture()):
         torch=str(torch.__version__),
         model_parameters=sum(p.numel() for p in model.parameters()),
         compiled=a.compile,
+        packed=a.packed,
         steps=a.steps,
         step=start + a.steps,
         warmup=a.warmup,
@@ -179,6 +180,9 @@ def parser():
     p.add_argument("--directions", type=int, default=1024)
     p.add_argument("--seed", type=int, default=17)
     p.add_argument("--compile", action="store_true")
+    p.add_argument(
+        "--packed", action="store_true", help="combine all seven views in shared projection GEMMs"
+    )
     p.add_argument("--save", type=Path)
     p.add_argument("--resume", type=Path)
     p.add_argument("--peak-tflops", type=float)

@@ -103,3 +103,22 @@ def test_training_resume(tmp_path, precision):
     for scope in ("model", "ema"):
         for name, value in torch.load(checkpoint, weights_only=True)[scope].items():
             assert torch.equal(after[scope][name], value)
+
+
+def test_packed_views_preserve_outputs_and_gradients():
+    from examples.jepa.timestral.model import TrainingModel, view_indices
+
+    torch.manual_seed(24)
+    c = Architecture(
+        width=32, layers=4, heads=4, hidden=64, patch=4, projection=8, projector_hidden=16
+    )
+    model = TrainingModel(c).double().eval()
+    features = torch.randn(3, 2, 16, 8, dtype=torch.float64, requires_grad=True)
+    ids = view_indices(3, 16, "cpu", 0.5)
+    results = [model(features, ids, packed=packed) for packed in (False, True)]
+    torch.testing.assert_close(*results, atol=1e-7, rtol=1e-6)
+    dz = torch.randn_like(results[0])
+    params = [features, *model.parameters()]
+    gradients = [torch.autograd.grad(z, params, dz) for z in results]
+    for a, b in zip(*gradients):
+        torch.testing.assert_close(a, b, atol=1e-7, rtol=1e-6)
