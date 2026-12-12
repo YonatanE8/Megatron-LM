@@ -32,6 +32,8 @@ def train(a, c=Architecture()):
         raise ValueError("require batch >= 2, positive dimensions and keep in (0,1]")
     if a.patches > 1024 or not 0 <= a.warmup < a.steps:
         raise ValueError("at most 1024 patches and at least one measured update are required")
+    if a.short_views and (not a.packed or a.precision != "bf16" or device.type != "cuda"):
+        raise ValueError("short-view kernels require packed CUDA BF16 training")
     torch.set_float32_matmul_precision("highest")
     torch.backends.cudnn.allow_tf32 = False
     torch.manual_seed(a.seed)
@@ -45,7 +47,15 @@ def train(a, c=Architecture()):
         source_hash = hashlib.file_digest(handle, "sha256").hexdigest()
     # The bounded benchmark stages the continuous training series once.
     series = torch.tensor(np.array(data[:, : a.channels], copy=True), device=device)
-    model = TrainingModel(c).to(device)
+    state = (
+        torch.load(a.resume, map_location="cpu", weights_only=True, mmap=True) if a.resume else None
+    )
+    readout = a.readout
+    if readout is None:
+        readout = state["recipe"].get("readout", "legacy") if state is not None else "fp32"
+    if a.short_views and readout == "legacy":
+        raise ValueError("legacy checkpoint arithmetic requires the stock PyTorch attention path")
+    model = TrainingModel(c, readout=readout).to(device)
     ema = copy.deepcopy(model.encoder).requires_grad_(False).eval()
     muon, adam = optimizers(model, 4e-4, dtype)
     identity = dict(
@@ -60,13 +70,14 @@ def train(a, c=Architecture()):
         precision=a.precision,
         schedule=a.schedule,
     )
+    if readout != "legacy":
+        identity["readout"] = readout
     if a.phase_timings and device.type != "cuda":
         raise ValueError("phase timings require CUDA events")
     if a.peak_tflops is not None and (device.type != "cuda" or a.peak_tflops <= 0):
         raise ValueError("MFU requires CUDA and the positive dense peak for this precision")
     start = 0
-    if a.resume:
-        state = torch.load(a.resume, map_location=device, weights_only=True)
+    if state is not None:
         if state["recipe"] != identity:
             raise ValueError("checkpoint recipe differs from requested training settings")
         model.load_state_dict(state["model"])
@@ -110,7 +121,7 @@ def train(a, c=Architecture()):
         indices = view_indices(a.batch, a.patches, device, a.keep)
         mark("window_and_views")
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=dtype == torch.bfloat16):
-            z = model(frames, indices, packed=a.packed)
+            z = model(frames, indices, packed=a.packed, short_views=a.short_views)
         mark("encoder_and_projector")
         directions = torch.randn(c.projection, a.directions, device=device)
         loss, msr, reg = loss_fn(z, directions)
@@ -144,6 +155,7 @@ def train(a, c=Architecture()):
         model_parameters=sum(p.numel() for p in model.parameters()),
         compiled=a.compile,
         packed=a.packed,
+        short_views=a.short_views,
         steps=a.steps,
         step=start + a.steps,
         warmup=a.warmup,
@@ -204,6 +216,14 @@ def parser():
     p.add_argument("--directions", type=int, default=1024)
     p.add_argument("--seed", type=int, default=17)
     p.add_argument("--compile", action="store_true")
+    p.add_argument(
+        "--readout",
+        choices=("fp32", "legacy"),
+        help="default to the FP32 projector for new runs and the saved recipe when resuming",
+    )
+    p.add_argument(
+        "--short-views", action="store_true", help="use fused short-view attention on CUDA BF16"
+    )
     p.add_argument(
         "--packed", action="store_true", help="combine all seven views in shared projection GEMMs"
     )

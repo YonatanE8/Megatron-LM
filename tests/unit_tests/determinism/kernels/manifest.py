@@ -109,6 +109,16 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="timestral_short_view_attention",
+        sources=(
+            "examples/jepa/timestral/temporal_attention.py",
+            "examples/jepa/timestral/variate_attention.py",
+        ),
+        tests=(K + "test_timestral_short_views.py",),
+        kind="triton",
+        notes="Causal time attention with rotary coordinates and noncausal variate attention.",
+    ),
+    KernelEntry(
         name="jepa_latent_target_pooling",
         sources=("megatron/core/models/jepa/loss.py",),
         tests=(K + "test_jepa_kernels.py",),

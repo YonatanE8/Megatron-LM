@@ -96,6 +96,10 @@ class Block(nn.Module):
         self.down = nn.Linear(c.hidden, c.width, bias=False)
 
     def forward(self, x, rotary, segments=None):
+        if x.ndim == 2:
+            from .short_views import run_block
+
+            return run_block(self, x, rotary, segments)
         b, v, t, d = x.shape
         time_x = self.time_norm(x).to(x.dtype).reshape(b * v, t, d)
         x = x + self.time(time_x, rotary, segments).reshape_as(x)
@@ -107,9 +111,10 @@ class Block(nn.Module):
 
 
 class Encoder(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, fp32_residual=False):
         super().__init__()
         self.c = c
+        self.fp32_residual = fp32_residual
         self.embed_hidden = nn.Linear(2 * c.patch, 4 * c.width)
         self.embed_out = nn.Linear(4 * c.width, c.width)
         self.embed_skip = nn.Linear(2 * c.patch, c.width)
@@ -128,7 +133,8 @@ class Encoder(nn.Module):
         # Placing CLS last makes its all-token visibility and the no-patch-to-CLS
         # rule exactly triangular. Its rotary coordinate stays separate from data.
         x = torch.cat((x, self.cls.to(x.dtype).expand(b, v, 1, d)), dim=2)
-        return x
+        # Small BF16 residual additions otherwise accumulate rounding through all 24 layers.
+        return x.float() if self.fp32_residual and x.dtype == torch.bfloat16 else x
 
     def transform(self, x, positions, segments=None):
         v = x.size(1)
@@ -144,18 +150,33 @@ class Encoder(nn.Module):
         return self.norm(x[:, :, -1]).mean(1)
 
 
+class ReadoutProjector(nn.Sequential):
+    def forward(self, readouts):
+        # Keep the small projector and its batch normalization in master-weight precision.
+        with torch.autocast(readouts.device.type, enabled=False):
+            return super().forward(readouts.to(self[0].weight.dtype))
+
+
 class TrainingModel(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, readout="fp32"):
         super().__init__()
-        self.encoder = Encoder(c)
-        self.projector = nn.Sequential(
+        self.encoder = Encoder(c, fp32_residual=readout != "legacy")
+        projector = nn.Sequential if readout == "legacy" else ReadoutProjector
+        self.projector = projector(
             nn.Linear(c.width, c.projector_hidden),
             nn.BatchNorm1d(c.projector_hidden),
             nn.GELU(),
             nn.Linear(c.projector_hidden, c.projection),
         )
 
-    def forward(self, features, indices, packed=False):
+        if readout != "legacy":
+            nn.init.trunc_normal_(self.encoder.cls, std=0.02)
+
+    def forward(self, features, indices, packed=False, short_views=False):
+        if short_views:
+            from .short_views import encode_views
+
+            return encode_views(self, features, indices)
         # All seven views use independent ordered draws from the same interval.
         # The six locals use subintervals of that interval and are batched together.
         results, positions = [], []

@@ -30,7 +30,7 @@ def confirmation_result(runs, peak):
 
 def main():
     args = argparse.ArgumentParser()
-    args.add_argument("--phase", choices=("ladder", "compile", "confirm"), required=True)
+    args.add_argument("--phase", choices=("ladder", "compile", "short", "confirm"), required=True)
     args.add_argument("--precision", choices=("bf16", "fp32"), required=True)
     args.add_argument("--data", type=Path, required=True)
     args.add_argument("--output", type=Path, required=True)
@@ -81,6 +81,8 @@ def main():
             command += ['--packed']
         if 'compile' in mode:
             command += ['--compile']
+        if 'short' in mode:
+            command += ['--short-views']
         env = os.environ.copy()
         env['TORCHINDUCTOR_COMPILE_THREADS'] = '4'
         with out.open('w') as h:
@@ -102,13 +104,18 @@ def main():
     elif a.phase == 'compile':
         for b in [4, 8, 16, 32]:
             run(b, 'packed-compile', 10, 5)
+    elif a.phase == 'short':
+        if a.precision != 'bf16':
+            raise ValueError("the short-view CUDA kernels use BF16")
+        for b in [4, 8, 16, 32, 48, 64, 80]:
+            run(b, 'packed-short-compile', 10, 5)
     else:
         candidates = []
         with a.data.open("rb") as handle:
             digest = hashlib.file_digest(handle, "sha256").hexdigest()
         logs = [
             log
-            for phase in ("ladder", "compile")
+            for phase in ("ladder", "compile", "short")
             for log in root.glob(f"{phase}-{a.precision}-b*.log")
         ]
         for log in logs:
@@ -124,11 +131,15 @@ def main():
                 or d["torch"] != str(torch.__version__)
             ):
                 raise ValueError(f"survey input or runtime differs from confirmation: {log}")
-            candidates.append((d['mfu_pct'], d['batch'], d['packed'], d['compiled']))
+            mode = 'packed' if d['packed'] else 'grouped'
+            if d.get('short_views', False):
+                mode += '-short'
+            if d['compiled']:
+                mode += '-compile'
+            candidates.append((d['mfu_pct'], d['batch'], mode))
         if not candidates:
             raise ValueError("run the ladder in this output directory before confirmation")
-        _, b, pack, compiled = max(candidates)
-        mode = ('packed' if pack else 'grouped') + ('-compile' if compiled else '')
+        _, b, mode = max(candidates)
         runs = [run(b, mode, 35, 5, rep) for rep in range(3)]
         result = confirmation_result(runs, peak)
         result.update(
