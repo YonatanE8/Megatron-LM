@@ -1,0 +1,104 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Bounded one-device survey, then independently repeat the best end-to-end setting."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import torch
+
+
+def main():
+    args = argparse.ArgumentParser()
+    args.add_argument("--phase", choices=("ladder", "compile", "confirm"), required=True)
+    args.add_argument("--precision", choices=("bf16", "fp32"), required=True)
+    args.add_argument("--data", type=Path, required=True)
+    args.add_argument("--output", type=Path, required=True)
+    a = args.parse_args()
+    if torch.cuda.device_count() != 1:
+        raise ValueError("expose exactly one H100 SXM device")
+    props = torch.cuda.get_device_properties(0)
+    name = props.name
+
+    # H100 SXM5 80 GB, dense (unstructured/sparse peaks do not apply).
+    if (
+        "H100" not in name
+        or "HBM3" not in name
+        or "MIG" in name
+        or not 75e9 < props.total_memory < 90e9
+    ):
+        raise ValueError(
+            f"verify dense throughput peaks for {name} before running this SXM benchmark"
+        )
+    peak = 989.5 if a.precision == 'bf16' else 67
+    root = a.output
+    root.mkdir(parents=True, exist_ok=True)
+
+    def run(batch, mode, steps, warmup, rep=0):
+        out = root / f'{a.phase}-{a.precision}-b{batch}-{mode}-r{rep}.log'
+        if out.exists():
+            raise FileExistsError(f"use a new output directory or the next phase: {out}")
+        command = [
+            sys.executable,
+            '-m',
+            'examples.jepa.timestral.train',
+            '--data',
+            str(a.data),
+            '--precision',
+            a.precision,
+            '--batch',
+            str(batch),
+            '--channels',
+            '4',
+            '--steps',
+            str(steps),
+            '--warmup',
+            str(warmup),
+            '--peak-tflops',
+            str(peak),
+        ]
+        if 'pack' in mode:
+            command += ['--packed']
+        if 'compile' in mode:
+            command += ['--compile']
+        env = os.environ.copy()
+        env['TORCHINDUCTOR_COMPILE_THREADS'] = '4'
+        with out.open('w') as h:
+            proc = subprocess.run(command, stdout=h, stderr=h, env=env)
+        if proc.returncode:
+            err = out.read_text()
+            if 'out of memory' in err.lower():
+                print(out.name, 'out of memory', flush=True)
+                return
+            raise RuntimeError(f'{out} failed with {proc.returncode}')
+        data = json.loads(out.read_text().splitlines()[-1])
+        print(out.name, data['mfu_pct'], data['seconds_per_update'], flush=True)
+
+    if a.phase == 'ladder':
+        for b in [4, 8, 16, 32]:
+            run(b, 'packed', 8, 3)
+        run(8, 'grouped', 8, 3)
+    elif a.phase == 'compile':
+        for b in [4, 8, 16, 32]:
+            run(b, 'packed-compile', 10, 5)
+    else:
+        candidates = []
+        for log in root.glob(f'*-{a.precision}-b*.log'):
+            try:
+                d = json.loads(log.read_text().splitlines()[-1])
+            except (ValueError, IndexError):
+                continue
+            candidates.append((d['mfu_pct'], d['batch'], d['packed'], d['compiled']))
+        if not candidates:
+            raise ValueError("run the ladder in this output directory before confirmation")
+        _, b, pack, compiled = max(candidates)
+        mode = ('packed' if pack else 'grouped') + ('-compile' if compiled else '')
+        for rep in range(3):
+            run(b, mode, 35, 5, rep)
+
+
+if __name__ == '__main__':
+    main()
