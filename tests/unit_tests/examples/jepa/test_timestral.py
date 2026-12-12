@@ -55,8 +55,8 @@ def test_grouped_muon_matches_pytorch():
         torch.testing.assert_close(p, q, atol=2e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("precision", ["fp32", "bf16"])
-def test_training_resume(tmp_path, precision):
+@pytest.mark.parametrize("precision,readout", [("fp32", None), ("bf16", None), ("bf16", "legacy")])
+def test_training_resume(tmp_path, precision, readout):
     c = Architecture(
         width=32, layers=4, heads=4, hidden=64, patch=4, projection=8, projector_hidden=16
     )
@@ -91,12 +91,15 @@ def test_training_resume(tmp_path, precision):
             str(checkpoint),
         ]
     )
+    args.readout = readout
     args.steps = 1
     train(args, c)
     args.resume = checkpoint
+    args.readout = None  # recover the policy from the checkpoint, including older recipes
     resumed = train(args, c)
     after = torch.load(checkpoint, weights_only=True)
     args.resume = None
+    args.readout = readout
     args.steps = 2
     direct = train(args, c)
     assert resumed["loss"] == direct["loss"]

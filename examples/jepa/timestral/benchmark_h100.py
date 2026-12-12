@@ -8,9 +8,12 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import torch
+
+from .compare_checkpoints import compare
 
 
 def confirmation_result(runs, peak):
@@ -54,8 +57,9 @@ def main():
     root = a.output
     root.mkdir(parents=True, exist_ok=True)
 
-    def run(batch, mode, steps, warmup, rep=0):
-        out = root / f'{a.phase}-{a.precision}-b{batch}-{mode}-r{rep}.log'
+    def run(batch, mode, steps, warmup, rep=0, save=None):
+        prefix = "accuracy" if save is not None else a.phase
+        out = root / f'{prefix}-{a.precision}-b{batch}-{mode}-r{rep}.log'
         if out.exists():
             raise FileExistsError(f"use a new output directory or the next phase: {out}")
         command = [
@@ -83,6 +87,8 @@ def main():
             command += ['--compile']
         if 'short' in mode:
             command += ['--short-views']
+        if save is not None:
+            command += ["--save", str(save)]
         env = os.environ.copy()
         env['TORCHINDUCTOR_COMPILE_THREADS'] = '4'
         with out.open('w') as h:
@@ -129,6 +135,7 @@ def main():
                 or d["precision"] != a.precision
                 or d["peak_tflops"] != peak
                 or d["torch"] != str(torch.__version__)
+                or d.get("readout", "legacy") != "fp32"
             ):
                 raise ValueError(f"survey input or runtime differs from confirmation: {log}")
             mode = 'packed' if d['packed'] else 'grouped'
@@ -139,7 +146,28 @@ def main():
             candidates.append((d['mfu_pct'], d['batch'], mode))
         if not candidates:
             raise ValueError("run the ladder in this output directory before confirmation")
-        _, b, mode = max(candidates)
+        accuracy = None
+        for _, b, mode in sorted(candidates, reverse=True):
+            if "short" not in mode:
+                accuracy = None
+                break
+            with tempfile.TemporaryDirectory(dir=root) as directory:
+                reference = Path(directory) / "reference.pt"
+                candidate = Path(directory) / "candidate.pt"
+                control_run = run(b, "packed-compile", 8, 4, save=reference)
+                if control_run is None:
+                    accuracy = {"passed": False, "reason": "reference out of memory"}
+                elif run(b, mode, 8, 4, save=candidate) is None:
+                    accuracy = {"passed": False, "reason": "candidate out of memory"}
+                else:
+                    accuracy = compare(reference, candidate)
+            (root / f"accuracy-{a.precision}-b{b}.json").write_text(
+                json.dumps(accuracy, indent=2, allow_nan=False) + "\n"
+            )
+            if accuracy["passed"]:
+                break
+        else:
+            raise RuntimeError("none of the measured settings passed the checkpoint comparison")
         runs = [run(b, mode, 35, 5, rep) for rep in range(3)]
         result = confirmation_result(runs, peak)
         result.update(
@@ -150,6 +178,7 @@ def main():
             gpu=name,
             dense_peak_tflops=peak,
             timed_updates=90,
+            accuracy=accuracy,
         )
         receipt = json.dumps(result, indent=2, allow_nan=False)
         (root / f"confirmation-{a.precision}.json").write_text(receipt + "\n")
