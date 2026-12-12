@@ -55,3 +55,14 @@ python -m examples.jepa.timestral.benchmark_h100 --phase confirm --precision fp1
 The survey measures batches 128 and 144. Confirmation first checks the candidate's entire eight-update model and EMA against stock attention at the same batch, using activation recomputation so the reference fits. The direct training flags are `--precision fp16 --packed --short-views --compile --hopper-fp16`. Use the same flags for a restart.
 
 Four changes reduce memory traffic in this workload. The loader indexes rolling count, mean and sum of squared deviations once, then combines only the patches inside each sampled window to obtain its causal normalization. Each timed update draws fresh views and normalizes their actual values. The program reports one-time statistics staging separately. The four-channel CUDA attention kernel packs query, key, value and gate for each feature together so a warp can read them in aligned 16-byte loads. The final layer projects every key and value and computes query and gate only for the CLS readouts. The encoder fuses residual addition with RMS normalization and uses the QuACK SwiGLU matrix-multiplication epilogues in both directions. Stored weights retain their original names and shapes. [QuACK v0.6.3](https://github.com/Dao-AILab/quack/tree/v0.6.3)
+
+### Single-H100 qualification
+
+On one H100 SXM 80 GB, the table gives total useful work divided by total elapsed time over three fresh processes. Each process used five warmup and 30 timed optimizer updates. Both runs used the same public UCI training series, four channels per window, and seven views per window. Each sampled window covered 32,768 observations per channel. The arithmetic-specific dense peaks were 989.5 TFLOP/s for FP16 and 67 TFLOP/s for FP32. [Measured source revision](https://github.com/YonatanE8/Megatron-LM/commit/32fed4147f861f7c1caa2a926c71ce3751d1bff9)
+
+| Precision and execution | Windows per update | Seconds per update | Windows/s | Useful TFLOP/s | MFU |
+|---|---:|---:|---:|---:|---:|
+| FP16, fused four-channel encoder | 144 | 0.352 | 409.6 | 402.0 | 40.63% |
+| Strict FP32, compiled stock attention | 32 | 0.915 | 35.0 | 34.3 | 51.20% |
+
+The three FP16 timing windows measured 40.65%, 40.62% and 40.62% MFU with zero overflow retries. The FP32 windows measured 51.31%, 51.18% and 51.12%. After eight matched FP16 updates, all 208 floating model tensors and 200 floating EMA tensors passed. The largest relative L2 deviations were 0.03854% for the model and 0.00276% for EMA. A fresh FP16 process restored at update three and reproduced the uninterrupted update-eight checkpoint byte-for-byte for every tensor, including the two optimizers and loss-scaling state.

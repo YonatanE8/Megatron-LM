@@ -118,7 +118,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "examples/jepa/timestral/hopper.py",
         ),
         tests=(K + "test_timestral_short_views.py",),
-        kind="dispatch",
+        kind="cuda-ext",
         notes="Four-variate gated CUDA attention, final CLS adjoints, residual RMSNorm and SwiGLU on Hopper.",
     ),
     KernelEntry(
