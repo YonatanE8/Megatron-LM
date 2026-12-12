@@ -2,13 +2,30 @@
 """Bounded one-device survey, then independently repeat the best end-to-end setting."""
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 import torch
+
+
+def confirmation_result(runs, peak):
+    """Use the total useful work and total wall time of the three fresh processes."""
+    if len(runs) != 3 or any(r is None or r["timed_updates"] != 30 for r in runs):
+        raise RuntimeError("confirmation needs three completed 30-update timing windows")
+    seconds = sum(r["seconds"] for r in runs)
+    operations = sum(r["timed_updates"] * r["useful_flops_per_update"] for r in runs)
+    mfu = 100 * operations / (seconds * peak * 1e12)
+    return {
+        "mfu_pct": mfu,
+        "passed": math.isfinite(mfu) and mfu > 30.0,
+        "total_seconds": seconds,
+        "per_repeat_mfu_pct": [r["mfu_pct"] for r in runs],
+    }
 
 
 def main():
@@ -76,6 +93,7 @@ def main():
             raise RuntimeError(f'{out} failed with {proc.returncode}')
         data = json.loads(out.read_text().splitlines()[-1])
         print(out.name, data['mfu_pct'], data['seconds_per_update'], flush=True)
+        return data
 
     if a.phase == 'ladder':
         for b in [4, 8, 16, 32]:
@@ -86,18 +104,47 @@ def main():
             run(b, 'packed-compile', 10, 5)
     else:
         candidates = []
-        for log in root.glob(f'*-{a.precision}-b*.log'):
+        with a.data.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        logs = [
+            log
+            for phase in ("ladder", "compile")
+            for log in root.glob(f"{phase}-{a.precision}-b*.log")
+        ]
+        for log in logs:
             try:
                 d = json.loads(log.read_text().splitlines()[-1])
             except (ValueError, IndexError):
                 continue
+            if (
+                d["data_sha256"] != digest
+                or d["gpu"] != name
+                or d["precision"] != a.precision
+                or d["peak_tflops"] != peak
+                or d["torch"] != str(torch.__version__)
+            ):
+                raise ValueError(f"survey input or runtime differs from confirmation: {log}")
             candidates.append((d['mfu_pct'], d['batch'], d['packed'], d['compiled']))
         if not candidates:
             raise ValueError("run the ladder in this output directory before confirmation")
         _, b, pack, compiled = max(candidates)
         mode = ('packed' if pack else 'grouped') + ('-compile' if compiled else '')
-        for rep in range(3):
-            run(b, mode, 35, 5, rep)
+        runs = [run(b, mode, 35, 5, rep) for rep in range(3)]
+        result = confirmation_result(runs, peak)
+        result.update(
+            precision=a.precision,
+            batch=b,
+            mode=mode,
+            data_sha256=digest,
+            gpu=name,
+            dense_peak_tflops=peak,
+            timed_updates=90,
+        )
+        receipt = json.dumps(result, indent=2, allow_nan=False)
+        (root / f"confirmation-{a.precision}.json").write_text(receipt + "\n")
+        print(receipt, flush=True)
+        if not result["passed"]:
+            raise SystemExit("measured MFU did not exceed 30%")
 
 
 if __name__ == '__main__':
