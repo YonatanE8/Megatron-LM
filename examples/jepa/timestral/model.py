@@ -57,7 +57,27 @@ class Attention(nn.Module):
                 for t in (q, k)
             ]
         if segments is None:
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=rotary is not None)
+            # Flash backward rounds the sequence dimension up to a tile. Its scratch
+            # indices can overflow int32 even though the four-variate input itself fits.
+            padded_length = 128 * ((length + 127) // 128)
+            padded_dim = 32 * ((q.size(-1) + 31) // 32)
+            max_batch = max(1, (2**31 - 1) // (self.heads * padded_length * padded_dim))
+            if (
+                rotary is None
+                and q.is_cuda
+                and q.dtype in (torch.float16, torch.bfloat16)
+                and batch > max_batch
+            ):
+                y = torch.cat(
+                    [
+                        F.scaled_dot_product_attention(qi, ki, vi)
+                        for qi, ki, vi in zip(
+                            q.split(max_batch), k.split(max_batch), v.split(max_batch)
+                        )
+                    ]
+                )
+            else:
+                y = F.scaled_dot_product_attention(q, k, v, is_causal=rotary is not None)
         else:
             # GEMMs span every view; attention stays inside each view. Folding
             # the six equal-length locals into batch avoids a dense block mask.
