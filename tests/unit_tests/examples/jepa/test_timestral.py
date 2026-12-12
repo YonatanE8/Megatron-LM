@@ -1,0 +1,105 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+import numpy as np
+import pytest
+import torch
+
+from examples.jepa.timestral.model import Architecture, objective, patch_features
+from examples.jepa.timestral.optim import MatrixMuon
+from examples.jepa.timestral.train import parser, train
+
+
+def test_scaling_missing_and_causal():
+    x = torch.tensor([[[float("nan"), 2.0, 3.0, 4.0, 7.0, 8.0, 9.0, 10.0]]])
+    y = patch_features(x, 4)
+    for i in range(2):
+        observed = x.flatten()[: 4 * (i + 1)]
+        observed = observed[observed.isfinite()]
+        raw = x.flatten()[4 * i : 4 * (i + 1)]
+        expected = ((raw - observed.mean()) / observed.std()).asinh().nan_to_num()
+        torch.testing.assert_close(y[0, 0, i, :4], expected)
+        assert torch.equal(y[0, 0, i, 4:].bool(), raw.isnan())
+
+
+def test_objective_and_gradients():
+    torch.manual_seed(7)
+    z = torch.randn(5, 7, 8, requires_grad=True)
+    dirs = torch.randn(8, 9)
+    total, agreement, reg = objective(z, dirs)
+    grid = torch.linspace(-3, 3, 33)
+    target = (-grid.square() / 2).exp()
+    parts = []
+    for view in z.unbind(1):
+        projected = view @ (dirs / dirs.norm(dim=0))
+        empirical = torch.exp(1j * projected.unsqueeze(-1) * grid).mean(0)
+        parts.append(5 * torch.trapezoid((empirical - target).abs().square() * target, grid).mean())
+    expected = torch.stack(parts).mean()
+    torch.testing.assert_close(reg, expected)
+    torch.testing.assert_close(total, agreement + 0.06 * expected)
+    for grad in torch.autograd.grad(total, z):
+        assert grad.abs().sum(dim=(0, 2)).min() > 0
+
+
+def test_grouped_muon_matches_pytorch():
+    torch.manual_seed(4)
+    params = [torch.nn.Parameter(torch.randn(s)) for s in [(8, 16), (8, 16), (16, 8)]]
+    copies = [torch.nn.Parameter(p.detach().clone()) for p in params]
+    grouped = MatrixMuon(params, 4e-4, torch.bfloat16)
+    reference = torch.optim.Muon(copies, lr=4e-4, weight_decay=0.04, adjust_lr_fn="match_rms_adamw")
+    for _ in range(3):
+        for p, q in zip(params, copies):
+            p.grad = torch.randn_like(p)
+            q.grad = p.grad.clone()
+        grouped.step()
+        reference.step()
+    for p, q in zip(params, copies):
+        torch.testing.assert_close(p, q, atol=2e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("precision", ["fp32", "bf16"])
+def test_training_resume(tmp_path, precision):
+    c = Architecture(
+        width=32, layers=4, heads=4, hidden=64, patch=4, projection=8, projector_hidden=16
+    )
+    path = tmp_path / "series.npy"
+    data = np.random.default_rng(42).normal(size=(400, 3)).astype("float32")
+    data[::9, 1] = np.nan
+    np.save(path, data)
+    checkpoint = tmp_path / "checkpoint.pt"
+    args = parser().parse_args(
+        [
+            "--data",
+            str(path),
+            "--device",
+            "cpu",
+            "--precision",
+            precision,
+            "--batch",
+            "3",
+            "--channels",
+            "2",
+            "--patches",
+            "12",
+            "--keep",
+            ".5",
+            "--directions",
+            "12",
+            "--warmup",
+            "0",
+            "--steps",
+            "2",
+            "--save",
+            str(checkpoint),
+        ]
+    )
+    args.steps = 1
+    train(args, c)
+    args.resume = checkpoint
+    resumed = train(args, c)
+    after = torch.load(checkpoint, weights_only=True)
+    args.resume = None
+    args.steps = 2
+    direct = train(args, c)
+    assert resumed["loss"] == direct["loss"]
+    for scope in ("model", "ema"):
+        for name, value in torch.load(checkpoint, weights_only=True)[scope].items():
+            assert torch.equal(after[scope][name], value)
