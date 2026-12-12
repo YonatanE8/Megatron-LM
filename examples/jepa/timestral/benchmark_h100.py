@@ -16,16 +16,19 @@ import torch
 from .compare_checkpoints import compare
 
 
-def confirmation_result(runs, peak):
+def confirmation_result(runs, peak, precision=None):
     """Use the total useful work and total wall time of the three fresh processes."""
     if len(runs) != 3 or any(r is None or r["timed_updates"] != 30 for r in runs):
         raise RuntimeError("confirmation needs three completed 30-update timing windows")
     seconds = sum(r["seconds"] for r in runs)
     operations = sum(r["timed_updates"] * r["useful_flops_per_update"] for r in runs)
     mfu = 100 * operations / (seconds * peak * 1e12)
+    target = {"fp16": 40.0, "fp32": 50.0}.get(precision, 30.0)
+    passed = mfu >= target if precision in ("fp16", "fp32") else mfu > target
     return {
+        "target_mfu_pct": target,
         "mfu_pct": mfu,
-        "passed": math.isfinite(mfu) and mfu > 30.0,
+        "passed": math.isfinite(mfu) and passed,
         "total_seconds": seconds,
         "per_repeat_mfu_pct": [r["mfu_pct"] for r in runs],
     }
@@ -34,7 +37,7 @@ def confirmation_result(runs, peak):
 def main():
     args = argparse.ArgumentParser()
     args.add_argument("--phase", choices=("ladder", "compile", "short", "confirm"), required=True)
-    args.add_argument("--precision", choices=("bf16", "fp32"), required=True)
+    args.add_argument("--precision", choices=("bf16", "fp16", "fp32"), required=True)
     args.add_argument("--data", type=Path, required=True)
     args.add_argument("--output", type=Path, required=True)
     a = args.parse_args()
@@ -53,7 +56,7 @@ def main():
         raise ValueError(
             f"verify dense throughput peaks for {name} before running this SXM benchmark"
         )
-    peak = 989.5 if a.precision == 'bf16' else 67
+    peak = 67.0 if a.precision == 'fp32' else 989.5
     root = a.output
     root.mkdir(parents=True, exist_ok=True)
 
@@ -111,8 +114,8 @@ def main():
         for b in [4, 8, 16, 32]:
             run(b, 'packed-compile', 10, 5)
     elif a.phase == 'short':
-        if a.precision != 'bf16':
-            raise ValueError("the short-view CUDA kernels use BF16")
+        if a.precision == 'fp32':
+            raise ValueError("the short-view CUDA kernels use FP16 or BF16")
         for b in [4, 8, 16, 32, 48, 64, 80]:
             run(b, 'packed-short-compile', 10, 5)
     else:
@@ -169,7 +172,7 @@ def main():
         else:
             raise RuntimeError("none of the measured settings passed the checkpoint comparison")
         runs = [run(b, mode, 35, 5, rep) for rep in range(3)]
-        result = confirmation_result(runs, peak)
+        result = confirmation_result(runs, peak, a.precision)
         result.update(
             precision=a.precision,
             batch=b,
@@ -184,7 +187,7 @@ def main():
         (root / f"confirmation-{a.precision}.json").write_text(receipt + "\n")
         print(receipt, flush=True)
         if not result["passed"]:
-            raise SystemExit("measured MFU did not exceed 30%")
+            raise SystemExit(f"measured MFU missed the {result['target_mfu_pct']:.0f}% target")
 
 
 if __name__ == '__main__':

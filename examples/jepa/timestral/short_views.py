@@ -110,7 +110,7 @@ def encode_views(model, features, indices):
     if (
         rows.device.type != "cuda"
         or not torch.is_autocast_enabled("cuda")
-        or torch.get_autocast_dtype("cuda") != torch.bfloat16
+        or torch.get_autocast_dtype("cuda") not in (torch.float16, torch.bfloat16)
         or head_dim != 64
         or not 1 <= channels <= 8
         or not 1 <= min(global_length, local_length) <= max(global_length, local_length) <= 64
@@ -118,7 +118,7 @@ def encode_views(model, features, indices):
         or indices[1].size(1) != 6
     ):
         raise ValueError(
-            "short-view kernels require CUDA BF16, head dim 64, 1–8 variates, one global and six local views of at most 64 tokens"
+            "short-view kernels require CUDA FP16 or BF16, head dim 64, 1–8 variates, one global and six local views of at most 64 tokens"
         )
     angles = torch.cat(positions).float().unsqueeze(-1) * model.encoder.frequencies
     angles = torch.cat((angles, angles), dim=-1).unsqueeze(1)

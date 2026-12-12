@@ -134,7 +134,7 @@ class Encoder(nn.Module):
         # rule exactly triangular. Its rotary coordinate stays separate from data.
         x = torch.cat((x, self.cls.to(x.dtype).expand(b, v, 1, d)), dim=2)
         # Small BF16 residual additions otherwise accumulate rounding through all 24 layers.
-        return x.float() if self.fp32_residual and x.dtype == torch.bfloat16 else x
+        return x.float() if self.fp32_residual and x.dtype in (torch.bfloat16, torch.float16) else x
 
     def transform(self, x, positions, segments=None):
         v = x.size(1)

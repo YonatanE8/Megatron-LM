@@ -27,13 +27,17 @@ def flops_per_update(c, batch, channels, counts):
 
 def train(a, c=Architecture()):
     device = torch.device(a.device)
-    dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[a.precision]
+    dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[a.precision]
     if min(a.batch, a.patches, a.steps, a.directions) < 1 or a.batch < 2 or not 0 < a.keep <= 1:
         raise ValueError("require batch >= 2, positive dimensions and keep in (0,1]")
     if a.patches > 1024 or not 0 <= a.warmup < a.steps:
         raise ValueError("at most 1024 patches and at least one measured update are required")
-    if a.short_views and (not a.packed or a.precision != "bf16" or device.type != "cuda"):
-        raise ValueError("short-view kernels require packed CUDA BF16 training")
+    if a.short_views and (
+        not a.packed or a.precision not in ("bf16", "fp16") or device.type != "cuda"
+    ):
+        raise ValueError("short-view kernels require packed CUDA BF16 or FP16 training")
+    # At small BF16 batches the fused trajectory exceeds the per-tensor tolerance.
+    short_views = a.short_views and (a.precision != "bf16" or a.batch >= 16)
     torch.set_float32_matmul_precision("highest")
     torch.backends.cudnn.allow_tf32 = False
     torch.manual_seed(a.seed)
@@ -77,6 +81,8 @@ def train(a, c=Architecture()):
     if a.peak_tflops is not None and (device.type != "cuda" or a.peak_tflops <= 0):
         raise ValueError("MFU requires CUDA and the positive dense peak for this precision")
     start = 0
+    scaling = {"scale": 256.0, "growth": 0}
+    overflow_retries = 0
     if state is not None:
         if state["recipe"] != identity:
             raise ValueError("checkpoint recipe differs from requested training settings")
@@ -85,6 +91,8 @@ def train(a, c=Architecture()):
         muon.load_state_dict(state["muon"])
         adam.load_state_dict(state["adam"])
         start = state["step"]
+        if dtype == torch.float16:
+            scaling = state["loss_scaling"]
         del state
     if start + a.steps > a.schedule:
         raise ValueError("requested steps exceed the WSD schedule")
@@ -108,8 +116,10 @@ def train(a, c=Architecture()):
             event.record()
             events.append((name, event))
 
-    for i in range(a.steps):
-        if i == a.warmup:
+    i = 0
+    began = None
+    while i < a.steps:
+        if i == a.warmup and began is None:
             sync()
             began = time.perf_counter()
         mark("begin")
@@ -120,15 +130,43 @@ def train(a, c=Architecture()):
         frames = patch_features(raw, c.patch)
         indices = view_indices(a.batch, a.patches, device, a.keep)
         mark("window_and_views")
-        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=dtype == torch.bfloat16):
-            z = model(frames, indices, packed=a.packed, short_views=a.short_views)
+        if dtype == torch.float16:
+            # A rejected gradient must not advance BatchNorm or either optimizer.
+            buffers = list(model.projector.buffers())
+            previous_buffers = [buffer.clone() for buffer in buffers]
+        with torch.autocast(
+            device.type,
+            dtype=dtype if dtype != torch.float32 else torch.bfloat16,
+            enabled=dtype != torch.float32,
+        ):
+            z = model(frames, indices, packed=a.packed, short_views=short_views)
         mark("encoder_and_projector")
         directions = torch.randn(c.projection, a.directions, device=device)
         loss, msr, reg = loss_fn(z, directions)
         mark("objective")
-        loss.backward()
+        if dtype == torch.float16:
+            (loss * scaling["scale"]).backward()
+        else:
+            loss.backward()
         mark("backward")
-        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+        if dtype == torch.float16:
+            grads = [p.grad for p in model.parameters() if p.grad is not None]
+            norm = torch.nn.utils.get_total_norm(grads, foreach=True) / scaling["scale"]
+            if not torch.isfinite(norm).item():
+                if not torch.isfinite(loss).item() or scaling["scale"] <= 2**-16:
+                    raise FloatingPointError(
+                        "nonfinite FP16 objective or persistent gradient overflow"
+                    )
+                model.zero_grad(set_to_none=True)
+                for buffer, previous in zip(buffers, previous_buffers):
+                    buffer.copy_(previous)
+                scaling = {"scale": scaling["scale"] / 2, "growth": 0}
+                overflow_retries += 1
+                continue
+            # Combine unscaling and global norm clipping in a single multi-tensor pass.
+            torch._foreach_mul_(grads, (1.0 / (norm + 1e-6)).clamp(max=1.0) / scaling["scale"])
+        else:
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         if not torch.isfinite(loss).item():
             raise FloatingPointError("nonfinite training objective")
         mark("clip_and_finite_checks")
@@ -143,6 +181,11 @@ def train(a, c=Architecture()):
         with torch.no_grad():
             torch._foreach_lerp_(averaged, online, 0.01)
         mark("ema")
+        if dtype == torch.float16:
+            scaling["growth"] += 1
+            if scaling["growth"] == 2000:
+                scaling = {"scale": min(65536.0, scaling["scale"] * 2), "growth": 0}
+        i += 1
     sync()
     seconds = time.perf_counter() - began
     measured = a.steps - a.warmup
@@ -155,7 +198,8 @@ def train(a, c=Architecture()):
         model_parameters=sum(p.numel() for p in model.parameters()),
         compiled=a.compile,
         packed=a.packed,
-        short_views=a.short_views,
+        short_views=short_views,
+        short_views_requested=a.short_views,
         steps=a.steps,
         step=start + a.steps,
         warmup=a.warmup,
@@ -175,6 +219,8 @@ def train(a, c=Architecture()):
             gpu=torch.cuda.get_device_name(device),
             peak_allocated=torch.cuda.max_memory_allocated(device),
         )
+    if dtype == torch.float16:
+        result.update(loss_scale=scaling["scale"], overflow_retries=overflow_retries)
     if events:
         totals = {}
         for (_, previous), (name, event) in zip(events, events[1:]):
@@ -194,6 +240,8 @@ def train(a, c=Architecture()):
             muon=muon.state_dict(),
             adam=adam.state_dict(),
         )
+        if dtype == torch.float16:
+            state["loss_scaling"] = scaling
         temp = a.save.with_suffix(".partial")
         torch.save(state, temp)
         temp.replace(a.save)
@@ -205,7 +253,7 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data", type=Path, required=True)
     p.add_argument("--device", default="cuda")
-    p.add_argument("--precision", choices=("bf16", "fp32"), required=True)
+    p.add_argument("--precision", choices=("bf16", "fp16", "fp32"), required=True)
     p.add_argument("--batch", type=int, default=8)
     p.add_argument("--channels", type=int, default=4)
     p.add_argument("--patches", type=int, default=1024)

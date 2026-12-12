@@ -31,10 +31,15 @@ class MatrixMuon(torch.optim.Optimizer):
             m, n = params[0].shape
             # Bound temporary storage without partitioning any individual matrix.
             for i in range(0, len(params), 8):
-                x = torch.stack(updates[i : i + 8]).to(self.compute_dtype)
+                x = torch.stack(updates[i : i + 8])
                 if m > n:
                     x = x.transpose(1, 2)
-                x = x / x.norm(dim=(1, 2), keepdim=True).clamp_min(1e-7)
+                if self.compute_dtype == torch.float16:
+                    # Normalize before casting so tiny unscaled gradients survive FP16.
+                    x = (x / x.norm(dim=(1, 2), keepdim=True).clamp_min(1e-7)).half()
+                else:
+                    x = x.to(self.compute_dtype)
+                    x = x / x.norm(dim=(1, 2), keepdim=True).clamp_min(1e-7)
                 for _ in range(5):
                     gram = torch.bmm(x, x.transpose(1, 2))
                     poly = torch.baddbmm(gram, gram, gram, beta=-4.775, alpha=2.0315)

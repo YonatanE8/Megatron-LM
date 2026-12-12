@@ -55,7 +55,7 @@ def test_grouped_muon_matches_pytorch():
         torch.testing.assert_close(p, q, atol=2e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("precision,readout", [("fp32", None), ("bf16", None), ("bf16", "legacy")])
+@pytest.mark.parametrize("precision,readout", [("fp32", None), ("bf16", None), ("fp16", None), ("bf16", "legacy")])
 def test_training_resume(tmp_path, precision, readout):
     c = Architecture(
         width=32, layers=4, heads=4, hidden=64, patch=4, projection=8, projector_hidden=16

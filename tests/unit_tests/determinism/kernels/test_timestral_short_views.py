@@ -10,7 +10,8 @@ from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exac
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires BF16 CUDA attention")
 @pytest.mark.parametrize("axis", ["time", "variate"])
-def test_short_view_attention(axis):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_short_view_attention(axis, dtype):
     from examples.jepa.timestral.temporal_attention import TemporalAttention
     from examples.jepa.timestral.variate_attention import ShortAttention
 
@@ -20,7 +21,7 @@ def test_short_view_attention(axis):
     rng = torch.Generator(device=device).manual_seed(411)
 
     def sample(*shape):
-        return torch.randn(*shape, device=device, generator=rng, dtype=torch.bfloat16)
+        return torch.randn(*shape, device=device, generator=rng, dtype=dtype)
 
     if axis == "variate":
         packed = sample(37, channels, 3 * heads * dim).requires_grad_()
@@ -37,7 +38,7 @@ def test_short_view_attention(axis):
         # The real QKV tensor is a slice of a four-projection GEMM with a larger row stride.
         packed = sample(total, 4 * heads * dim)[:, : 3 * heads * dim].requires_grad_()
         theta = sample(total, 1, dim // 2).float().repeat(1, 1, 2)
-        cos, sin = theta.cos().bfloat16(), theta.sin().bfloat16()
+        cos, sin = theta.cos().to(dtype), theta.sin().to(dtype)
 
         def fused(x):
             return TemporalAttention.apply(
