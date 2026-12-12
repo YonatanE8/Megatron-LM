@@ -36,7 +36,9 @@ def confirmation_result(runs, peak, precision=None):
 
 def main():
     args = argparse.ArgumentParser()
-    args.add_argument("--phase", choices=("ladder", "compile", "short", "confirm"), required=True)
+    args.add_argument(
+        "--phase", choices=("ladder", "compile", "short", "hopper", "confirm"), required=True
+    )
     args.add_argument("--precision", choices=("bf16", "fp16", "fp32"), required=True)
     args.add_argument("--data", type=Path, required=True)
     args.add_argument("--output", type=Path, required=True)
@@ -90,6 +92,8 @@ def main():
             command += ['--compile']
         if 'recompute' in mode:
             command += ['--reference-recompute']
+        if 'hopper' in mode:
+            command += ['--hopper-fp16']
         if 'short' in mode:
             command += ['--short-views']
         if save is not None:
@@ -115,6 +119,11 @@ def main():
     elif a.phase == 'compile':
         for b in [4, 8, 16, 32]:
             run(b, 'packed-compile', 10, 5)
+    elif a.phase == 'hopper':
+        if a.precision != 'fp16':
+            raise ValueError("Hopper four-variate fusion uses FP16")
+        for b in (128, 144):
+            run(b, 'packed-short-hopper-compile', 12, 5)
     elif a.phase == 'short':
         if a.precision == 'fp32':
             raise ValueError("the short-view CUDA kernels use FP16 or BF16")
@@ -126,7 +135,7 @@ def main():
             digest = hashlib.file_digest(handle, "sha256").hexdigest()
         logs = [
             log
-            for phase in ("ladder", "compile", "short")
+            for phase in ("ladder", "compile", "short", "hopper")
             for log in root.glob(f"{phase}-{a.precision}-b*.log")
         ]
         for log in logs:
@@ -146,6 +155,8 @@ def main():
             mode = 'packed' if d['packed'] else 'grouped'
             if d.get('short_views', False):
                 mode += '-short'
+            if d.get("hopper_fp16", False):
+                mode += "-hopper"
             if d['compiled']:
                 mode += '-compile'
             candidates.append((d['mfu_pct'], d['batch'], mode))
@@ -159,8 +170,12 @@ def main():
             with tempfile.TemporaryDirectory(dir=root) as directory:
                 reference = Path(directory) / "reference.pt"
                 candidate = Path(directory) / "candidate.pt"
-                control_run = run(b, "packed-compile", 8, 4, save=reference)
-                if control_run is None:
+                reference_mode = (
+                    "packed-compile-recompute" if "hopper" in mode else "packed-compile"
+                )
+                control_run = run(b, reference_mode, 8, 4, save=reference)
+                if control_run is None and "recompute" not in reference_mode:
+                    reference_mode = "packed-compile-recompute"
                     control_run = run(b, "packed-compile-recompute", 8, 4, save=reference)
                 if control_run is None:
                     accuracy = {"passed": False, "reason": "reference out of memory"}
@@ -168,6 +183,7 @@ def main():
                     accuracy = {"passed": False, "reason": "candidate out of memory"}
                 else:
                     accuracy = compare(reference, candidate)
+                    accuracy["reference_mode"] = reference_mode
             (root / f"accuracy-{a.precision}-b{b}.json").write_text(
                 json.dumps(accuracy, indent=2, allow_nan=False) + "\n"
             )

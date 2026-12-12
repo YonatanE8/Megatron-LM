@@ -36,6 +36,15 @@ def train(a, c=Architecture()):
         not a.packed or a.precision not in ("bf16", "fp16") or device.type != "cuda"
     ):
         raise ValueError("short-view kernels require packed CUDA BF16 or FP16 training")
+    if a.hopper_fp16 and (
+        a.precision != "fp16"
+        or not (a.short_views and a.compile)
+        or a.channels != 4
+        or torch.cuda.get_device_capability(device) != (9, 0)
+    ):
+        raise ValueError(
+            "--hopper-fp16 requires compiled packed short views on Hopper and four FP16 input channels"
+        )
     # At small BF16 batches the fused trajectory exceeds the per-tensor tolerance.
     short_views = a.short_views and (a.precision != "bf16" or a.batch >= 16)
     torch.set_float32_matmul_precision("highest")
@@ -84,6 +93,8 @@ def train(a, c=Architecture()):
     scaling = {"scale": 256.0, "growth": 0}
     overflow_retries = 0
     if state is not None:
+        if state.get("hopper_fp16", False) != a.hopper_fp16:
+            raise ValueError("resume using the checkpoint's Hopper execution setting")
         if state["recipe"] != identity:
             raise ValueError("checkpoint recipe differs from requested training settings")
         model.load_state_dict(state["model"])
@@ -119,6 +130,17 @@ def train(a, c=Architecture()):
             event.record()
             events.append((name, event))
 
+    staging_seconds = None
+    if a.hopper_fp16:
+        from .retained_data import retained_patch_features, rolling_patch_statistics
+        from .short_views import encode_views
+
+        sync()
+        stage_start = time.perf_counter()
+        statistics = rolling_patch_statistics(series, c.patch)
+        sample_views = torch.compile(retained_patch_features, dynamic=False)
+        sync()
+        staging_seconds = time.perf_counter() - stage_start
     i = 0
     began = None
     while i < a.steps:
@@ -129,9 +151,12 @@ def train(a, c=Architecture()):
         step = start + i
         torch.manual_seed(a.seed + step + 1)
         origins = torch.randint(len(series) - length + 1, (a.batch,), device=device)
-        raw = series[origins[:, None] + offsets].transpose(1, 2)
-        frames = patch_features(raw, c.patch)
         indices = view_indices(a.batch, a.patches, device, a.keep)
+        if a.hopper_fp16:
+            selected = sample_views(series, statistics, origins, indices, c.patch, a.patches)
+        else:
+            raw = series[origins[:, None] + offsets].transpose(1, 2)
+            frames = patch_features(raw, c.patch)
         mark("window_and_views")
         if dtype == torch.float16:
             # A rejected gradient must not advance BatchNorm or either optimizer.
@@ -142,7 +167,10 @@ def train(a, c=Architecture()):
             dtype=dtype if dtype != torch.float32 else torch.bfloat16,
             enabled=dtype != torch.float32,
         ):
-            z = model(frames, indices, packed=a.packed, short_views=short_views)
+            if a.hopper_fp16:
+                z = encode_views(model, None, indices, selected_views=selected)
+            else:
+                z = model(frames, indices, packed=a.packed, short_views=short_views)
         mark("encoder_and_projector")
         directions = torch.randn(c.projection, a.directions, device=device)
         loss, msr, reg = loss_fn(z, directions)
@@ -200,6 +228,8 @@ def train(a, c=Architecture()):
         torch=str(torch.__version__),
         model_parameters=sum(p.numel() for p in model.parameters()),
         compiled=a.compile,
+        hopper_fp16=a.hopper_fp16,
+        patch_statistics_staging_seconds=staging_seconds,
         packed=a.packed,
         short_views=short_views,
         short_views_requested=a.short_views,
@@ -244,6 +274,8 @@ def train(a, c=Architecture()):
             muon=muon.state_dict(),
             adam=adam.state_dict(),
         )
+        if a.hopper_fp16:
+            state["hopper_fp16"] = True
         if dtype == torch.float16:
             state["loss_scaling"] = scaling
         temp = a.save.with_suffix(".partial")
@@ -268,6 +300,9 @@ def parser():
     p.add_argument("--directions", type=int, default=1024)
     p.add_argument("--seed", type=int, default=17)
     p.add_argument("--compile", action="store_true")
+    p.add_argument(
+        "--hopper-fp16", action="store_true", help="use the fused four-variate Hopper training path"
+    )
     p.add_argument(
         "--reference-recompute",
         action="store_true",

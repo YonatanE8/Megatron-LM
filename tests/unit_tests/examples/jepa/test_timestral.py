@@ -198,3 +198,31 @@ def test_fp16_overflow_retries_without_advancing_state(tmp_path, monkeypatch):
     for scope in ("model", "ema"):
         for name, value in direct[scope].items():
             assert torch.equal(value, reference[scope][name]), name
+
+
+@pytest.mark.parametrize("offset", [0.0, 1.0e7])
+def test_retained_patch_statistics_match_causal_windows(offset):
+    from examples.jepa.timestral.model import view_indices
+    from examples.jepa.timestral.retained_data import (
+        retained_patch_features,
+        rolling_patch_statistics,
+    )
+
+    torch.manual_seed(42)
+    series = torch.randn(10000, 4) + offset
+    series[14::23, 2] = float("nan")
+    series[:64, 1] = float("nan")
+    series[:, 3] = float("nan")
+    origins = torch.tensor([0, 7, 21, 8143, 8192, 9488])
+    patch, patches = 8, 64
+    indices = view_indices(len(origins), patches, "cpu", 0.25)
+    sampled = series[origins[:, None] + torch.arange(patch * patches)].transpose(1, 2)
+    full = patch_features(sampled, patch)
+    retained = retained_patch_features(
+        series, rolling_patch_statistics(series, patch), origins, indices, patch, patches
+    )
+    for index, actual in zip(indices, retained):
+        expected = full.transpose(1, 2)[torch.arange(len(origins))[:, None, None], index].permute(
+            0, 1, 3, 2, 4
+        )
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)

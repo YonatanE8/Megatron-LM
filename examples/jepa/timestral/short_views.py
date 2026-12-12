@@ -95,14 +95,24 @@ def run_block(block, rows, rotary, layout):
     return rows + block.down(gate * F.silu(up))
 
 
-def encode_views(model, features, indices):
-    batch, channels = features.shape[:2]
+def encode_views(model, features, indices, *, selected_views=None):
+    hopper = selected_views is not None
+    if hopper:
+        batch, _, channels = selected_views[0].shape[:3]
+    else:
+        batch, channels = features.shape[:2]
     global_length, local_length = (index.size(-1) + 1 for index in indices)
     tokens, positions = [], []
-    for index in indices:
-        batch_index = torch.arange(batch, device=features.device)[:, None, None]
-        selected = features.transpose(1, 2)[batch_index, index].permute(0, 1, 3, 2, 4).flatten(0, 1)
-        tokens.append(model.encoder.tokens(selected).reshape(-1, model.encoder.c.width))
+    for slot, index in enumerate(indices):
+        if hopper:
+            selected = selected_views[slot].flatten(0, 1)
+        else:
+            batch_index = torch.arange(batch, device=features.device)[:, None, None]
+            selected = (
+                features.transpose(1, 2)[batch_index, index].permute(0, 1, 3, 2, 4).flatten(0, 1)
+            )
+        embedded = model.encoder.tokens(selected).reshape(-1, model.encoder.c.width)
+        tokens.append(embedded.to(torch.float16) if hopper else embedded)
         coords = F.pad(index, (0, 1)).reshape(-1, index.size(-1) + 1)
         positions.append(coords.repeat_interleave(channels, dim=0).flatten())
     rows = torch.cat(tokens)
@@ -123,9 +133,16 @@ def encode_views(model, features, indices):
     angles = torch.cat(positions).float().unsqueeze(-1) * model.encoder.frequencies
     angles = torch.cat((angles, angles), dim=-1).unsqueeze(1)
     rotary = angles.cos().to(rows.dtype), angles.sin().to(rows.dtype)
+    previous = None
     for i, block in enumerate(model.encoder.blocks):
         final = i + 1 == len(model.encoder.blocks)
-        rows = block(rows, rotary, (batch, channels, global_length, local_length, final))
+        layout = (batch, channels, global_length, local_length, final)
+        if hopper:
+            rows, previous = block(rows, rotary, layout, hopper=True, previous=previous)
+        else:
+            rows = block(rows, rotary, layout)
+    if hopper:
+        rows = rows + previous
     pooled = model.encoder.norm(rows.reshape(-1, channels, rows.size(-1))).mean(1)
     readouts = torch.cat((pooled[:batch].unsqueeze(1), pooled[batch:].reshape(batch, 6, -1)), dim=1)
     return model.projector(readouts.flatten(0, 1)).reshape(batch, 7, -1).float()

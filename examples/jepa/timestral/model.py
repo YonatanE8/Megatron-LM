@@ -115,7 +115,11 @@ class Block(nn.Module):
         self.gate_up = nn.Linear(c.width, 2 * c.hidden, bias=False)
         self.down = nn.Linear(c.hidden, c.width, bias=False)
 
-    def forward(self, x, rotary, segments=None):
+    def forward(self, x, rotary, segments=None, *, hopper=False, previous=None):
+        if hopper:
+            from .hopper import run_hopper_block
+
+            return run_hopper_block(self, x, previous, rotary, segments)
         if x.ndim == 2:
             from .short_views import run_block
 

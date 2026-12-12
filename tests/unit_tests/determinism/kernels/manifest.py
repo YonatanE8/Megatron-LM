@@ -109,6 +109,19 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="timestral_hopper_fp16",
+        sources=(
+            "examples/jepa/timestral/four_variate.cu",
+            "examples/jepa/timestral/four_variate.py",
+            "examples/jepa/timestral/hopper_cls.py",
+            "examples/jepa/timestral/hopper_norm.py",
+            "examples/jepa/timestral/hopper.py",
+        ),
+        tests=(K + "test_timestral_short_views.py",),
+        kind="dispatch",
+        notes="Four-variate gated CUDA attention, final CLS adjoints, residual RMSNorm and SwiGLU on Hopper.",
+    ),
+    KernelEntry(
         name="timestral_short_view_attention",
         sources=(
             "examples/jepa/timestral/temporal_attention.py",
