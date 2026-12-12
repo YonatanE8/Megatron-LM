@@ -55,7 +55,9 @@ def test_grouped_muon_matches_pytorch():
         torch.testing.assert_close(p, q, atol=2e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("precision,readout", [("fp32", None), ("bf16", None), ("fp16", None), ("bf16", "legacy")])
+@pytest.mark.parametrize(
+    "precision,readout", [("fp32", None), ("bf16", None), ("fp16", None), ("bf16", "legacy")]
+)
 def test_training_resume(tmp_path, precision, readout):
     c = Architecture(
         width=32, layers=4, heads=4, hidden=64, patch=4, projection=8, projector_hidden=16
@@ -125,3 +127,74 @@ def test_packed_views_preserve_outputs_and_gradients():
     gradients = [torch.autograd.grad(z, params, dz) for z in results]
     for a, b in zip(*gradients):
         torch.testing.assert_close(a, b, atol=1e-7, rtol=1e-6)
+
+
+def test_fp16_overflow_retries_without_advancing_state(tmp_path, monkeypatch):
+    from examples.jepa.timestral.model import TrainingModel
+
+    c = Architecture(
+        width=32, layers=4, heads=4, hidden=64, patch=4, projection=8, projector_hidden=16
+    )
+    path = tmp_path / "series.npy"
+    np.save(path, np.random.default_rng(5).normal(size=(256, 2)).astype("float32"))
+    opts = parser().parse_args(
+        [
+            "--precision",
+            "fp16",
+            "--data",
+            str(path),
+            "--device",
+            "cpu",
+            "--batch",
+            "3",
+            "--channels",
+            "2",
+            "--patches",
+            "12",
+            "--steps",
+            "1",
+            "--warmup",
+            "0",
+            "--save",
+            str(tmp_path / "result.pt"),
+        ]
+    )
+    batches = []
+    init = TrainingModel.__init__
+
+    def inject_overflow(model, *args, **kwargs):
+        init(model, *args, **kwargs)
+
+        def record_batch(module, inputs):
+            frames, indices = inputs
+            batches.append((frames.clone(), *(index.clone() for index in indices)))
+
+        model.register_forward_pre_hook(record_batch)
+
+        def overflow_once(grad):
+            hook.remove()
+            return torch.full_like(grad, float("inf"))
+
+        hook = model.encoder.cls.register_hook(overflow_once)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TrainingModel, "__init__", inject_overflow)
+        trial = train(opts, c)
+    saved = torch.load(opts.save, weights_only=True)
+    assert trial["overflow_retries"] == 1 and trial["loss_scale"] == 128
+    assert saved["step"] == 1 and saved["loss_scaling"]["growth"] == 1
+    assert saved["model"]["projector.1.num_batches_tracked"].item() == 1
+    assert all(v["step"].item() == 1 for v in saved["adam"]["state"].values())
+    assert len(batches) == 2
+    assert all(torch.equal(left, right) for left, right in zip(*batches))
+    train(opts, c)
+    direct = torch.load(opts.save, weights_only=True)
+    assert torch.equal(
+        saved["model"]["projector.1.running_mean"], direct["model"]["projector.1.running_mean"]
+    )
+    opts.reference_recompute = True
+    train(opts, c)
+    reference = torch.load(opts.save, weights_only=True)
+    for scope in ("model", "ema"):
+        for name, value in direct[scope].items():
+            assert torch.equal(value, reference[scope][name]), name

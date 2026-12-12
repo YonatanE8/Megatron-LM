@@ -115,6 +115,7 @@ class Encoder(nn.Module):
         super().__init__()
         self.c = c
         self.fp32_residual = fp32_residual
+        self.recompute_blocks = False
         self.embed_hidden = nn.Linear(2 * c.patch, 4 * c.width)
         self.embed_out = nn.Linear(4 * c.width, c.width)
         self.embed_skip = nn.Linear(2 * c.patch, c.width)
@@ -142,7 +143,14 @@ class Encoder(nn.Module):
         phase = torch.cat((phase, phase), -1).repeat_interleave(v, dim=0).unsqueeze(1)
         rotary = (phase.cos().to(x.dtype), phase.sin().to(x.dtype))
         for block in self.blocks:
-            x = block(x, rotary, segments)
+            if self.recompute_blocks:
+                from torch.utils.checkpoint import checkpoint
+
+                x = checkpoint(
+                    block, x, rotary, segments, use_reentrant=False, preserve_rng_state=False
+                )
+            else:
+                x = block(x, rotary, segments)
         return x
 
     def forward(self, features, positions):

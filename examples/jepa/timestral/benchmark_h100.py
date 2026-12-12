@@ -88,6 +88,8 @@ def main():
             command += ['--packed']
         if 'compile' in mode:
             command += ['--compile']
+        if 'recompute' in mode:
+            command += ['--reference-recompute']
         if 'short' in mode:
             command += ['--short-views']
         if save is not None:
@@ -158,6 +160,8 @@ def main():
                 reference = Path(directory) / "reference.pt"
                 candidate = Path(directory) / "candidate.pt"
                 control_run = run(b, "packed-compile", 8, 4, save=reference)
+                if control_run is None:
+                    control_run = run(b, "packed-compile-recompute", 8, 4, save=reference)
                 if control_run is None:
                     accuracy = {"passed": False, "reason": "reference out of memory"}
                 elif run(b, mode, 8, 4, save=candidate) is None:

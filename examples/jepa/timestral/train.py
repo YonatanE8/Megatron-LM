@@ -97,6 +97,9 @@ def train(a, c=Architecture()):
     if start + a.steps > a.schedule:
         raise ValueError("requested steps exceed the WSD schedule")
     encoder = model.encoder
+    encoder.recompute_blocks = a.reference_recompute
+    if a.reference_recompute and a.short_views:
+        raise ValueError("reference recomputation requires the stock attention implementation")
     if a.compile:
         for block in encoder.blocks:
             block.compile(dynamic=False)
@@ -200,6 +203,7 @@ def train(a, c=Architecture()):
         packed=a.packed,
         short_views=short_views,
         short_views_requested=a.short_views,
+        reference_recompute=a.reference_recompute,
         steps=a.steps,
         step=start + a.steps,
         warmup=a.warmup,
@@ -265,12 +269,19 @@ def parser():
     p.add_argument("--seed", type=int, default=17)
     p.add_argument("--compile", action="store_true")
     p.add_argument(
+        "--reference-recompute",
+        action="store_true",
+        help="recompute stock encoder blocks during backward to fit a matched reference batch",
+    )
+    p.add_argument(
         "--readout",
         choices=("fp32", "legacy"),
         help="default to the FP32 projector for new runs and the saved recipe when resuming",
     )
     p.add_argument(
-        "--short-views", action="store_true", help="use fused short-view attention on CUDA BF16"
+        "--short-views",
+        action="store_true",
+        help="use fused short-view attention on CUDA BF16 or FP16",
     )
     p.add_argument(
         "--packed", action="store_true", help="combine all seven views in shared projection GEMMs"
