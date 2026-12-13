@@ -112,7 +112,7 @@ def encode_views(model, features, indices, *, selected_views=None):
                 features.transpose(1, 2)[batch_index, index].permute(0, 1, 3, 2, 4).flatten(0, 1)
             )
         embedded = model.encoder.tokens(selected).reshape(-1, model.encoder.c.width)
-        tokens.append(embedded.to(torch.float16) if hopper else embedded)
+        tokens.append(embedded.to({"native": torch.bfloat16, "half":torch.float16, "full":torch.float32}[__import__("os").environ.get("RESIDUAL", "native")]) if hopper else embedded)
         coords = F.pad(index, (0, 1)).reshape(-1, index.size(-1) + 1)
         positions.append(coords.repeat_interleave(channels, dim=0).flatten())
     rows = torch.cat(tokens)

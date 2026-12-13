@@ -2,6 +2,7 @@
 """Group independent Muon matrices by shape for batched Newton–Schulz updates."""
 
 import math
+import os
 from collections import defaultdict
 
 import torch
@@ -40,10 +41,13 @@ class MatrixMuon(torch.optim.Optimizer):
                 else:
                     x = x.to(self.compute_dtype)
                     x = x / x.norm(dim=(1, 2), keepdim=True).clamp_min(1e-7)
-                for _ in range(5):
-                    gram = torch.bmm(x, x.transpose(1, 2))
-                    poly = torch.baddbmm(gram, gram, gram, beta=-4.775, alpha=2.0315)
-                    x = torch.baddbmm(x, poly, x, beta=3.4445)
+                if os.environ.get("GRAM","0")=="1" and max(m,n)>=2*min(m,n):
+                    x=gram_iteration(x)
+                else:
+                    for _ in range(5):
+                        gram = torch.bmm(x, x.transpose(1, 2))
+                        poly = torch.baddbmm(gram, gram, gram, beta=-4.775, alpha=2.0315)
+                        x = torch.baddbmm(x, poly, x, beta=3.4445)
                 if m > n:
                     x = x.transpose(1, 2)
                 chunk = params[i : i + 8]
@@ -65,3 +69,21 @@ def optimizers(model, lr, dtype):
         fused=matrices[0].is_cuda,
     )
     return MatrixMuon(matrices, lr, dtype), adam
+
+def gram_iteration(x):
+    # Five Newton-Schulz iterations; refresh X and its Gram after two iterations.
+    # Gram reassociation only changes the rounding of intermediate products.
+    r=x@x.mT
+    ident=torch.eye(x.shape[-2],device=x.device,dtype=x.dtype).expand_as(r)
+    q=None
+    for i in range(5):
+        if i==2:
+            x=q@x
+            r=x@x.mT
+            q=None
+        z=torch.baddbmm(r,r,r,alpha=2.0315,beta=-4.775)
+        q=z+3.4445*ident if q is None else torch.baddbmm(q,z,q,beta=3.4445)
+        if i not in (1,4):
+            rz=torch.baddbmm(r,r,z,beta=3.4445)
+            r=torch.baddbmm(rz,z,rz,beta=3.4445)
+    return q@x

@@ -74,7 +74,7 @@ class ResidualRMS(torch.autograd.Function):
     def forward(ctx, x, update, w):
         n, d = x.shape
         row = torch.empty_like(x)
-        y = torch.empty_like(x)
+        y = torch.empty_like(x, dtype=torch.get_autocast_dtype("cuda"))
         r = torch.empty((n,), device=x.device, dtype=torch.float32)
         _addnorm[(triton.cdiv(n, 8),)](
             x, update, w, row, y, r, n, d, triton.next_power_of_2(d), 8, num_warps=4

@@ -1,12 +1,18 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """FP16 Hopper execution for a complete four-channel, seven-view Timestral update."""
 
+import os
+from .bfloat_attention import FlashTime
 import torch
+from quack.gemm_config import GemmConfig
+fast_bwd=GemmConfig(tile_m=64,tile_n=192,pingpong=False,cluster_m=1,cluster_n=1,is_dynamic_persistent=False,device_capacity=9)
 from quack.gemm_interface import gemm_dgated, gemm_gated
 
 from .four_variate import FourVariateAttention
 from .hopper_cls import FinalCLSAttention
-from .hopper_norm import ResidualRMS
+from .bulk_rms import DenseSplit, InitialPatches
+from .cls_carry import normalize as split_normalize
+from .saved_norm import ResidualRMS as SavedNorm
 from .short_views import _read_cls
 from .temporal_attention import TemporalAttention
 
@@ -16,7 +22,7 @@ class _Projection(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, rows, weight):
-        x, w = rows.half(), weight.half()
+        x, w = rows.to(torch.get_autocast_dtype('cuda')), weight.to(torch.get_autocast_dtype('cuda'))
         ctx.save_for_backward(x, w)
         return torch.mm(x, w.T)
 
@@ -33,7 +39,7 @@ class _Projection(torch.autograd.Function):
 class _GatedMLP(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, gate_up, down):
-        x, gate_up, down = x.half(), gate_up.half(), down.half()
+        x, gate_up, down = x.to(torch.get_autocast_dtype('cuda')), gate_up.to(torch.get_autocast_dtype('cuda')), down.to(torch.get_autocast_dtype('cuda'))
         preactivation, hidden = gemm_gated(
             x, gate_up.T, activation="swiglu", store_preact=True, tuned=False
         )
@@ -46,7 +52,7 @@ class _GatedMLP(torch.autograd.Function):
         grad = grad.contiguous()
         # The backward epilogue produces both the activation gradient and the hidden
         # values required by the down-projection weight gradient.
-        dpre, hidden = gemm_dgated(grad, down, preactivation, activation="swiglu", tuned=False)
+        dpre, hidden = gemm_dgated(grad, down, preactivation, activation="swiglu", tuned=False,config=fast_bwd)
         return torch.mm(dpre, gate_up), torch.mm(dpre.T, x), torch.mm(grad.T, hidden)
 
 
@@ -71,31 +77,41 @@ def _time_output(attention, normalized, rotary, layout):
             kv, qg, *rotary, batch, channels, global_length, local_length, heads
         )
     else:
-        packed = _Projection.apply(normalized, _gated_attention_weight(attention))
-        attended = TemporalAttention.apply(
-            packed, *rotary, batch, channels, global_length, local_length, heads, True
-        )
+        width=attention.gate.in_features
+        w=torch.cat((attention.qkv.weight,attention.gate.weight)).reshape(4,heads,64,width).transpose(0,1).reshape(4*width,width)
+        packed=_Projection.apply(normalized,w)
+        attended=FlashTime.apply(packed,*rotary,batch,channels,global_length,local_length,heads,os.environ.get("SAVE_RAW","0")=="1")
     return _Projection.apply(attended, attention.out.weight)
 
+
+def normalize(rows,update,weight,layout):
+    if isinstance(rows,tuple):
+        b,c,g,l,_=layout
+        x,xc,y=DenseSplit.apply(*rows,update,weight,b*c,g,l)
+        return (x,xc),y
+    if os.environ["PURE_CARRY"]=="split" or layout[-1]:
+        return split_normalize(rows,update,weight,layout)
+    return SavedNorm.apply(rows,update,weight)
 
 def run_hopper_block(block, rows, previous, rotary, layout):
     batch, channels, global_length, local_length, final = layout
     if previous is None:
         normalized = block.time_norm(rows)
+        if os.environ['PURE_CARRY']=='split':rows=(InitialPatches.apply(rows,batch*channels,global_length,local_length),_read_cls(rows,batch,channels,global_length,local_length).contiguous())
     else:
-        rows, normalized = ResidualRMS.apply(rows, previous, block.time_norm.weight)
+        rows, normalized = normalize(rows, previous, block.time_norm.weight, layout)
     update = _time_output(block.time, normalized, rotary, layout)
     if final:
-        rows = _read_cls(rows, batch, channels, global_length, local_length)
+        rows = rows[1] if isinstance(rows,tuple) else _read_cls(rows,batch,channels,global_length,local_length)
     if block.variate is not None:
-        rows, normalized = ResidualRMS.apply(rows, update, block.variate_norm.weight)
+        rows, normalized = normalize(rows, update, block.variate_norm.weight, layout)
         packed = _Projection.apply(normalized, _gated_attention_weight(block.variate))
         attended = FourVariateAttention.apply(
             packed, batch, global_length, local_length, block.variate.heads, final
         )
         update = _Projection.apply(attended, block.variate.out.weight)
 
-    rows, normalized = ResidualRMS.apply(rows, update, block.mlp_norm.weight)
+    rows, normalized = normalize(rows, update, block.mlp_norm.weight, layout)
     if final:
         gate, up = _Projection.apply(normalized, block.gate_up.weight).chunk(2, dim=-1)
         update = _Projection.apply(gate * torch.nn.functional.silu(up), block.down.weight)

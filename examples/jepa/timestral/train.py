@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import time
+import os
 from dataclasses import asdict
 from pathlib import Path
 
@@ -37,7 +38,7 @@ def train(a, c=Architecture()):
     ):
         raise ValueError("short-view kernels require packed CUDA BF16 or FP16 training")
     if a.hopper_fp16 and (
-        a.precision != "fp16"
+        a.precision not in ("fp16","bf16")
         or not (a.short_views and a.compile)
         or a.channels != 4
         or torch.cuda.get_device_capability(device) != (9, 0)
@@ -49,6 +50,7 @@ def train(a, c=Architecture()):
     short_views = a.short_views and (a.precision != "bf16" or a.batch >= 16)
     torch.set_float32_matmul_precision("highest")
     torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False
     torch.manual_seed(a.seed)
     data = np.load(a.data, mmap_mode="r", allow_pickle=False)
     if data.ndim != 2 or data.dtype != np.float32 or not 1 <= a.channels <= data.shape[1]:
@@ -157,6 +159,9 @@ def train(a, c=Architecture()):
         else:
             raw = series[origins[:, None] + offsets].transpose(1, 2)
             frames = patch_features(raw, c.patch)
+        if os.environ.get("PURE_CARRY")=="saved" and os.environ.get("SAVED_NORM")=="ratio":
+            scales=[p for name,p in model.encoder.named_parameters() if name.endswith("norm.weight")]
+            if torch.cat(scales).abs().amin().item()<1e-4:raise ArithmeticError("unsafe inverse normalization scale")
         mark("window_and_views")
         if dtype == torch.float16:
             # A rejected gradient must not advance BatchNorm or either optimizer.
@@ -178,7 +183,10 @@ def train(a, c=Architecture()):
         if dtype == torch.float16:
             (loss * scaling["scale"]).backward()
         else:
-            loss.backward()
+            factor=float(os.environ.get("BF16_SCALE","1"))
+            (loss*factor).backward()
+            if factor!=1.:
+                torch._foreach_mul_([p.grad for p in model.parameters() if p.grad is not None],1./factor)
         mark("backward")
         if dtype == torch.float16:
             grads = [p.grad for p in model.parameters() if p.grad is not None]
