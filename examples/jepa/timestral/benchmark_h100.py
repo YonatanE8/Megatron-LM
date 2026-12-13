@@ -23,8 +23,8 @@ def confirmation_result(runs, peak, precision=None):
     seconds = sum(r["seconds"] for r in runs)
     operations = sum(r["timed_updates"] * r["useful_flops_per_update"] for r in runs)
     mfu = 100 * operations / (seconds * peak * 1e12)
-    target = {"fp16": 40.0, "fp32": 50.0}.get(precision, 30.0)
-    passed = mfu >= target if precision in ("fp16", "fp32") else mfu > target
+    target = {"fp16": 40.0, "fp32": 50.0, "bf16": 50.0}.get(precision, 30.0)
+    passed = mfu >= target if precision in ("fp16", "fp32", "bf16") else mfu > target
     return {
         "target_mfu_pct": target,
         "mfu_pct": mfu,
@@ -32,6 +32,19 @@ def confirmation_result(runs, peak, precision=None):
         "total_seconds": seconds,
         "per_repeat_mfu_pct": [r["mfu_pct"] for r in runs],
     }
+
+
+def measurement(path):
+    """Find the trainer receipt even when a CUDA library emits a shutdown message."""
+    for line in reversed(path.read_text().splitlines()):
+        if line.startswith("{"):
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and "mfu_pct" in record and "timed_updates" in record:
+                return record
+    raise ValueError(f"missing training measurement in {path}")
 
 
 def main():
@@ -42,7 +55,14 @@ def main():
     args.add_argument("--precision", choices=("bf16", "fp16", "fp32"), required=True)
     args.add_argument("--data", type=Path, required=True)
     args.add_argument("--output", type=Path, required=True)
+    residual = args.add_mutually_exclusive_group()
+    residual.add_argument("--bf16-patch-residual", action="store_true")
+    residual.add_argument("--bf16-fp16-residual", action="store_true")
     a = args.parse_args()
+    if (a.bf16_fp16_residual or a.bf16_patch_residual) and (
+        a.precision != "bf16" or a.phase not in {"hopper", "confirm"}
+    ):
+        raise ValueError("the residual precision survey uses the BF16 hopper and confirm phases")
     if torch.cuda.device_count() != 1:
         raise ValueError("expose exactly one H100 SXM device")
     props = torch.cuda.get_device_properties(0)
@@ -59,12 +79,14 @@ def main():
             f"verify dense throughput peaks for {name} before running this SXM benchmark"
         )
     peak = 67.0 if a.precision == 'fp32' else 989.5
-    root = a.output
+    root = a.output / "bf16-fp16-residual" if a.bf16_fp16_residual else a.output
+    if a.bf16_patch_residual:
+        root = a.output / "bf16-patch-residual"
     root.mkdir(parents=True, exist_ok=True)
 
-    def run(batch, mode, steps, warmup, rep=0, save=None):
-        prefix = "accuracy" if save is not None else a.phase
-        out = root / f'{prefix}-{a.precision}-b{batch}-{mode}-r{rep}.log'
+    def run(batch, mode, steps, warmup, rep=0, save=None, resume=None, label=None):
+        prefix = label or ("accuracy" if save is not None else a.phase)
+        out = root / f"{prefix}-{a.precision}-b{batch}-{mode}-r{rep}.log"
         if out.exists():
             raise FileExistsError(f"use a new output directory or the next phase: {out}")
         command = [
@@ -93,11 +115,17 @@ def main():
         if 'recompute' in mode:
             command += ['--reference-recompute']
         if 'hopper' in mode:
-            command += ['--hopper-fp16']
+            command += ['--fused-bf16' if a.precision == 'bf16' else '--hopper-fp16']
+        if 'fp16res' in mode:
+            command += ['--bf16-fp16-residual']
+        if "patchres" in mode:
+            command += ["--bf16-patch-residual"]
         if 'short' in mode:
             command += ['--short-views']
         if save is not None:
             command += ["--save", str(save)]
+        if resume is not None:
+            command += ["--resume", str(resume)]
         env = os.environ.copy()
         env['TORCHINDUCTOR_COMPILE_THREADS'] = '4'
         with out.open('w') as h:
@@ -107,8 +135,8 @@ def main():
             if 'out of memory' in err.lower():
                 print(out.name, 'out of memory', flush=True)
                 return
-            raise RuntimeError(f'{out} failed with {proc.returncode}')
-        data = json.loads(out.read_text().splitlines()[-1])
+            raise RuntimeError(f"{out} failed with {proc.returncode}")
+        data = measurement(out)
         print(out.name, data['mfu_pct'], data['seconds_per_update'], flush=True)
         return data
 
@@ -120,10 +148,18 @@ def main():
         for b in [4, 8, 16, 32]:
             run(b, 'packed-compile', 10, 5)
     elif a.phase == 'hopper':
-        if a.precision != 'fp16':
-            raise ValueError("Hopper four-variate fusion uses FP16")
-        for b in (128, 144):
-            run(b, 'packed-short-hopper-compile', 12, 5)
+        if a.precision not in ('fp16', 'bf16'):
+            raise ValueError('four-variate fusion requires FP16 or BF16')
+        batches = (80, 104, 112, 128) if a.precision == 'bf16' else (128, 144)
+        mode = 'packed-short-hopper-compile'
+        if a.bf16_fp16_residual:
+            batches = (136, 144, 152)
+            mode = 'packed-short-hopper-fp16res-compile'
+        if a.bf16_patch_residual:
+            batches = (128, 144, 152, 160)
+            mode = "packed-short-hopper-patchres-compile"
+        for b in batches:
+            run(b, mode, 12, 5)
     elif a.phase == 'short':
         if a.precision == 'fp32':
             raise ValueError("the short-view CUDA kernels use FP16 or BF16")
@@ -140,7 +176,7 @@ def main():
         ]
         for log in logs:
             try:
-                d = json.loads(log.read_text().splitlines()[-1])
+                d = measurement(log)
             except (ValueError, IndexError):
                 continue
             if (
@@ -155,46 +191,79 @@ def main():
             mode = 'packed' if d['packed'] else 'grouped'
             if d.get('short_views', False):
                 mode += '-short'
-            if d.get("hopper_fp16", False):
+            if d.get("hopper_fp16", False) or d.get("fused_bf16", False):
                 mode += "-hopper"
+            if d.get("bf16_fp16_residual", False) != a.bf16_fp16_residual:
+                raise ValueError(f"survey residual precision differs from confirmation: {log}")
+            if d.get("bf16_patch_residual", False) != a.bf16_patch_residual:
+                raise ValueError(f"survey patch precision differs from confirmation: {log}")
+            if a.bf16_fp16_residual:
+                mode += "-fp16res"
+            if a.bf16_patch_residual:
+                mode += "-patchres"
             if d['compiled']:
                 mode += '-compile'
             candidates.append((d['mfu_pct'], d['batch'], mode))
         if not candidates:
             raise ValueError("run the ladder in this output directory before confirmation")
-        accuracy = None
-        for _, b, mode in sorted(candidates, reverse=True):
-            if "short" not in mode:
-                accuracy = None
-                break
-            with tempfile.TemporaryDirectory(dir=root) as directory:
-                reference = Path(directory) / "reference.pt"
-                candidate = Path(directory) / "candidate.pt"
-                reference_mode = (
-                    "packed-compile-recompute" if "hopper" in mode else "packed-compile"
+        for trial, (_, b, mode) in enumerate(sorted(set(candidates), reverse=True)):
+            accuracy = None
+            if "short" in mode or (a.precision == "bf16" and "compile" in mode):
+                with tempfile.TemporaryDirectory(dir=root) as directory:
+                    reference = Path(directory) / "reference.pt"
+                    candidate = Path(directory) / "candidate.pt"
+                    # In BF16, the compiled stock backward can diverge from eager at
+                    # some batch sizes. Use eager arithmetic as the independent oracle.
+                    reference_mode = "packed" if a.precision == "bf16" else "packed-compile"
+                    if "hopper" in mode:
+                        reference_mode += "-recompute"
+                    control_run = run(b, reference_mode, 8, 4, rep=trial, save=reference)
+                    if control_run is None and "recompute" not in reference_mode:
+                        reference_mode += "-recompute"
+                        control_run = run(b, reference_mode, 8, 4, rep=trial, save=reference)
+                    if control_run is None:
+                        accuracy = {"passed": False, "reason": "reference out of memory"}
+                    elif run(b, mode, 8, 4, rep=trial, save=candidate) is None:
+                        accuracy = {"passed": False, "reason": "candidate out of memory"}
+                    else:
+                        accuracy = compare(reference, candidate)
+                        accuracy["reference_mode"] = reference_mode
+                (root / f"accuracy-{a.precision}-b{b}-{mode}.json").write_text(
+                    json.dumps(accuracy, indent=2, allow_nan=False) + "\n"
                 )
-                control_run = run(b, reference_mode, 8, 4, save=reference)
-                if control_run is None and "recompute" not in reference_mode:
-                    reference_mode = "packed-compile-recompute"
-                    control_run = run(b, "packed-compile-recompute", 8, 4, save=reference)
-                if control_run is None:
-                    accuracy = {"passed": False, "reason": "reference out of memory"}
-                elif run(b, mode, 8, 4, save=candidate) is None:
-                    accuracy = {"passed": False, "reason": "candidate out of memory"}
+                if not accuracy["passed"]:
+                    continue
+            with tempfile.TemporaryDirectory(dir=root) as directory:
+                full = Path(directory) / "eight.pt"
+                partial = Path(directory) / "three.pt"
+                resumed = Path(directory) / "resumed.pt"
+                restart = {"passed": False, "reason": "restart out of memory"}
+                for label, steps, warmup, source, target in (
+                    ("restart-eight", 8, 4, None, full),
+                    ("restart-three", 3, 0, None, partial),
+                    ("restart-resumed", 5, 0, partial, resumed),
+                ):
+                    receipt = run(
+                        b, mode, steps, warmup, rep=trial, save=target, resume=source, label=label
+                    )
+                    if receipt is None:
+                        restart["phase"] = label
+                        break
                 else:
-                    accuracy = compare(reference, candidate)
-                    accuracy["reference_mode"] = reference_mode
-            (root / f"accuracy-{a.precision}-b{b}.json").write_text(
-                json.dumps(accuracy, indent=2, allow_nan=False) + "\n"
+                    restart = compare(full, resumed, exact=True)
+            (root / f"restart-{a.precision}-b{b}-{mode}.json").write_text(
+                json.dumps(restart, indent=2, allow_nan=False) + "\n"
             )
-            if accuracy["passed"]:
+            if restart["passed"]:
                 break
         else:
-            raise RuntimeError("none of the measured settings passed the checkpoint comparison")
+            raise RuntimeError("no surveyed configuration passed accuracy and fresh-process restart")
         runs = [run(b, mode, 35, 5, rep) for rep in range(3)]
         result = confirmation_result(runs, peak, a.precision)
         result.update(
             precision=a.precision,
+            bf16_fp16_residual=a.bf16_fp16_residual,
+            bf16_patch_residual=a.bf16_patch_residual,
             batch=b,
             mode=mode,
             data_sha256=digest,
@@ -202,6 +271,7 @@ def main():
             dense_peak_tflops=peak,
             timed_updates=90,
             accuracy=accuracy,
+            restart=restart,
         )
         receipt = json.dumps(result, indent=2, allow_nan=False)
         (root / f"confirmation-{a.precision}.json").write_text(receipt + "\n")

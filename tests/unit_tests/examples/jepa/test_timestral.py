@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 import torch
 
+from examples.jepa.timestral.compare_checkpoints import compare
 from examples.jepa.timestral.model import Architecture, objective, patch_features
 from examples.jepa.timestral.optim import MatrixMuon
 from examples.jepa.timestral.train import parser, train
@@ -99,15 +100,14 @@ def test_training_resume(tmp_path, precision, readout):
     args.resume = checkpoint
     args.readout = None  # recover the policy from the checkpoint, including older recipes
     resumed = train(args, c)
-    after = torch.load(checkpoint, weights_only=True)
+    resumed_checkpoint = tmp_path / "resumed.pt"
+    checkpoint.rename(resumed_checkpoint)
     args.resume = None
     args.readout = readout
     args.steps = 2
     direct = train(args, c)
     assert resumed["loss"] == direct["loss"]
-    for scope in ("model", "ema"):
-        for name, value in torch.load(checkpoint, weights_only=True)[scope].items():
-            assert torch.equal(after[scope][name], value)
+    assert compare(checkpoint, resumed_checkpoint, exact=True)["passed"]
 
 
 def test_packed_views_preserve_outputs_and_gradients():
@@ -226,3 +226,135 @@ def test_retained_patch_statistics_match_causal_windows(offset):
             0, 1, 3, 2, 4
         )
         torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+
+
+def _compare_window_parallel_gradients(rank, rendezvous):
+    import copy
+
+    import torch.distributed as dist
+
+    from examples.jepa.timestral.model import TrainingModel, view_indices
+    from examples.jepa.timestral.parallel import GradientReducer
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        torch.manual_seed(24)
+        config = Architecture(
+            width=32, layers=4, heads=4, hidden=64, patch=4, projection=8, projector_hidden=16
+        )
+        reference = TrainingModel(config).double()
+        distributed = copy.deepcopy(reference)
+        distributed.window_group = dist.group.WORLD
+        features = torch.randn(4, 2, 16, 8, dtype=torch.float64)
+        views = view_indices(4, 16, "cpu", 0.5)
+        directions = torch.randn(8, 13)
+        expected = reference(features, views, packed=True)
+        owned = slice(2 * rank, 2 * (rank + 1))
+        actual = distributed(features[owned], tuple(view[owned] for view in views), packed=True)
+        torch.testing.assert_close(expected, actual)
+        objective(expected, directions)[0].backward()
+        objective(actual, directions)[0].backward()
+        GradientReducer(distributed.parameters(), dist.group.WORLD, bucket_bytes=32768).average()
+        for (name, left), right in zip(reference.named_parameters(), distributed.parameters()):
+            torch.testing.assert_close(left.grad, right.grad, atol=1e-8, rtol=1e-6, msg=name)
+        for left, right in zip(reference.projector.buffers(), distributed.projector.buffers()):
+            torch.testing.assert_close(left, right)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_window_parallel_backward_matches_global_objective(tmp_path):
+    torch.multiprocessing.spawn(
+        _compare_window_parallel_gradients, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2
+    )
+
+
+def test_benchmark_reads_measurement_before_driver_shutdown_message(tmp_path):
+    from examples.jepa.timestral.benchmark_h100 import measurement
+
+    log = tmp_path / "run.log"
+    log.write_text('{"timed_updates": 30, "mfu_pct": 40.0}\nCUDA allocator shutdown message\n')
+    assert measurement(log) == {"timed_updates": 30, "mfu_pct": 40.0}
+
+
+def test_confirmation_tries_next_batch_when_checkpoint_continuation_exhausts_memory(
+    tmp_path, monkeypatch
+):
+    import hashlib
+    import json
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from examples.jepa.timestral import benchmark_h100 as benchmark
+
+    data = tmp_path / "power.npy"
+    data.write_bytes(b"test series")
+    name = "NVIDIA H100 80GB HBM3"
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(name=name, total_memory=80e9)
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark",
+            "--precision",
+            "fp32",
+            "--phase",
+            "confirm",
+            "--data",
+            str(data),
+            "--output",
+            str(tmp_path),
+        ],
+    )
+    for batch in (32, 64):
+        result = dict(
+            precision="fp32",
+            gpu=name,
+            torch=str(torch.__version__),
+            batch=batch,
+            data_sha256=hashlib.sha256(data.read_bytes()).hexdigest(),
+            peak_tflops=67.0,
+            readout="fp32",
+            mfu_pct=batch,
+            timed_updates=5,
+            compiled=False,
+            packed=True,
+        )
+        (tmp_path / f"ladder-fp32-b{batch}-packed-r0.log").write_text(json.dumps(result))
+
+    def run(command, stdout, **kwargs):
+        batch = int(command[command.index("--batch") + 1])
+        if batch == 64 and "--resume" in command:
+            stdout.write("CUDA out of memory")
+            return SimpleNamespace(returncode=1)
+        if "--save" in command:
+            Path(command[command.index("--save") + 1]).touch()
+        stdout.write(
+            json.dumps(
+                dict(
+                    mfu_pct=60.0,
+                    timed_updates=30,
+                    seconds=30.0,
+                    seconds_per_update=1.0,
+                    useful_flops_per_update=40.2e12,
+                )
+            )
+        )
+        return SimpleNamespace(returncode=0)
+
+    def compare(left, right, exact):
+        assert left.is_file() and right.is_file() and exact
+        return {"exact": True, "passed": True}
+
+    monkeypatch.setattr(benchmark.subprocess, "run", run)
+    monkeypatch.setattr(benchmark, "compare", compare)
+    benchmark.main()
+    rejected = json.loads((tmp_path / "restart-fp32-b64-packed.json").read_text())
+    assert not rejected["passed"] and rejected["phase"] == "restart-resumed"
+    accepted = json.loads((tmp_path / "confirmation-fp32.json").read_text())
+    assert accepted["batch"] == 32 and accepted["passed"] and accepted["restart"]["exact"]

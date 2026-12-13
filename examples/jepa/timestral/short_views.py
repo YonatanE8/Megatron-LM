@@ -4,6 +4,7 @@
 import torch
 from torch.nn import functional as F
 
+from .parallel import project_views
 from .temporal_attention import TemporalAttention
 from .variate_attention import ShortAttention
 
@@ -112,7 +113,11 @@ def encode_views(model, features, indices, *, selected_views=None):
                 features.transpose(1, 2)[batch_index, index].permute(0, 1, 3, 2, 4).flatten(0, 1)
             )
         embedded = model.encoder.tokens(selected).reshape(-1, model.encoder.c.width)
-        tokens.append(embedded.to(torch.float16) if hopper else embedded)
+        if hopper and (
+            torch.get_autocast_dtype("cuda") == torch.float16 or model.encoder.bf16_fp16_residual
+        ):
+            embedded = embedded.to(torch.float16)
+        tokens.append(embedded)
         coords = F.pad(index, (0, 1)).reshape(-1, index.size(-1) + 1)
         positions.append(coords.repeat_interleave(channels, dim=0).flatten())
     rows = torch.cat(tokens)
@@ -145,4 +150,4 @@ def encode_views(model, features, indices, *, selected_views=None):
         rows = rows + previous
     pooled = model.encoder.norm(rows.reshape(-1, channels, rows.size(-1))).mean(1)
     readouts = torch.cat((pooled[:batch].unsqueeze(1), pooled[batch:].reshape(batch, 6, -1)), dim=1)
-    return model.projector(readouts.flatten(0, 1)).reshape(batch, 7, -1).float()
+    return project_views(model, readouts)

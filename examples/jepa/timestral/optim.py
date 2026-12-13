@@ -8,12 +8,13 @@ import torch
 
 
 class MatrixMuon(torch.optim.Optimizer):
-    def __init__(self, matrices, lr, dtype):
+    def __init__(self, matrices, lr, dtype, *, fused_bf16=False):
         by_shape = defaultdict(list)
         for p in matrices:
             by_shape[p.shape].append(p)
         super().__init__([{"params": group} for group in by_shape.values()], {"lr": lr})
         self.compute_dtype = dtype
+        self.fused_bf16 = fused_bf16 and dtype == torch.bfloat16
 
     @torch.no_grad()
     def step(self):
@@ -25,13 +26,26 @@ class MatrixMuon(torch.optim.Optimizer):
                 if not self.state[p]:
                     self.state[p]["momentum"] = torch.zeros_like(p)
                 buffers.append(self.state[p]["momentum"])
-            torch._foreach_lerp_(buffers, gradients, 0.05)
-            updates = torch._foreach_lerp(gradients, buffers, 0.95)
+            pack = (
+                self.fused_bf16
+                and params[0].is_cuda
+                and all(
+                    t.is_contiguous() and t.dtype == torch.float32 for t in (*gradients, *buffers)
+                )
+            )
+            if pack:
+                from .muon_pack import pack_momentum
+            else:
+                torch._foreach_lerp_(buffers, gradients, 0.05)
+                updates = torch._foreach_lerp(gradients, buffers, 0.95)
             lr = group["lr"]
             m, n = params[0].shape
             # Bound temporary storage without partitioning any individual matrix.
             for i in range(0, len(params), 8):
-                x = torch.stack(updates[i : i + 8])
+                if pack:
+                    x = pack_momentum(gradients[i : i + 8], buffers[i : i + 8])
+                else:
+                    x = torch.stack(updates[i : i + 8])
                 if m > n:
                     x = x.transpose(1, 2)
                 if self.compute_dtype == torch.float16:
@@ -51,7 +65,7 @@ class MatrixMuon(torch.optim.Optimizer):
                 torch._foreach_add_(chunk, x.unbind(), alpha=-lr * 0.2 * math.sqrt(max(m, n)))
 
 
-def optimizers(model, lr, dtype):
+def optimizers(model, lr, dtype, *, fused_bf16=False):
     # The timestamp patch stem contains continuous linear projections, not lookup embeddings.
     matrices = [p for p in model.parameters() if p.ndim == 2]
     other = [p for p in model.parameters() if p.ndim != 2]
@@ -64,4 +78,4 @@ def optimizers(model, lr, dtype):
         betas=(0.9, 0.95),
         fused=matrices[0].is_cuda,
     )
-    return MatrixMuon(matrices, lr, dtype), adam
+    return MatrixMuon(matrices, lr, dtype, fused_bf16=fused_bf16), adam

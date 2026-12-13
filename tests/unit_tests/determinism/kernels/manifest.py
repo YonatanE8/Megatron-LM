@@ -122,6 +122,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Four-variate gated CUDA attention, final CLS adjoints, residual RMSNorm and SwiGLU on Hopper.",
     ),
     KernelEntry(
+        name="timestral_bf16_residual_and_muon",
+        sources=(
+            "examples/jepa/timestral/muon_pack.py",
+            "examples/jepa/timestral/split_residual.py",
+        ),
+        tests=(K + "test_timestral_short_views.py",),
+        kind="triton",
+    ),
+    KernelEntry(
         name="timestral_short_view_attention",
         sources=(
             "examples/jepa/timestral/temporal_attention.py",

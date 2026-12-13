@@ -1,5 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""Four-channel gated attention with interleaved FP16 projections and an explicit adjoint."""
+"""Four-channel gated attention with interleaved FP16 or BF16 projections and an explicit adjoint."""
 
 from functools import lru_cache
 from pathlib import Path
@@ -8,10 +8,14 @@ import torch
 
 
 @lru_cache(maxsize=None)
-def _kernel(device_index):
+def _kernel(device_index, dtype):
     with torch.cuda.device(device_index):
         source = Path(__file__).with_suffix(".cu").read_text()
-        return torch.cuda._compile_kernel(source, "gated_four_variate")
+        return torch.cuda._compile_kernel(
+            source,
+            "gated_four_variate",
+            nvcc_options=[f"-DTIMESTRAL_BF16={int(dtype == torch.bfloat16)}"],
+        )
 
 
 def _launch(
@@ -30,7 +34,7 @@ def _launch(
     groups = packed.size(0) // 4
     threads = 128
     blocks = (groups * heads * 32 + threads - 1) // threads
-    _kernel(packed.device.index)(
+    _kernel(packed.device.index, packed.dtype)(
         grid=(blocks, 1, 1),
         block=(threads, 1, 1),
         args=[
@@ -125,12 +129,12 @@ class FourVariateAttention(torch.autograd.Function):
             min(batch, heads, global_length, local_length) < 1
             or packed.ndim != 2
             or packed.size(0) != rows
-            or packed.dtype != torch.float16
+            or packed.dtype not in (torch.float16, torch.bfloat16)
             or not packed.is_contiguous()
             or packed.size(1) != 4 * heads * 64
         ):
             raise ValueError(
-                "four-variate attention requires contiguous interleaved FP16 projections and head dimension 64"
+                "four-variate attention requires contiguous interleaved FP16 or BF16 projections and head dimension 64"
             )
         output, probabilities = _forward(packed, batch, global_length, local_length, heads, final)
         ctx.save_for_backward(packed, probabilities)

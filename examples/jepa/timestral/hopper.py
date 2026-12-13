@@ -1,5 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""FP16 Hopper execution for a complete four-channel, seven-view Timestral update."""
+"""Fused 16-bit execution for a complete four-channel, seven-view Timestral update."""
 
 import torch
 from quack.gemm_interface import gemm_dgated, gemm_gated
@@ -8,15 +8,19 @@ from .four_variate import FourVariateAttention
 from .hopper_cls import FinalCLSAttention
 from .hopper_norm import ResidualRMS
 from .short_views import _read_cls
+from .split_residual import InitialPatchResidual, SplitResidualRMS
 from .temporal_attention import TemporalAttention
 
 
 class _Projection(torch.autograd.Function):
-    """Keep the parameter in FP32 and use FP16 operands for all three dense products."""
+    """Keep the parameter in FP32 and use the encoder precision for all three dense products."""
 
     @staticmethod
     def forward(ctx, rows, weight):
-        x, w = rows.half(), weight.half()
+        dtype = (
+            torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else rows.dtype
+        )
+        x, w = rows.to(dtype), weight.to(dtype)
         ctx.save_for_backward(x, w)
         return torch.mm(x, w.T)
 
@@ -33,7 +37,8 @@ class _Projection(torch.autograd.Function):
 class _GatedMLP(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, gate_up, down):
-        x, gate_up, down = x.half(), gate_up.half(), down.half()
+        dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else x.dtype
+        x, gate_up, down = x.to(dtype), gate_up.to(dtype), down.to(dtype)
         preactivation, hidden = gemm_gated(
             x, gate_up.T, activation="swiglu", store_preact=True, tuned=False
         )
@@ -78,24 +83,44 @@ def _time_output(attention, normalized, rotary, layout):
     return _Projection.apply(attended, attention.out.weight)
 
 
+def _residual_norm(rows, update, weight, layout):
+    if isinstance(rows, tuple):
+        batch, channels, global_length, local_length, _ = layout
+        patches, cls, normalized = SplitResidualRMS.apply(
+            *rows, update, weight, batch * channels, global_length, local_length
+        )
+        return (patches, cls), normalized
+    return ResidualRMS.apply(rows, update, weight)
+
+
 def run_hopper_block(block, rows, previous, rotary, layout):
     batch, channels, global_length, local_length, final = layout
     if previous is None:
         normalized = block.time_norm(rows)
+        if block.bf16_patch_residual:
+            cls = _read_cls(rows, batch, channels, global_length, local_length).contiguous()
+            patches = InitialPatchResidual.apply(
+                rows, batch * channels, global_length, local_length
+            )
+            rows = patches, cls
     else:
-        rows, normalized = ResidualRMS.apply(rows, previous, block.time_norm.weight)
+        rows, normalized = _residual_norm(rows, previous, block.time_norm.weight, layout)
     update = _time_output(block.time, normalized, rotary, layout)
     if final:
-        rows = _read_cls(rows, batch, channels, global_length, local_length)
+        rows = (
+            rows[1]
+            if isinstance(rows, tuple)
+            else _read_cls(rows, batch, channels, global_length, local_length)
+        )
     if block.variate is not None:
-        rows, normalized = ResidualRMS.apply(rows, update, block.variate_norm.weight)
+        rows, normalized = _residual_norm(rows, update, block.variate_norm.weight, layout)
         packed = _Projection.apply(normalized, _gated_attention_weight(block.variate))
         attended = FourVariateAttention.apply(
             packed, batch, global_length, local_length, block.variate.heads, final
         )
         update = _Projection.apply(attended, block.variate.out.weight)
 
-    rows, normalized = ResidualRMS.apply(rows, update, block.mlp_norm.weight)
+    rows, normalized = _residual_norm(rows, update, block.mlp_norm.weight, layout)
     if final:
         gate, up = _Projection.apply(normalized, block.gate_up.weight).chunk(2, dim=-1)
         update = _Projection.apply(gate * torch.nn.functional.silu(up), block.down.weight)

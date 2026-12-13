@@ -1,0 +1,211 @@
+{
+  "precision": "BF16 GEMMs and patch residuals, FP32 CLS residual, separate CLS correction kernel",
+  "batch": 152,
+  "seconds_per_update": 0.37232419218887824,
+  "aggregate_dense_mfu_pct": 40.49477579892054,
+  "meets_target": false,
+  "accuracy": {
+    "step": 8,
+    "threshold": 0.01,
+    "passed": true,
+    "model": {
+      "count": 208,
+      "failed": 0,
+      "worst_relative_l2": 0.0050890389919880305,
+      "tensor": "projector.1.bias"
+    },
+    "ema": {
+      "count": 200,
+      "failed": 0,
+      "worst_relative_l2": 9.440478175630693e-05,
+      "tensor": "embed_out.bias"
+    }
+  },
+  "restart": {
+    "step": 8,
+    "exact": true,
+    "scopes": [
+      "adam",
+      "ema",
+      "hopper_fp16",
+      "model",
+      "muon",
+      "recipe",
+      "step"
+    ],
+    "passed": true
+  },
+  "timings": [
+    {
+      "arch": {
+        "width": 768,
+        "layers": 24,
+        "heads": 12,
+        "hidden": 2048,
+        "patch": 32,
+        "projection": 256,
+        "projector_hidden": 2048
+      },
+      "data_sha256": "027abad68965e77bda708fd2966670ba688b3eecc6732854759e476be2400c22",
+      "seed": 17,
+      "batch": 152,
+      "channels": 4,
+      "patches": 1024,
+      "keep": 0.05,
+      "directions": 1024,
+      "precision": "bf16",
+      "schedule": 120,
+      "readout": "fp32",
+      "device": "cuda",
+      "torch": "2.9.1+cu128",
+      "model_parameters": 206476032,
+      "compiled": true,
+      "hopper_fp16": true,
+      "patch_statistics_staging_seconds": 0.18950683399998525,
+      "packed": true,
+      "short_views": true,
+      "short_views_requested": true,
+      "reference_recompute": false,
+      "steps": 35,
+      "step": 35,
+      "warmup": 5,
+      "timed_updates": 30,
+      "seconds": 11.146785595999972,
+      "seconds_per_update": 0.37155951986666574,
+      "counts": [
+        [
+          1,
+          51
+        ],
+        [
+          6,
+          26
+        ]
+      ],
+      "useful_flops_per_update": 149188742479872,
+      "achieved_tflops": 401.5204415524286,
+      "loss": 0.9326981902122498,
+      "msr": 0.42992517352104187,
+      "sigreg": 8.379549980163574,
+      "grad_norm": 2.874807596206665,
+      "gpu": "NVIDIA H100 80GB HBM3",
+      "peak_allocated": 80865106944,
+      "peak_tflops": 989.5,
+      "mfu_pct": 40.57811435598066
+    },
+    {
+      "arch": {
+        "width": 768,
+        "layers": 24,
+        "heads": 12,
+        "hidden": 2048,
+        "patch": 32,
+        "projection": 256,
+        "projector_hidden": 2048
+      },
+      "data_sha256": "027abad68965e77bda708fd2966670ba688b3eecc6732854759e476be2400c22",
+      "seed": 17,
+      "batch": 152,
+      "channels": 4,
+      "patches": 1024,
+      "keep": 0.05,
+      "directions": 1024,
+      "precision": "bf16",
+      "schedule": 120,
+      "readout": "fp32",
+      "device": "cuda",
+      "torch": "2.9.1+cu128",
+      "model_parameters": 206476032,
+      "compiled": true,
+      "hopper_fp16": true,
+      "patch_statistics_staging_seconds": 0.18741961600062496,
+      "packed": true,
+      "short_views": true,
+      "short_views_requested": true,
+      "reference_recompute": false,
+      "steps": 35,
+      "step": 35,
+      "warmup": 5,
+      "timed_updates": 30,
+      "seconds": 11.178874867999184,
+      "seconds_per_update": 0.37262916226663945,
+      "counts": [
+        [
+          1,
+          51
+        ],
+        [
+          6,
+          26
+        ]
+      ],
+      "useful_flops_per_update": 149188742479872,
+      "achieved_tflops": 400.3678659297152,
+      "loss": 0.9326981902122498,
+      "msr": 0.42992517352104187,
+      "sigreg": 8.379549980163574,
+      "grad_norm": 2.874807596206665,
+      "gpu": "NVIDIA H100 80GB HBM3",
+      "peak_allocated": 80865106944,
+      "peak_tflops": 989.5,
+      "mfu_pct": 40.46163374731836
+    },
+    {
+      "arch": {
+        "width": 768,
+        "layers": 24,
+        "heads": 12,
+        "hidden": 2048,
+        "patch": 32,
+        "projection": 256,
+        "projector_hidden": 2048
+      },
+      "data_sha256": "027abad68965e77bda708fd2966670ba688b3eecc6732854759e476be2400c22",
+      "seed": 17,
+      "batch": 152,
+      "channels": 4,
+      "patches": 1024,
+      "keep": 0.05,
+      "directions": 1024,
+      "precision": "bf16",
+      "schedule": 120,
+      "readout": "fp32",
+      "device": "cuda",
+      "torch": "2.9.1+cu128",
+      "model_parameters": 206476032,
+      "compiled": true,
+      "hopper_fp16": true,
+      "patch_statistics_staging_seconds": 0.1896911040003033,
+      "packed": true,
+      "short_views": true,
+      "short_views_requested": true,
+      "reference_recompute": false,
+      "steps": 35,
+      "step": 35,
+      "warmup": 5,
+      "timed_updates": 30,
+      "seconds": 11.183516832999885,
+      "seconds_per_update": 0.3727838944333295,
+      "counts": [
+        [
+          1,
+          51
+        ],
+        [
+          6,
+          26
+        ]
+      ],
+      "useful_flops_per_update": 149188742479872,
+      "achieved_tflops": 400.20168442806386,
+      "loss": 0.9326981902122498,
+      "msr": 0.42992517352104187,
+      "sigreg": 8.379549980163574,
+      "grad_norm": 2.874807596206665,
+      "gpu": "NVIDIA H100 80GB HBM3",
+      "peak_allocated": 80865106944,
+      "peak_tflops": 989.5,
+      "mfu_pct": 40.44483925498372
+    }
+  ]
+}

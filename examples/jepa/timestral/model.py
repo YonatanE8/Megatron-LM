@@ -7,6 +7,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .parallel import project_views
+
 
 @dataclass(frozen=True)
 class Architecture:
@@ -106,6 +108,7 @@ class RMSNorm(nn.RMSNorm):
 class Block(nn.Module):
     def __init__(self, c, variate):
         super().__init__()
+        self.bf16_patch_residual = False
         self.time = Attention(c)
         self.time_norm = RMSNorm(c.width, eps=1e-6)
         self.variate = Attention(c) if variate else None
@@ -139,6 +142,7 @@ class Encoder(nn.Module):
         super().__init__()
         self.c = c
         self.fp32_residual = fp32_residual
+        self.bf16_fp16_residual = False
         self.recompute_blocks = False
         self.embed_hidden = nn.Linear(2 * c.patch, 4 * c.width)
         self.embed_out = nn.Linear(4 * c.width, c.width)
@@ -192,6 +196,7 @@ class ReadoutProjector(nn.Sequential):
 class TrainingModel(nn.Module):
     def __init__(self, c, readout="fp32"):
         super().__init__()
+        self.window_group = None
         self.encoder = Encoder(c, fp32_residual=readout != "legacy")
         projector = nn.Sequential if readout == "legacy" else ReadoutProjector
         self.projector = projector(
@@ -204,11 +209,11 @@ class TrainingModel(nn.Module):
         if readout != "legacy":
             nn.init.trunc_normal_(self.encoder.cls, std=0.02)
 
-    def forward(self, features, indices, packed=False, short_views=False):
-        if short_views:
+    def forward(self, features, indices, packed=False, short_views=False, selected_views=None):
+        if short_views or selected_views is not None:
             from .short_views import encode_views
 
-            return encode_views(self, features, indices)
+            return encode_views(self, features, indices, selected_views=selected_views)
         # All seven views use independent ordered draws from the same interval.
         # The six locals use subintervals of that interval and are batched together.
         results, positions = [], []
@@ -233,7 +238,7 @@ class TrainingModel(nn.Module):
             readouts = self.encoder.norm(cls).mean(1)
         else:
             readouts = torch.cat(results, dim=1)
-        return self.projector(readouts.flatten(0, 1)).unflatten(0, readouts.shape[:2]).float()
+        return project_views(self, readouts)
 
 
 def view_indices(batch, patches, device, keep=0.05):

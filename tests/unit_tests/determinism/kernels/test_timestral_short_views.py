@@ -81,9 +81,10 @@ def test_short_view_attention(axis, dtype):
 @pytest.mark.parametrize(
     "operation", ["gated_time", "final_cls", "four_variate", "residual_norm", "swiglu"]
 )
-def test_hopper_training_kernels(operation):
-    if torch.cuda.get_device_capability() != (9, 0):
-        pytest.skip("Hopper-only FP16 execution path")
+@pytest.mark.parametrize("precision", [torch.float16, torch.bfloat16])
+def test_hopper_training_kernels(operation, precision):
+    if torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (10, 3)):
+        pytest.skip("requires Hopper or Blackwell")
     from examples.jepa.timestral.four_variate import FourVariateAttention
     from examples.jepa.timestral.hopper_cls import FinalCLSAttention
     from examples.jepa.timestral.hopper_norm import ResidualRMS
@@ -95,19 +96,25 @@ def test_hopper_training_kernels(operation):
     device = torch.device("cuda", torch.cuda.current_device())
     generator = torch.Generator(device=device).manual_seed(113)
 
-    def sample(*shape, dtype=torch.float16):
+    def sample(*shape, dtype=precision):
         return torch.randn(*shape, dtype=dtype, device=device, generator=generator).requires_grad_()
 
     if operation == "residual_norm":
-        args = (sample(521, 768), sample(521, 768), sample(768, dtype=torch.float32))
+        residual_dtype = torch.float32 if precision == torch.bfloat16 else precision
+        args = (
+            sample(521, 768, dtype=residual_dtype),
+            sample(521, 768),
+            sample(768, dtype=torch.float32),
+        )
 
         def fused(x, update, weight):
-            residual, norm = ResidualRMS.apply(x, update, weight)
+            with torch.autocast("cuda", dtype=precision):
+                residual, norm = ResidualRMS.apply(x, update, weight)
             return residual.float() * 0.5 + norm.float()
 
         def reference(x, update, weight):
             residual = x + update
-            norm = F.rms_norm(residual.float(), (768,), weight, 1e-6).half()
+            norm = F.rms_norm(residual.float(), (768,), weight, 1e-6).to(precision)
             return residual.float() * 0.5 + norm.float()
 
     elif operation == "swiglu":
@@ -140,7 +147,7 @@ def test_hopper_training_kernels(operation):
 
     else:
         theta = torch.randn(n, 1, d // 2, device=device, generator=generator).repeat(1, 1, 2)
-        cos, sin = theta.cos().half(), theta.sin().half()
+        cos, sin = theta.cos().to(precision), theta.sin().to(precision)
         if operation == "gated_time":
             args = (sample(n, 4 * w),)
 
@@ -155,7 +162,7 @@ def test_hopper_training_kernels(operation):
 
         def rotate(z):
             left, right = z.chunk(2, -1)
-            return (z.float() * cos + torch.cat((-right, left), -1).float() * sin).half()
+            return (z.float() * cos + torch.cat((-right, left), -1).float() * sin).to(precision)
 
         def reference(*inputs):
             if operation == "gated_time":
@@ -209,3 +216,84 @@ def test_hopper_training_kernels(operation):
             checks.append((actual, control))
     for actual, control in checks:
         assert (actual.float() - control.float()).norm() < 0.01 * control.float().norm()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_packed_bf16_muon_momentum_matches_torch_lerp():
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("requires CUDA BF16")
+    from examples.jepa.timestral.muon_pack import pack_momentum
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    generator = torch.Generator(device=device).manual_seed(113)
+    gradients = [torch.randn(257, 33, device=device, generator=generator) for _ in range(3)]
+    buffers = [torch.randn(257, 33, device=device, generator=generator) for _ in gradients]
+    expected_buffers = [b.clone() for b in buffers]
+    torch._foreach_lerp_(expected_buffers, gradients, 0.05)
+    expected = torch.stack(torch._foreach_lerp(gradients, expected_buffers, 0.95)).bfloat16()
+    replay_buffers = [b.clone() for b in buffers]
+    packed = pack_momentum(gradients, buffers)
+    replay = pack_momentum(gradients, replay_buffers)
+    assert torch.equal(packed, replay)
+    assert all(torch.equal(a, b) for a, b in zip(buffers, replay_buffers))
+    assert torch.equal(expected, packed)
+    assert all(torch.equal(a, b) for a, b in zip(buffers, expected_buffers))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_two_bf16_residual_layers_preserve_cls_and_patch_gradients():
+    from examples.jepa.timestral.split_residual import InitialPatchResidual, SplitResidualRMS
+
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("requires CUDA BF16")
+    device = torch.device("cuda", torch.cuda.current_device())
+    rng = torch.Generator(device=device).manual_seed(917)
+    count, global_length, local_length, width = 8, 52, 27, 768
+    rows = count * (global_length + 6 * local_length)
+    cls_indices = torch.cat(
+        (
+            torch.arange(global_length - 1, count * global_length, global_length, device=device),
+            torch.arange(
+                count * global_length + local_length - 1, rows, local_length, device=device
+            ),
+        )
+    )
+
+    def sample(shape, dtype):
+        return torch.randn(shape, device=device, generator=rng, dtype=dtype)
+
+    inputs = [sample((rows, width), torch.float32)]
+    inputs += [sample((rows, width), torch.bfloat16) for _ in range(2)]
+    inputs += [sample((width,), torch.float32) for _ in range(2)]
+    upstream = [sample((rows, width), torch.bfloat16) for _ in range(2)]
+    upstream.append(sample((count * 7, width), torch.float32))
+
+    def run(fused):
+        stem, u1, u2, w1, w2 = (a.detach().requires_grad_() for a in inputs)
+        patches = (
+            InitialPatchResidual.apply(stem, count, global_length, local_length)
+            if fused
+            else stem.bfloat16()
+        )
+        cls = stem.index_select(0, cls_indices)
+        outputs = []
+        for update, scale in [(u1, w1), (u2, w2)]:
+            if fused:
+                patches, cls, normalized = SplitResidualRMS.apply(
+                    patches, cls, update, scale, count, global_length, local_length
+                )
+            else:
+                patches = patches + update
+                cls = cls + update.index_select(0, cls_indices).float()
+                mixed = patches.float().index_copy(0, cls_indices, cls)
+                inv = torch.rsqrt(mixed.square().mean(dim=-1, keepdim=True) + 1e-6)
+                normalized = (mixed * (inv * scale)).bfloat16()
+            outputs.append(normalized)
+        outputs.append(cls)
+        gradients = torch.autograd.grad(outputs, (stem, u1, u2, w1, w2), upstream)
+        return (*outputs, *gradients)
+
+    fused_outputs = run(True)
+    assert all(torch.equal(first, second) for first, second in zip(fused_outputs, run(True)))
+    for actual, reference in zip(fused_outputs, run(False)):
+        assert (actual.float() - reference.float()).norm() < 0.01 * reference.float().norm()

@@ -1,0 +1,346 @@
+{
+  "signed_run": {
+    "commit": "bac9f85d6e5c93ab8a834fc96bd9e56165e9594a",
+    "device": "NVIDIA H100 SXM 80 GB HBM3",
+    "runtime": {
+      "torch": "2.9.1+cu128",
+      "triton": "3.5.1",
+      "quack-kernels": "0.6.3",
+      "numpy": "2.5.5",
+      "nvidia-cutlass-dsl": "4.6.3"
+    },
+    "precisions": {
+      "fp16": {
+        "batch": 144,
+        "params": 206476032,
+        "dense_peak_tflops": 989.5,
+        "aggregate_mfu_pct": 40.695406521099486,
+        "achieved_tflops": 402.68104752627943,
+        "windows_per_second": 410.2690203468427,
+        "seconds_per_update": 0.35098921161110813,
+        "total_measured_updates": 90,
+        "total_seconds": 31.589029044999734,
+        "useful_flops_per_update": 141336703401984,
+        "mfu_each": [
+          40.71491461582389,
+          40.73437781592322,
+          40.637057543908035
+        ],
+        "peak_GiB": 71.19755554199219,
+        "mode": "packed-short-hopper-compile",
+        "data_sha256": "027abad68965e77bda708fd2966670ba688b3eecc6732854759e476be2400c22",
+        "eight_update_parity": {
+          "step": 8,
+          "threshold": 0.01,
+          "passed": true,
+          "model": {
+            "count": 208,
+            "failed": 0,
+            "worst_relative_l2": 0.00038542966182770653,
+            "tensor": "projector.1.running_mean"
+          },
+          "ema": {
+            "count": 200,
+            "failed": 0,
+            "worst_relative_l2": 2.7618087627425863e-05,
+            "tensor": "cls"
+          },
+          "reference_mode": "packed-compile-recompute"
+        },
+        "fresh_process_restart": {
+          "step": 8,
+          "exact": true,
+          "scopes": [
+            "adam",
+            "ema",
+            "hopper_fp16",
+            "loss_scaling",
+            "model",
+            "muon",
+            "recipe",
+            "step"
+          ],
+          "passed": true
+        },
+        "overflow_retries": [
+          0,
+          0,
+          0
+        ],
+        "loss_scales": [
+          256.0,
+          256.0,
+          256.0
+        ],
+        "one_time_patch_statistics_seconds": [
+          0.18683074500040675,
+          0.18761476399959065,
+          0.18826749300023948
+        ]
+      },
+      "fp32": {
+        "batch": 32,
+        "params": 206476032,
+        "dense_peak_tflops": 67.0,
+        "aggregate_mfu_pct": 51.214877236673374,
+        "achieved_tflops": 34.31396774857116,
+        "windows_per_second": 34.96056747369194,
+        "seconds_per_update": 0.9153169502777726,
+        "total_measured_updates": 90,
+        "total_seconds": 82.37852552499953,
+        "useful_flops_per_update": 31408156311552,
+        "mfu_each": [
+          51.29981471371419,
+          51.16059022353941,
+          51.18444310491051
+        ],
+        "peak_GiB": 51.69726848602295,
+        "mode": "packed-compile",
+        "data_sha256": "027abad68965e77bda708fd2966670ba688b3eecc6732854759e476be2400c22",
+        "fresh_process_restart": {
+          "step": 8,
+          "exact": true,
+          "scopes": [
+            "adam",
+            "ema",
+            "model",
+            "muon",
+            "recipe",
+            "step"
+          ],
+          "passed": true
+        }
+      },
+      "bf16": {
+        "batch": 80,
+        "params": 206476032,
+        "dense_peak_tflops": 989.5,
+        "aggregate_mfu_pct": 30.865918257716874,
+        "achieved_tflops": 305.4182611601085,
+        "windows_per_second": 311.17344998467155,
+        "seconds_per_update": 0.25709134247777504,
+        "total_measured_updates": 90,
+        "total_seconds": 23.138220822999756,
+        "useful_flops_per_update": 78520390778880,
+        "mfu_each": [
+          30.891514797624588,
+          30.850013679486278,
+          30.856258728630834
+        ],
+        "peak_GiB": 55.41093826293945,
+        "mode": "packed-short-compile",
+        "data_sha256": "027abad68965e77bda708fd2966670ba688b3eecc6732854759e476be2400c22",
+        "eight_update_parity": {
+          "step": 8,
+          "threshold": 0.01,
+          "passed": true,
+          "model": {
+            "count": 208,
+            "failed": 0,
+            "worst_relative_l2": 0.00782920934440561,
+            "tensor": "projector.1.bias"
+          },
+          "ema": {
+            "count": 200,
+            "failed": 0,
+            "worst_relative_l2": 4.7852995043856646e-05,
+            "tensor": "embed_out.bias"
+          },
+          "reference_mode": "packed-compile"
+        },
+        "fresh_process_restart": {
+          "step": 8,
+          "exact": true,
+          "scopes": [
+            "adam",
+            "ema",
+            "model",
+            "muon",
+            "recipe",
+            "step"
+          ],
+          "passed": true
+        }
+      }
+    }
+  },
+  "regular_bf16_automatic": {
+    "batch": 144,
+    "model_parameters": 206476032,
+    "mfu_pct": 39.81059329142139,
+    "timed_updates": 90,
+    "seconds_per_update": 0.3587901477999872,
+    "target_seconds_at_50pct": 0.2856729730206852,
+    "useful_flops_per_update": 141336703401984,
+    "per_repeat_pct": [
+      39.861741995488956,
+      39.81850167978239,
+      39.75169068103261
+    ],
+    "model_deviation_pct": 0.6364323554105551,
+    "ema_deviation_pct": 0.009384376067778461,
+    "exact_restart": true,
+    "archive_entry": "bf16-split-port/results/automatic/bf16-patch-residual/confirmation-bf16.json"
+  },
+  "regular_bf16_profile": {
+    "sample_rows": 10,
+    "timezone": "UTC",
+    "measured_interval_unix_ns": [
+      1797124474204541005,
+      1797124486771632060
+    ],
+    "phase_ms_per_update": {
+      "window_and_views": 0.2487241144691195,
+      "encoder_and_projector": 108.60591430664063,
+      "objective": 0.15006354195731028,
+      "backward": 230.10135062081474,
+      "clip_and_finite_checks": 1.453356797354562,
+      "muon": 17.578754806518553,
+      "adamw": 0.027772342786192894,
+      "ema": 0.8909531491143363
+    },
+    "instrumented_mfu_pct": 39.7807157470128,
+    "hardware": {
+      "watts": {
+        "mean": 693.4,
+        "min": 688.0,
+        "max": 698.0,
+        "samples": 10
+      },
+      "graphics_clock_mhz": {
+        "mean": 1645.5,
+        "min": 1500.0,
+        "max": 1800.0,
+        "samples": 10
+      },
+      "memory_clock_mhz": {
+        "mean": 2619.0,
+        "min": 2619.0,
+        "max": 2619.0,
+        "samples": 10
+      },
+      "sm_busy_pct": {
+        "mean": 99.2,
+        "min": 98.0,
+        "max": 100.0,
+        "samples": 10
+      },
+      "memory_busy_pct": {
+        "mean": 62.9,
+        "min": 59.0,
+        "max": 69.0,
+        "samples": 10
+      },
+      "sm_active_pct": {
+        "mean": 95.1,
+        "min": 95.0,
+        "max": 96.0,
+        "samples": 10
+      },
+      "sm_occupancy_pct": {
+        "mean": 17.0,
+        "min": 17.0,
+        "max": 17.0,
+        "samples": 10
+      },
+      "tensor_core_active_pct": {
+        "mean": 50.2,
+        "min": 50.0,
+        "max": 51.0,
+        "samples": 10
+      },
+      "hopper_hmma_active_pct": {
+        "mean": 50.2,
+        "min": 50.0,
+        "max": 51.0,
+        "samples": 10
+      },
+      "dram_active_pct": {
+        "mean": 48.8,
+        "min": 48.0,
+        "max": 49.0,
+        "samples": 10
+      }
+    }
+  },
+  "matched_fp16_batch_80": {
+    "stock": [
+      {
+        "batch": 80,
+        "precision": "fp16",
+        "timed_updates": 10,
+        "seconds": 4.664853767999375,
+        "useful_flops_per_update": 78520390778880
+      },
+      {
+        "batch": 80,
+        "precision": "fp16",
+        "timed_updates": 10,
+        "seconds": 4.659171103000517,
+        "useful_flops_per_update": 78520390778880
+      },
+      {
+        "batch": 80,
+        "precision": "fp16",
+        "timed_updates": 10,
+        "seconds": 4.660470872000587,
+        "useful_flops_per_update": 78520390778880
+      }
+    ],
+    "short": [
+      {
+        "batch": 80,
+        "precision": "fp16",
+        "timed_updates": 10,
+        "seconds": 2.5718535750002047,
+        "useful_flops_per_update": 78520390778880
+      },
+      {
+        "batch": 80,
+        "precision": "fp16",
+        "timed_updates": 10,
+        "seconds": 2.566268468999624,
+        "useful_flops_per_update": 78520390778880
+      },
+      {
+        "batch": 80,
+        "precision": "fp16",
+        "timed_updates": 10,
+        "seconds": 2.568593096000768,
+        "useful_flops_per_update": 78520390778880
+      }
+    ],
+    "hopper": [
+      {
+        "batch": 80,
+        "precision": "fp16",
+        "timed_updates": 10,
+        "seconds": 2.060814943999503,
+        "useful_flops_per_update": 78520390778880
+      },
+      {
+        "batch": 80,
+        "precision": "fp16",
+        "timed_updates": 10,
+        "seconds": 2.063657110999884,
+        "useful_flops_per_update": 78520390778880
+      },
+      {
+        "batch": 80,
+        "precision": "fp16",
+        "timed_updates": 10,
+        "seconds": 2.06112509400009,
+        "useful_flops_per_update": 78520390778880
+      }
+    ]
+  },
+  "measured_experimental_bf16_commit": "29c5903afc3b9c65f1e7a7a0a482482ad0e82d31",
+  "strict_fp32_arithmetic_audit": {
+    "torch_matmul_precision": "highest",
+    "allow_tf32_matmul": false,
+    "allow_tf32_cudnn": false,
+    "dtype": "fp32",
+    "kernel_names_containing_tf32": [],
+    "measured_source_commit": "32fed4147f861f7c1caa2a926c71ce3751d1bff9"
+  }
+}

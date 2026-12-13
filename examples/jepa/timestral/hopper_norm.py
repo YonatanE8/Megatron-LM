@@ -1,5 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""FP32 row statistics and partial weight-gradient reductions with FP16 activations."""
+"""FP32 row statistics and partial weight-gradient reductions for the mixed-precision encoder."""
 
 import torch
 import triton
@@ -41,11 +41,13 @@ def _addnorm_b(
     dy,
     rstd,
     dx,
+    update_grad,
     partial,
     N: tl.constexpr,
     D: tl.constexpr,
     B: tl.constexpr,
     R: tl.constexpr,
+    SPLIT_GRAD: tl.constexpr,
 ):
     pid = tl.program_id(0)
     rows = pid * R + tl.arange(0, R)
@@ -65,7 +67,11 @@ def _addnorm_b(
         .to(x.dtype.element_ty)
         .to(tl.float32)
     )
-    tl.store(dx + offset, skip + dnorm, valid)
+    # Autograd rounds the residual adjoint before converting it to the update dtype.
+    total = (skip + dnorm).to(x.dtype.element_ty)
+    tl.store(dx + offset, total, valid)
+    if SPLIT_GRAD:
+        tl.store(update_grad + offset, total.to(tl.float32), valid)
     tl.store(partial + pid * D + dim, tl.sum(grad * normalized, 0), dim < D)
 
 
@@ -74,11 +80,13 @@ class ResidualRMS(torch.autograd.Function):
     def forward(ctx, x, update, w):
         n, d = x.shape
         row = torch.empty_like(x)
-        y = torch.empty_like(x)
+        dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else x.dtype
+        y = torch.empty_like(x, dtype=dtype)
         r = torch.empty((n,), device=x.device, dtype=torch.float32)
         _addnorm[(triton.cdiv(n, 8),)](
             x, update, w, row, y, r, n, d, triton.next_power_of_2(d), 8, num_warps=4
         )
+        ctx.update_dtype = update.dtype
         ctx.save_for_backward(row, w, r)
         return row, y
 
@@ -87,6 +95,8 @@ class ResidualRMS(torch.autograd.Function):
         x, w, r = ctx.saved_tensors
         n, d = x.shape
         dx = torch.empty_like(x)
+        split_grad = ctx.update_dtype != x.dtype
+        update_grad = torch.empty_like(x, dtype=ctx.update_dtype) if split_grad else dx
         tiles = triton.cdiv(n, 16)
         part = torch.empty((tiles, d), device=x.device, dtype=torch.float32)
         _addnorm_b[(tiles,)](
@@ -96,11 +106,13 @@ class ResidualRMS(torch.autograd.Function):
             dy.contiguous(),
             r,
             dx,
+            update_grad,
             part,
             n,
             d,
             triton.next_power_of_2(d),
             16,
+            split_grad,
             num_warps=8,
         )
-        return dx, dx, part.sum(0)
+        return dx, update_grad, part.sum(0)

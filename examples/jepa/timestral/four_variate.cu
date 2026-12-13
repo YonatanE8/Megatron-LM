@@ -4,12 +4,20 @@
 __device__ __forceinline__ float half_bits(unsigned bits) {
   unsigned short h = (unsigned short)bits;
   float result;
+#if TIMESTRAL_BF16
+  asm("cvt.f32.bf16 %0, %1;" : "=f"(result) : "h"(h));
+#else
   asm("cvt.f32.f16 %0, %1;" : "=f"(result) : "h"(h));
+#endif
   return result;
 }
 __device__ __forceinline__ unsigned short to_bits(float value) {
   unsigned short result;
+#if TIMESTRAL_BF16
+  asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(result) : "f"(value));
+#else
   asm("cvt.rn.f16.f32 %0, %1;" : "=h"(result) : "f"(value));
+#endif
   return result;
 }
 __device__ __forceinline__ float round_half(float x) {
