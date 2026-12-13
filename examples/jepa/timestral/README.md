@@ -73,6 +73,10 @@ The fastest BF16 experiment used BF16 patch residuals and retained each CLS resi
 
 For FP16 and experimental BF16, every one of the 208 model and 200 EMA floating tensors passed the strict 1% relative L2 limit after eight updates. The largest model deviations were 0.03854% and 0.50890%, respectively. In each of FP16, strict FP32 and experimental BF16, a fresh process continued the three-update checkpoint for five further updates and reproduced the uninterrupted update-eight checkpoint exactly, including optimizer state. The FP16 run had zero overflow retries across its three timing windows. Strict FP32 used the compiled stock implementation as its training path.
 
+### Further H100 experiments
+
+Two optional implementations are preserved at signed revision `31509d7da`: grouped temporal projections and an independent CUDA stream for MLP weight gradients. Their CPU output and gradient checks passed. H100 speed, eight-update device accuracy and device restart still require measurement. The regular training command on this branch uses its existing attention and backward schedule. [Candidate source and test commands](https://github.com/YonatanE8/Megatron-LM/tree/31509d7da00aa493f99da90c33cefb0ea82b7c41/examples/jepa/timestral/experiments)
+
 ## BF16 reductions and window data parallelism
 
 New CUDA BF16 runs retain FP32 partial sums inside dense matrix multiplications. On the H100 at batch 112, reduced-precision partial sums in the compiled stock trainer changed a BatchNorm running mean by 11.98% relative to eager PyTorch after eight updates. FP32 partial sums reduced the largest model deviation to 0.662%. Existing BF16 checkpoints retain their original reduction policy when resumed. The H100 BF16 confirmation uses eager PyTorch at the same batch as its accuracy reference.
