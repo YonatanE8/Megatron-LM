@@ -5,6 +5,7 @@ import torch
 from quack.gemm_interface import gemm_dgated, gemm_gated
 
 from .four_variate import FourVariateAttention
+from .head_groups import GROUPS, GroupedTimeProjection
 from .hopper_cls import FinalCLSAttention
 from .hopper_norm import ResidualRMS
 from .short_views import _read_cls
@@ -75,6 +76,18 @@ def _time_output(attention, normalized, rotary, layout):
         attended = FinalCLSAttention.apply(
             kv, qg, *rotary, batch, channels, global_length, local_length, heads
         )
+    elif GROUPS > 1:
+        attended = GroupedTimeProjection.apply(
+            normalized,
+            _gated_attention_weight(attention),
+            *rotary,
+            batch,
+            channels,
+            global_length,
+            local_length,
+            heads,
+            GROUPS,
+        )
     else:
         packed = _Projection.apply(normalized, _gated_attention_weight(attention))
         attended = TemporalAttention.apply(
@@ -124,6 +137,12 @@ def run_hopper_block(block, rows, previous, rotary, layout):
     if final:
         gate, up = _Projection.apply(normalized, block.gate_up.weight).chunk(2, dim=-1)
         update = _Projection.apply(gate * torch.nn.functional.silu(up), block.down.weight)
+    elif hasattr(block, "overlap_weight_slot"):
+        from .weight_overlap import OverlappedMLP
+
+        update = OverlappedMLP.apply(
+            normalized, block.gate_up.weight, block.down.weight, block.overlap_weight_slot
+        )
     else:
         linear_half, silu_half = block.gate_up.weight.chunk(2, dim=0)
         interleaved = torch.stack((silu_half, linear_half), dim=1).flatten(0, 1)

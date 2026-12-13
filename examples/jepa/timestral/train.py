@@ -5,6 +5,7 @@ import argparse
 import copy
 import hashlib
 import json
+import os
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -28,6 +29,8 @@ def flops_per_update(c, batch, channels, counts):
 
 
 def train(a, c=Architecture()):
+    from .head_groups import GROUPS
+
     device, group = initialize(torch.device(a.device))
     world = dist.get_world_size(group) if group is not None else 1
     rank = dist.get_rank(group) if group is not None else 0
@@ -135,6 +138,12 @@ def train(a, c=Architecture()):
     overflow_retries = 0
     saved_optimizers = None
     if state is not None:
+        if state.get("mlp_weight_overlap", 0) != int(
+            os.environ.get("TIMESTRAL_WEIGHT_OVERLAP", "0")
+        ):
+            raise ValueError("resume with the saved weight-gradient schedule")
+        if state.get("time_projection_head_groups", 1) != GROUPS:
+            raise ValueError("resume with the saved time-projection head layout")
         if state.get("data_parallel_size", 1) != world:
             raise ValueError("resume the checkpoint with its saved data-parallel size")
         if (
@@ -159,6 +168,13 @@ def train(a, c=Architecture()):
         del state
     if start + a.steps > a.schedule:
         raise ValueError("requested steps exceed the WSD schedule")
+    overlap_depth = int(os.environ.get("TIMESTRAL_WEIGHT_OVERLAP", "0"))
+    if overlap_depth:
+        if not a.fused_bf16 or world != 1:
+            raise ValueError("weight overlap is an experimental single-GPU fused BF16 path")
+        from . import weight_overlap
+
+        weight_overlap.configure(model, overlap_depth)
     encoder = model.encoder
     encoder.recompute_blocks = a.reference_recompute
     if a.reference_recompute and a.short_views:
@@ -239,6 +255,8 @@ def train(a, c=Architecture()):
             (loss * scaling["scale"]).backward()
         else:
             loss.backward()
+        if overlap_depth:
+            weight_overlap.finish()
         mark("backward")
         if reducer is not None:
             reducer.average()
@@ -298,6 +316,8 @@ def train(a, c=Architecture()):
         **identity,
         data_parallel_size=world,
         windows_per_rank=a.batch,
+        time_projection_head_groups=GROUPS,
+        mlp_weight_overlap=overlap_depth,
         device=str(device),
         torch=str(torch.__version__),
         model_parameters=sum(p.numel() for p in model.parameters()),
@@ -356,6 +376,10 @@ def train(a, c=Architecture()):
             muon=muon.state_dict(),
             adam=adam.state_dict(),
         )
+        if overlap_depth:
+            state["mlp_weight_overlap"] = overlap_depth
+        if GROUPS != 1:
+            state["time_projection_head_groups"] = GROUPS
         if world > 1:
             state["data_parallel_size"] = world
         if small_bf16_eager:

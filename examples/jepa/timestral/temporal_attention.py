@@ -30,6 +30,8 @@ def _time_attention(
     QKV_ROW_STRIDE: tl.constexpr,
     TILE_LENGTH: tl.constexpr,
     BACKWARD: tl.constexpr,
+    GROUPS: tl.constexpr = 1,
+    TOTAL_ROWS: tl.constexpr = 0,
 ):
     sequence = tl.program_id(0)
     head = tl.program_id(1)
@@ -50,6 +52,16 @@ def _time_attention(
             + head * HEAD_DIM * 4
             + tl.arange(0, 4 * HEAD_DIM)[None, :]
         )
+        output_addr = packed_addr
+        if GROUPS != 1:
+            heads_per_group: tl.constexpr = HEADS // GROUPS
+            group = head // heads_per_group
+            within = head % heads_per_group
+            packed_addr = (
+                (group * TOTAL_ROWS + tokens[:, None]) * (heads_per_group * HEAD_DIM * 4)
+                + within * HEAD_DIM * 4
+                + tl.arange(0, 4 * HEAD_DIM)[None, :]
+            )
         packed = tl.load(qkv + packed_addr, valid[:, None], 0)
         qv, kg = tl.split(tl.reshape(packed, (TILE_LENGTH, 2 * HEAD_DIM, 2)))
         raw_query, v = tl.split(tl.reshape(qv, (TILE_LENGTH, HEAD_DIM, 2)))
@@ -118,7 +130,7 @@ def _time_attention(
                 tl.join(dk.to(v.dtype), grad_gate.to(v.dtype)), (TILE_LENGTH, 2 * HEAD_DIM)
             )
             packed = tl.reshape(tl.join(qv, kg), (TILE_LENGTH, 4 * HEAD_DIM))
-            tl.store(dqkv + packed_addr, packed, valid[:, None])
+            tl.store(dqkv + output_addr, packed, valid[:, None])
         else:
             tl.store(dqkv + out_addr, dq, valid[:, None])
             tl.store(dqkv + out_addr + HEADS * HEAD_DIM, dk, valid[:, None])
